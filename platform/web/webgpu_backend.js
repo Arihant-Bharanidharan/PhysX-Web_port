@@ -272,6 +272,90 @@ struct FaceInput { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32>, normal:
 @group(0) @binding(0) var<storage, read> input: FaceInput;
 @group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
 
+// Port of Gu::findRotationMatrixFromZAxis, both branches ported literally
+// (physx/source/geomutils/src/pcm/GuPersistentContactManifold.cpp:266-332).
+// mat3x3 takes COLUMNS; multiply as col0*v.x + col1*v.y + col2*v.z to match
+// M33MulV3 (no reassociation, no dot()).
+fn m19FindRotationMatrixFromZAxis(to: vec3<f32>) -> mat3x3<f32> {
+  let threshold = 0.9999;
+  let e = to.z;
+  if (threshold > abs(e)) {
+    // Branch 1 (|to.z| < 0.9999)
+    let vx = -to.y;
+    let vy = to.x;
+    let h = 1.0 / (1.0 + e);
+    let hvx = h * vx;
+    let hvxy = hvx * vy;
+    let col0 = vec3<f32>(hvx * vx + e, hvxy, vy);
+    let col1 = vec3<f32>(hvxy, h * (vy * vy) + e, -vx);
+    let col2 = vec3<f32>(-vy, vx, e);
+    return mat3x3<f32>(col0, col1, col2);
+  } else {
+    // Branch 2 (householder-style), verbatim
+    let u = vec3<f32>(0.0, 1.0, -1.0);   // (0,1,0) - (0,0,1)
+    let v = vec3<f32>(0.0, 1.0, 0.0) - to;
+    let dotU = dot(u, u);
+    let dotV = dot(v, v);
+    let dotUV = dot(u, v);
+    let c1 = -(2.0 / dotU);
+    let c2 = -(2.0 / dotV);
+    let c3 = c1 * (c2 * dotUV);
+    let c1u = u * c1;
+    let c2v = v * c2;
+    let c3v = v * c3;
+    var col0 = u * c1u.x + (v * c2v.x + u * c3v.x);
+    var col1 = u * c1u.y + (v * c2v.y + u * c3v.y);
+    var col2 = u * c1u.z + (v * c2v.z + u * c3v.z);
+    col0.x = col0.x + 1.0;
+    col1.y = col1.y + 1.0;
+    col2.z = col2.z + 1.0;
+    return mat3x3<f32>(col0, col1, col2);
+  }
+}
+
+// Port of Gu::contains, the eps-shifted even-odd ray-cast point-in-polygon
+// test (physx/source/geomutils/src/pcm/GuPCMContactGenUtil.cpp:12-80), on the
+// rotated 2D (.x/.y) coords only. The \`+ eps\` nudge intentionally treats a
+// point lying inside the boundary by less than FLT_EPSILON (0x33800000; the
+// 1.19209290e-7 f32 literal rounds to exactly it) as OUTSIDE, matching native
+// PhysX. Reproduce, do not "correct" it.
+fn m19Contains(verts: array<vec2<f32>, 4>, p: vec2<f32>, polyMin: vec2<f32>, polyMax: vec2<f32>) -> bool {
+  if (polyMin.x > p.x || p.x > polyMax.x || polyMin.y > p.y || p.y > polyMax.y) { return false; }
+  let tx = p.x;
+  let ty = p.y;
+  let eps = 1.19209290e-7;
+  var intersectionPoints = 0u;
+  var j = 3u;
+  for (var i = 0u; i < 4u; i++) {
+    let jv = verts[j];
+    let iv = verts[i];
+    // if p is one of the end points, we will return intersect
+    if ((tx == jv.x && ty == jv.y) || (tx == iv.x && ty == iv.y)) { return true; }
+    // strict y flags: (verts[j].y > ty) != (verts[i].y > ty)
+    let yflag0 = jv.y > ty;
+    let yflag1 = iv.y > ty;
+    if (yflag0 != yflag1) {
+      let jix = iv.x - jv.x;
+      let jiy = iv.y - jv.y;
+      let jty = ty - jv.y;
+      let part1 = jty * jix;
+      let jxPlusEps = jv.x + eps;
+      let part2 = jxPlusEps * jiy;
+      let part3 = tx * jiy;
+      let comp = jiy > 0.0;
+      let tmp = part1 + part2;
+      let comp1 = select(part3, tmp, comp);
+      let comp2 = select(tmp, part3, comp);
+      if (comp1 >= comp2) {
+        if (intersectionPoints == 1u) { return false; }
+        intersectionPoints = intersectionPoints + 1u;
+      }
+    }
+    j = i;
+  }
+  return intersectionPoints > 0u;
+}
+
 @compute @workgroup_size(1)
 fn main() {
   let normals = array<vec3<f32>, 6>(
@@ -296,10 +380,44 @@ fn main() {
     let t = dot(planeNormal, pointA - planePoint) * recip;
     if (t <= contactLimit) {
       let pointB = pointA - normal * t;
-      var inside = true;
-      for (var coordinate = 0u; coordinate < 3u; coordinate++) {
-        if (coordinate != axis && abs(pointB[coordinate]) > halfExtents[coordinate]) { inside = false; }
+      // Faithful port of the PhysX VF containment test: Gu::contains over the
+      // witness face in the frame returned by findRotationMatrixFromZAxis
+      // (axis-aligned box specialization; capsule/box only).
+      // Face polygon: coordinate \`axis\` pinned to planeNormal[axis]*halfExtents[axis],
+      // the other two coordinates over +/-halfExtents, in CYCLIC (Gray-code)
+      // winding so adjacent corners differ in exactly one axis. A naive
+      // 00,01,10,11 enumeration yields a self-intersecting bowtie whose
+      // diagonal edges silently change which edges the ray test evaluates
+      // (bug caught and fixed in the reference script; do not reintroduce).
+      let axis1 = (axis + 1u) % 3u;
+      let axis2 = (axis + 2u) % 3u;
+      var corners = array<vec3<f32>, 4>();
+      for (var k = 0u; k < 4u; k++) {
+        let g = k ^ (k >> 1u);
+        var corner = vec3<f32>(0.0, 0.0, 0.0);
+        corner[axis] = planeNormal[axis] * halfExtents[axis];
+        corner[axis1] = select(-1.0, 1.0, (g & 2u) == 0u) * halfExtents[axis1];
+        corner[axis2] = select(-1.0, 1.0, (g & 1u) == 0u) * halfExtents[axis2];
+        corners[k] = corner;
       }
+      let rot = m19FindRotationMatrixFromZAxis(planeNormal);
+      let rotCol0 = rot[0];
+      let rotCol1 = rot[1];
+      let rotCol2 = rot[2];
+      var verts = array<vec2<f32>, 4>();
+      for (var k = 0u; k < 4u; k++) {
+        let c = corners[k];
+        let r = rotCol0 * c.x + rotCol1 * c.y + rotCol2 * c.z;
+        verts[k] = vec2<f32>(r.x, r.y);
+      }
+      let pointR = rotCol0 * pointB.x + rotCol1 * pointB.y + rotCol2 * pointB.z;
+      var polyMin = verts[0];
+      var polyMax = verts[0];
+      for (var k = 1u; k < 4u; k++) {
+        polyMin = min(polyMin, verts[k]);
+        polyMax = max(polyMax, verts[k]);
+      }
+      let inside = m19Contains(verts, vec2<f32>(pointR.x, pointR.y), polyMin, polyMax);
       if (inside) {
         let base = 1u + count * 4u;
         output[base] = vec4<f32>(pointA, 0.0);
@@ -498,6 +616,119 @@ fn coreSegmentBoxClosestPoints(closestSegment: ptr<function, vec3<f32>>, closest
   return length(d);
 }
 
+// PhysX GuGJKSimplex.h:364 GJKCPairDoSimplex. i0..i2 name the vertices of
+// (a,b,c) that survive the region test and size is the retained feature
+// dimension (3 face, 2 edge, 1 vertex). A degenerate triangle reports a huge
+// squared distance so that no tetrahedron face can select it, mirroring the
+// FMax() PhysX returns at GuGJKSimplex.h:149.
+struct TriangleClosest { point: vec3<f32>, sqDist: f32, size: u32, i0: u32, i1: u32, i2: u32 };
+const GJK_RELATIVE_EPSILON = 1.1920929e-7; // PhysX FEps()
+const GJK_TETRAHEDRON_EPSILON = 1.0e-4;    // PhysX GuGJKSimplex.cpp:105
+fn closestPointOnTriangleBarycentric(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, i0: u32, i1: u32, i2: u32) -> TriangleClosest {
+  var out: TriangleClosest;
+  out.point = vec3<f32>(0.0); out.sqDist = 3.0e38; out.size = 3u; out.i0 = i0; out.i1 = i1; out.i2 = i2;
+  let ab = b - a;
+  let ac = c - a;
+  let n = cross(ab, ac);
+  let nn = dot(n, n);
+  if (nn == 0.0) { return out; }
+  // Face region: the origin projects inside the triangle.
+  let va = dot(n, cross(b, c));
+  let vb = dot(n, cross(c, a));
+  let vc = dot(n, cross(a, b));
+  if (va >= 0.0 && vb >= 0.0 && vc >= 0.0) {
+    let q = n * (dot(n, a) / nn);
+    out.point = q; out.sqDist = dot(q, q);
+    return out;
+  }
+  let ap = -a; let bp = -b; let cp = -c;
+  let d1 = dot(ab, ap); let d2 = dot(ac, ap);
+  let d3 = dot(ab, bp); let d4 = dot(ac, bp);
+  let d5 = dot(ab, cp); let d6 = dot(ac, cp);
+  let unom = d4 - d3; let udenom = d5 - d6;
+  if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+    let toRecip = d1 - d3;
+    let q = a + ab * (d1 * select(0.0, 1.0 / toRecip, abs(toRecip) > GJK_RELATIVE_EPSILON));
+    out.point = q; out.sqDist = dot(q, q); out.size = 2u;
+    return out;
+  }
+  if (va <= 0.0 && d4 >= d3 && d5 >= d6) {
+    let toRecip = unom + udenom;
+    let q = b + (c - b) * (unom * select(0.0, 1.0 / toRecip, abs(toRecip) > GJK_RELATIVE_EPSILON));
+    out.point = q; out.sqDist = dot(q, q); out.size = 2u;
+    out.i0 = i1; out.i1 = i2;
+    return out;
+  }
+  if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+    let toRecip = d2 - d6;
+    let q = a + ac * (d2 * select(0.0, 1.0 / toRecip, abs(toRecip) > GJK_RELATIVE_EPSILON));
+    out.point = q; out.sqDist = dot(q, q); out.size = 2u;
+    out.i1 = i2;
+    return out;
+  }
+  if (d1 <= 0.0 && d2 <= 0.0) {
+    out.point = a; out.sqDist = dot(a, a); out.size = 1u;
+    return out;
+  }
+  if (d3 >= 0.0 && d3 >= d4) {
+    out.point = b; out.sqDist = dot(b, b); out.size = 1u;
+    out.i0 = i1; out.i1 = i1;
+    return out;
+  }
+  out.point = c; out.sqDist = dot(c, c); out.size = 1u;
+  out.i0 = i2; out.i1 = i2;
+  return out;
+}
+
+// PhysX GuGJKSimplex.cpp:144 closestPtPointTetrahedron. The retained face is
+// the *closest* of the tetrahedron faces the origin lies outside of, not the
+// first one in a fixed order; an enclosed origin reports a zero closest point
+// (which native GJK turns into the EPA path).
+fn closestPointOnTetrahedron(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> TriangleClosest {
+  var best: TriangleClosest;
+  best.point = vec3<f32>(0.0); best.sqDist = 3.0e38; best.size = 3u; best.i0 = 0u; best.i1 = 1u; best.i2 = 2u;
+  let ab = b - a; let ac = c - a; let ad = d - a;
+  let bd = d - b; let bc = c - b;
+  let faceNormal = cross(ab, ac);
+  let faceNormalLength = length(faceNormal);
+  if (faceNormalLength > 0.0 && abs(dot(faceNormal / faceNormalLength, ad)) < GJK_TETRAHEDRON_EPSILON) {
+    return closestPointOnTriangleBarycentric(a, b, c, 0u, 1u, 2u); // Flat tetrahedron.
+  }
+  // PhysX GuGJKSimplex.h:30 PointOutsideOfPlane4: a vertex is outside its
+  // opposite face when the face normal evaluates with the same sign for the
+  // face point and for that opposite vertex.
+  let v0 = cross(ab, ac); let v1 = cross(ac, ad);
+  let v2 = cross(ad, ab); let v3 = cross(bd, bc);
+  let outsideX = dot(v0, a) * dot(v0, d) >= 0.0;
+  let outsideY = dot(v1, a) * dot(v1, b) >= 0.0;
+  let outsideZ = dot(v2, a) * dot(v2, c) >= 0.0;
+  let outsideW = dot(v3, b) * dot(v3, a) >= 0.0;
+  if (!outsideX && !outsideY && !outsideZ && !outsideW) {
+    best.sqDist = 0.0; // PhysX returns V3Zero(): the origin is enclosed.
+    return best;
+  }
+  if (outsideX) { let face = closestPointOnTriangleBarycentric(a, b, c, 0u, 1u, 2u); if (face.sqDist <= best.sqDist) { best = face; } }
+  if (outsideY) { let face = closestPointOnTriangleBarycentric(a, c, d, 0u, 2u, 3u); if (face.sqDist <= best.sqDist) { best = face; } }
+  if (outsideZ) { let face = closestPointOnTriangleBarycentric(a, d, b, 0u, 3u, 1u); if (face.sqDist <= best.sqDist) { best = face; } }
+  if (outsideW) { let face = closestPointOnTriangleBarycentric(b, d, c, 1u, 3u, 2u); if (face.sqDist <= best.sqDist) { best = face; } }
+  return best;
+}
+
+// PhysX GuGJKSimplex.h:364 GJKCPairDoSimplex: the closest point on the simplex
+// that the reduction just retained. Every reduction branch drives its search
+// direction from this same point, so it also yields PhysX's dist.
+fn simplexClosestPoint(simplex: array<SupportVertex, 4>, count: u32) -> vec3<f32> {
+  if (count == 1u) { return simplex[0].m; }
+  if (count == 2u) {
+    let a = simplex[0].m;
+    let edge = simplex[1].m - a;
+    let denominator = dot(edge, edge);
+    if (denominator <= 0.0) { return a; }
+    return a + edge * clamp(dot(-a, edge) / denominator, 0.0, 1.0);
+  }
+  return closestPointOnTriangleBarycentric(simplex[0].m, simplex[1].m, simplex[2].m, 0u, 1u, 2u).point;
+}
+
 fn finite3(value: vec3<f32>) -> bool {
   return all(value == value) && all(abs(value) < vec3<f32>(1.0e30));
 }
@@ -556,6 +787,16 @@ fn main() {
   // support at its negation; GJK's support direction is therefore -seed.
   var direction = -shape.initialDirection.xyz;
   var status = 3u; // FAILED unless a bounded path proves a classification.
+  // PhysX GuGJKPenetration.h:93-108 terminates GJK from the closest point it
+  // has reached so far: dist is that point's length, relDif the 1.5%
+  // relative convergence band, and sumExpandedMargin the capsule radius +
+  // contactDist margin beyond which the shapes are not in contact at all.
+  let relDif = 0.999775;
+  let sumExpandedMargin = shape.semantics.x + shape.semantics.y;
+  // PhysX seeds dist to FMax() (GuGJKPenetration.h:110), so its very first
+  // iteration can never report convergence. Mirror that: the seed pass always
+  // inserts its support point before any convergence test applies.
+  var dist = 3.0e38;
   var usedIterations = 0u;
   var witnessA = vec3<f32>(0.0); var witnessB = vec3<f32>(0.0); var witnessNormal = vec3<f32>(0.0); var witnessDistance = 0.0;
   var witnessValid = false;
@@ -582,7 +823,15 @@ fn main() {
       if (params.pad1 != 0u) { result[traceBase + 13u] = vec4<f32>(f32(count),f32(count),0.0,3.0); }
       break;
     }
-    if (supportDot < -1.0e-7) {
+    // PhysX GuGJKPenetration.h:204-212. v is the unit vector from the origin
+    // to the simplex's closest point and the support is sampled at -v, so
+    // reprojecting that support onto v yields vw. PhysX stops when the support
+    // has already passed the contact margin (GJK_NON_INTERSECT) or can no
+    // longer improve the closest distance by more than relDif (GJK_CONTACT).
+    // An absolute epsilon here instead aborts one support point too early and
+    // leaves a simplex that does not contain the true closest feature.
+    let vw = -supportDot / max(length(direction), 1.0e-30);
+    if (vw > sumExpandedMargin || vw > dist * relDif) {
       var closestSegment = vec3<f32>(0.0); var closestBox = vec3<f32>(0.0);
       let coreDistance = coreSegmentBoxClosestPoints(&closestSegment, &closestBox);
       // Native GuGJKPenetration: sumExpandedMargin = capsule radius +
@@ -621,10 +870,29 @@ fn main() {
       decision = triangleSimplex(&simplex, &count, &direction);
     } else {
       let a = simplex[0].m; let b = simplex[1].m; let c = simplex[2].m; let d = simplex[3].m;
-      if (outsideFace(a, b, c, d)) { count = 3u; decision = 40u + triangleSimplex(&simplex, &count, &direction); }
-      else if (outsideFace(a, c, d, b)) { simplex[1] = simplex[2]; simplex[2] = simplex[3]; count = 3u; decision = 60u + triangleSimplex(&simplex, &count, &direction); }
-      else if (outsideFace(a, d, b, c)) { let oldB = simplex[1]; simplex[1] = simplex[3]; simplex[2] = oldB; count = 3u; decision = 80u + triangleSimplex(&simplex, &count, &direction); }
-      else { status = 2u; terminal = 2u; decision = 100u; } // OVERLAP_REQUIRES_EPA.
+      // PhysX GuGJKSimplex.cpp:144 keeps the *closest* of the tetrahedron
+      // faces the origin lies outside of. Keeping the first outside face in a
+      // fixed order instead can discard the face that actually holds the
+      // closest point, and with it the minimum-distance witness.
+      let tetra = closestPointOnTetrahedron(a, b, c, d);
+      if (tetra.sqDist == 0.0) {
+        status = 2u; terminal = 2u; decision = 100u; // OVERLAP_REQUIRES_EPA; origin enclosed.
+      } else {
+        let kept0 = simplex[tetra.i0];
+        let kept1 = simplex[tetra.i1];
+        let kept2 = simplex[tetra.i2];
+        simplex[0] = kept0; simplex[1] = kept1; simplex[2] = kept2;
+        count = tetra.size;
+        if (count == 3u) { decision = 100u + triangleSimplex(&simplex, &count, &direction); }
+        else if (count == 2u) { decision = 120u + lineSimplex(&simplex, &count, &direction); }
+        else { direction = -simplex[0].m; decision = 130u; }
+      }
+    }
+    if (terminal == 0u) {
+      // PhysX GuGJKPenetration.h:248-250: dist is the retained simplex's
+      // closest-point distance, and it is what the next iteration's
+      // convergence test measures the new support against.
+      dist = length(simplexClosestPoint(simplex, count));
     }
     if (!finite3(direction)) { status = 3u; terminal = 3u; }
     if (terminal == 0u && dot(direction, direction) < 1.0e-20) { status = 2u; terminal = 2u; } // Core overlap; native PCM enters EPA.

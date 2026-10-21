@@ -42,14 +42,25 @@ and the run appears to hang forever. The server **must** be rooted at the
 repository, with the example addressed by its repo-relative path. This is why
 earlier attempts stalled.
 
-## First real result: FAIL
+## Current result: FAIL at `corner/capsule/box EE candidate 1` (2026-10-21)
 
-Runs in ~13.5s on the real GPU (Chrome reports a genuine Windows adapter; no
+Runs in ~4s on the real GPU (Chrome reports a genuine Windows adapter; no
 CPU/software adapter is substituted, and none is permitted as gate evidence).
 
-Reached: `M19_SUPPORT_MAPPING_PASS`, `M19_GJK_PASS`.
+Reached: `M19_SUPPORT_MAPPING_PASS`, `M19_GJK_PASS`, and the whole VF stage.
 
-Failed at `near-parallel-edge/capsule/box` — assertion `main.js:794`:
+Fails at `corner/capsule/box` — assertion `main.js:847` (the EE candidate
+compare). Only the witness points fail; normal `5.05e-7` and penetration
+`8.9e-8` are well inside their `2e-5`/`2e-4` budgets, and candidate 0 passes.
+**This fixture is a degenerate oracle entry** — full numerical proof in
+`docs/M19_EE_DEGENERATE_ORACLE.md`. The EE shader is a faithful transcription
+of `generateEE`; the recorded witness is a float32 rounding artifact and cannot
+be reproduced by any float32 evaluation.
+
+## Historical first result: FAIL at `near-parallel-edge` (superseded)
+
+The gate's first automated run failed one stage earlier, at
+`near-parallel-edge/capsule/box` — assertion `main.js:794`:
 
 | metric | measured | gate |
 |---|---|---|
@@ -109,5 +120,8 @@ pre-change artifact exists to diff against (the checkpoint commit
 
 ## Status
 
-Automated and cheap to re-run (~13.5s per iteration). Production capsule/box
-remains **UNSUPPORTED**, M19 **ACTIVE**, gate **CLOSED**, M20 **NOT STARTED**.
+Automated and cheap to re-run (~4s per iteration). The VF failure recorded
+below is **fixed**; the gate now advances to the EE stage and fails on a
+degenerate oracle entry (`docs/M19_EE_DEGENERATE_ORACLE.md`). Production
+capsule/box remains **UNSUPPORTED**, M19 **not PASS**, gate **exit 1**, M20
+**NOT STARTED**.

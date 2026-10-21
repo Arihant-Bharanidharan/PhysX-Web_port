@@ -251,3 +251,26 @@ Flow GPU environment audit (2026-09-22): the upstream standalone GPU path was ex
   provenance is now explicit. Backend/corpus versions are 13/22 and static ESM
   checks pass; GPU runtime verification remains pending. M19 ACTIVE, M20 NOT
   STARTED.
+- M19 VF port and degenerate EE oracle entry (2026-10-21): the automated gate
+  (`node scripts/m19_headless.mjs`) is now the sole PASS authority and exits 1.
+  Reached `M19_SUPPORT_MAPPING_PASS`, `M19_GJK_PASS`, and the entire VF stage.
+  Two fixes landed and are verified: (1) the GJK simplex/termination fixes
+  porting `GJKCPairDoSimplex`, `closestPtPointTetrahedron`, and the
+  `GuGJKPenetration.h` convergence test; (2) a literal WGSL port of
+  `Gu::findRotationMatrixFromZAxis` and `Gu::contains` replacing the
+  axis-aligned VF containment test, which cleared the previous
+  `VF candidate-count mismatch: WGSL=1, PhysX=0` failure. `corpus-08` VF now
+  matches native. The gate fails one stage later at
+  `corner/capsule/box EE candidate 1` (witness points only; normal `5.05e-7`
+  and penetration `8.9e-8` pass their `2e-5`/`2e-4` budgets, and candidate 0
+  passes). This is a degenerate oracle entry, not a porting bug: `generateEE`
+  divides by `-2.53e-7` on a `nom` that cancels `O(0.147)` terms down to
+  `3.6e-7` (5.61 digits). Feeding `generateEE` the oracle's own recorded
+  normal yields no candidate under any of six `V3Dot` association models, and
+  exact double math gives `edgeT=1.4300`, outside the `[-0.005,1.005]` band.
+  An exhaustive 2646-evaluation sweep (6 associations x 21x21 normal-ulp grid)
+  found 0 evaluations within the `2e-4` tolerance; the best miss is `3.67e-4`.
+  Full proof in `docs/M19_EE_DEGENERATE_ORACLE.md`. No tolerance was loosened,
+  no fixture skipped or altered, and no oracle value edited. M0 remains PASS
+  (`./scripts/test-m0.sh` exit 0). M19 **not PASS**, capsule/box
+  **UNSUPPORTED**, M20 **NOT STARTED**.

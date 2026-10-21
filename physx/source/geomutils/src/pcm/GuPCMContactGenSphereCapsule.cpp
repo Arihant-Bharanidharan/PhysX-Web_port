@@ -375,7 +375,9 @@ static void generatedContactsEEContacts(const CapsuleV& capsule, const Polygonal
 
 	for (PxU32 rStart = 0, rEnd = PxU32(referencePolygon.mNbVerts - 1), edgeOrdinal = 0; rStart < referencePolygon.mNbVerts; rEnd = rStart++, ++edgeOrdinal)
 	{
+		#if defined(PXW_M19_PCM_TRACE)
 		const PxU32 contactsBeforeEdge = numContacts;
+		#endif
 		generateEE(capsule.p0, capsule.p1, contactNormal,points0In0[rStart], points0In0[rEnd], aToB, manifoldContacts, numContacts, inflatedRadius);
 		#if defined(PXW_M19_PCM_TRACE)
 		const char* const traceFixture = activeM19TraceFixture();
@@ -451,7 +453,9 @@ bool Gu::generateCapsuleBoxFullContactManifold(const CapsuleV& capsule, const Po
 	#endif
 	if(faceContacts < 2)
 	{
+		#if defined(PXW_M19_PCM_TRACE)
 		const PxU32 eeStart = numContacts;
+		#endif
 		generatedContactsEEContacts(capsule, polyData, *referencePolygon, map, aToB, manifoldContacts, numContacts, contactDist, normal);
 		#if defined(PXW_M19_PCM_TRACE)
 		if(traceM19)
