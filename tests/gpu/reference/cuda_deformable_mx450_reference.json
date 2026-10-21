@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "subsystem": "deformable_surface",
+  "backend": "native-cuda",
+  "gpu": "NVIDIA GeForce MX450",
+  "cuda_version": "12.8",
+  "dt": 0.0166666667,
+  "frames": 30,
+  "asset": {"topology": "4x4 grid", "vertices": 16, "triangles": 18, "anchored_vertices": 4},
+  "initial_sample": [-1.0, 4.0, -1.0],
+  "final_sample": [-1.000003, 2.744071, -1.0],
+  "repeat_runs": 3,
+  "repeat_spread": 0.0,
+  "tolerances": {"finite": true, "minimum_downward_displacement": 0.001},
+  "result": "pass"
+}

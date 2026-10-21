@@ -1,0 +1,151 @@
+MSBuild version 17.14.60+43b635718 for .NET Framework
+
+  nvflowshadercompiler.vcxproj -> D:\physx-web\flow\_build\windows-x86_64\release\nvflowshadercompiler.exe
+  nvflowshadertool.vcxproj -> D:\physx-web\flow\_build\windows-x86_64\release\nvflowshadertool.exe
+  nvflow.vcxproj -> D:\physx-web\flow\_build\windows-x86_64\release\nvflow.dll
+  nvflow_rtx.vcxproj -> D:\physx-web\flow\_build\windows-x86_64\release\nvflow_rtx.dll
+  NvFlowPreprocessor.cpp
+  NvFlowString.cpp
+  DebugVolume.cpp
+  EllipsoidRaster.cpp
+  EmitterBox.cpp
+  EmitterMesh.cpp
+  EmitterNanoVdb.cpp
+  EmitterPoint.cpp
+  EmitterSphere.cpp
+  EmitterTexture.cpp
+  Grid.cpp
+  GridOpt.cpp
+  GridParams.cpp
+  NvFlowExt.cpp
+  RadixSort.cpp
+  RayMarch.cpp
+  Shadow.cpp
+  ThreadPool.cpp
+  BufferCPU.cpp
+  ComputePipelineCPU.cpp
+  Generating Code...
+  Compiling...
+  ContextCPU.cpp
+  DeviceCPU.cpp
+  NvFlowDeviceCPU.cpp
+  TextureCPU.cpp
+  ContextOpt.cpp
+  BufferVulkan.cpp
+  ComputePipelineVulkan.cpp
+  ContextVulkan.cpp
+  DeviceUtilsVulkan.cpp
+  DeviceVulkan.cpp
+  NvFlowDeviceVulkan.cpp
+  TextureVulkan.cpp
+  Generating Code...
+     Creating library ..\..\..\_build\windows-x86_64\release\nvflowext.lib and object ..\..\..\_build\windows-x86_64\release\nvflowext.exp
+  nvflowext.vcxproj -> D:\physx-web\flow\_build\windows-x86_64\release\nvflowext.dll
+  NvFlowProcessList: "../../../_build/windows-x86_64/release/nvflowshadercompiler.exe" "../../../source/nvfloweditor/shaders/ImguiTileScanCS.hlsl" "../../../_generated/windows-x86_64/release/nvfloweditor/shaders/ImguiTileScanCS.hlsl" "../../../include/nvflow/" "../../../include/nvflow/shaders/" "../../../source/nvfloweditor/shaders/"
+  	 Building ../../../source/nvfloweditor/shaders/ImguiTileScanCS.hlsl
+  
+EXEC : warning 50011: Slang's SPIR-V backend only supports SPIR-V version 1.3 and later. Use `-emit-spirv-via-glsl` option to produce SPIR-V 1.0 through 1.2. [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+  
+  NvFlowProcessList: "../../../_build/windows-x86_64/release/nvflowshadercompiler.exe" "../../../source/nvfloweditor/shaders/ImguiBuildCS.hlsl" "../../../_generated/windows-x86_64/release/nvfloweditor/shaders/ImguiBuildCS.hlsl" "../../../include/nvflow/" "../../../include/nvflow/shaders/" "../../../source/nvfloweditor/shaders/"
+  	 Building ../../../source/nvfloweditor/shaders/ImguiBuildCS.hlsl
+  
+EXEC : warning 50011: Slang's SPIR-V backend only supports SPIR-V version 1.3 and later. Use `-emit-spirv-via-glsl` option to produce SPIR-V 1.0 through 1.2. [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+  
+  NvFlowProcessList: "../../../_build/windows-x86_64/release/nvflowshadercompiler.exe" "../../../source/nvfloweditor/shaders/ImguiTextureUploadCS.hlsl" "../../../_generated/windows-x86_64/release/nvfloweditor/shaders/ImguiTextureUploadCS.hlsl" "../../../include/nvflow/" "../../../include/nvflow/shaders/" "../../../source/nvfloweditor/shaders/"
+  	 Building ../../../source/nvfloweditor/shaders/ImguiTextureUploadCS.hlsl
+  
+EXEC : warning 50011: Slang's SPIR-V backend only supports SPIR-V version 1.3 and later. Use `-emit-spirv-via-glsl` option to produce SPIR-V 1.0 through 1.2. [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+  
+  NvFlowProcessList: "../../../_build/windows-x86_64/release/nvflowshadercompiler.exe" "../../../source/nvfloweditor/shaders/ImguiTileCountCS.hlsl" "../../../_generated/windows-x86_64/release/nvfloweditor/shaders/ImguiTileCountCS.hlsl" "../../../include/nvflow/" "../../../include/nvflow/shaders/" "../../../source/nvfloweditor/shaders/"
+  	 Building ../../../source/nvfloweditor/shaders/ImguiTileCountCS.hlsl
+  
+EXEC : warning 50011: Slang's SPIR-V backend only supports SPIR-V version 1.3 and later. Use `-emit-spirv-via-glsl` option to produce SPIR-V 1.0 through 1.2. [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+  
+  NvFlowProcessList: "../../../_build/windows-x86_64/release/nvflowshadercompiler.exe" "../../../source/nvfloweditor/shaders/ShapeCS.hlsl" "../../../_generated/windows-x86_64/release/nvfloweditor/shaders/ShapeCS.hlsl" "../../../include/nvflow/" "../../../include/nvflow/shaders/" "../../../source/nvfloweditor/shaders/"
+  	 Building ../../../source/nvfloweditor/shaders/ShapeCS.hlsl
+  
+EXEC : warning 50011: Slang's SPIR-V backend only supports SPIR-V version 1.3 and later. Use `-emit-spirv-via-glsl` option to produce SPIR-V 1.0 through 1.2. [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+  
+  NvFlowProcessList: "../../../_build/windows-x86_64/release/nvflowshadercompiler.exe" "../../../source/nvfloweditor/shaders/ImguiTileCS.hlsl" "../../../_generated/windows-x86_64/release/nvfloweditor/shaders/ImguiTileCS.hlsl" "../../../include/nvflow/" "../../../include/nvflow/shaders/" "../../../source/nvfloweditor/shaders/"
+  	 Building ../../../source/nvfloweditor/shaders/ImguiTileCS.hlsl
+  
+EXEC : warning 50011: Slang's SPIR-V backend only supports SPIR-V version 1.3 and later. Use `-emit-spirv-via-glsl` option to produce SPIR-V 1.0 through 1.2. [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+  
+  NvFlowProcessList: "../../../_build/windows-x86_64/release/nvflowshadercompiler.exe" "../../../source/nvfloweditor/shaders/ImguiCS.hlsl" "../../../_generated/windows-x86_64/release/nvfloweditor/shaders/ImguiCS.hlsl" "../../../include/nvflow/" "../../../include/nvflow/shaders/" "../../../source/nvfloweditor/shaders/"
+  	 Building ../../../source/nvfloweditor/shaders/ImguiCS.hlsl
+  
+EXEC : warning 50011: Slang's SPIR-V backend only supports SPIR-V version 1.3 and later. Use `-emit-spirv-via-glsl` option to produce SPIR-V 1.0 through 1.2. [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+  
+  imgui.cpp
+  imgui_demo.cpp
+  imgui_draw.cpp
+  imgui_widgets.cpp
+  NvFlowPreprocessor.cpp
+  NvFlowString.cpp
+  Camera.cpp
+  EditorCompute.cpp
+  EditorFlow.cpp
+  EditorFlowStages.cpp
+  EditorGlfw.cpp
+  EditorImgui.cpp
+  FrameCapture.cpp
+  ImguiRenderer.cpp
+  NvFlowEditor.cpp
+  ShapeRenderer.cpp
+  StandaloneTest.cpp
+  Test.cpp
+  Generating Code...
+D:\physx-web\flow\source\nvfloweditor\EditorGlfw.cpp(189,1): error C2220: the following warning is treated as an error [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+D:\physx-web\flow\source\nvfloweditor\EditorGlfw.cpp(189,1): warning C4756: overflow in constant arithmetic [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+D:\physx-web\flow\source\nvfloweditor\EditorGlfw.cpp(201,1): warning C4756: overflow in constant arithmetic [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+D:\physx-web\flow\shared\NvFlowMath.h(398,1): error C2220: the following warning is treated as an error [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+D:\physx-web\flow\shared\NvFlowMath.h(370,1): error C2220: the following warning is treated as an error [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+D:\physx-web\flow\shared\NvFlowMath.h(398,1): warning C4756: overflow in constant arithmetic [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+D:\physx-web\flow\shared\NvFlowMath.h(370,1): warning C4756: overflow in constant arithmetic [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+D:\physx-web\flow\source\nvfloweditor\Camera.cpp(121,1): warning C4756: overflow in constant arithmetic [D:\physx-web\flow\_compiler\vs2022\nvfloweditor\nvfloweditor.vcxproj]
+  NvFlowPreprocessor.cpp
+  NvFlowString.cpp
+  DebugVolume.cpp
+  EllipsoidRaster.cpp
+  EmitterBox.cpp
+  EmitterMesh.cpp
+  EmitterNanoVdb.cpp
+  EmitterPoint.cpp
+  EmitterSphere.cpp
+  EmitterTexture.cpp
+  Grid.cpp
+  GridOpt.cpp
+  GridParams.cpp
+  NvFlowExt.cpp
+  RadixSort.cpp
+  RayMarch.cpp
+  Shadow.cpp
+  ThreadPool.cpp
+  BufferCPU.cpp
+  ComputePipelineCPU.cpp
+  Generating Code...
+D:\physx-web\flow\include\nvflowext\shaders\NvFlowRayMarchUtils.h(244,1): error C2220: the following warning is treated as an error [D:\physx-web\flow\_compiler\vs2022\nvflowext_rtx\nvflowext_rtx.vcxproj]
+D:\physx-web\flow\include\nvflowext\shaders\NvFlowRayMarchUtils.h(244,1): warning C4756: overflow in constant arithmetic [D:\physx-web\flow\_compiler\vs2022\nvflowext_rtx\nvflowext_rtx.vcxproj]
+D:\physx-web\flow\source\nvflowext\EmitterMesh.cpp(465,1): error C2220: the following warning is treated as an error [D:\physx-web\flow\_compiler\vs2022\nvflowext_rtx\nvflowext_rtx.vcxproj]
+D:\physx-web\flow\source\nvflowext\EmitterMesh.cpp(465,1): warning C4756: overflow in constant arithmetic [D:\physx-web\flow\_compiler\vs2022\nvflowext_rtx\nvflowext_rtx.vcxproj]
+D:\physx-web\flow\source\nvflowext\EmitterMesh.cpp(465,1): warning C4756: overflow in constant arithmetic [D:\physx-web\flow\_compiler\vs2022\nvflowext_rtx\nvflowext_rtx.vcxproj]
+D:\physx-web\flow\source\nvflowext\EmitterMesh.cpp(465,1): warning C4756: overflow in constant arithmetic [D:\physx-web\flow\_compiler\vs2022\nvflowext_rtx\nvflowext_rtx.vcxproj]
+D:\physx-web\flow\source\nvflowext\EmitterMesh.cpp(465,1): warning C4756: overflow in constant arithmetic [D:\physx-web\flow\_compiler\vs2022\nvflowext_rtx\nvflowext_rtx.vcxproj]
+D:\physx-web\flow\source\nvflowext\EmitterMesh.cpp(466,1): warning C4756: overflow in constant arithmetic [D:\physx-web\flow\_compiler\vs2022\nvflowext_rtx\nvflowext_rtx.vcxproj]
+D:\physx-web\flow\source\nvflowext\EmitterMesh.cpp(466,1): warning C4756: overflow in constant arithmetic [D:\physx-web\flow\_compiler\vs2022\nvflowext_rtx\nvflowext_rtx.vcxproj]
+D:\physx-web\flow\source\nvflowext\EmitterMesh.cpp(466,1): warning C4756: overflow in constant arithmetic [D:\physx-web\flow\_compiler\vs2022\nvflowext_rtx\nvflowext_rtx.vcxproj]
+D:\physx-web\flow\source\nvflowext\EmitterMesh.cpp(466,1): warning C4756: overflow in constant arithmetic [D:\physx-web\flow\_compiler\vs2022\nvflowext_rtx\nvflowext_rtx.vcxproj]
+  Compiling...
+  ContextCPU.cpp
+  DeviceCPU.cpp
+  NvFlowDeviceCPU.cpp
+  TextureCPU.cpp
+  ContextOpt.cpp
+  BufferVulkan.cpp
+  ComputePipelineVulkan.cpp
+  ContextVulkan.cpp
+  DeviceUtilsVulkan.cpp
+  DeviceVulkan.cpp
+  NvFlowDeviceVulkan.cpp
+  TextureVulkan.cpp
+  Generating Code...

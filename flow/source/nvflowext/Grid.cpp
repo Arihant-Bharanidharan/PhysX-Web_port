@@ -35,11 +35,55 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <chrono>
+#include <stdio.h>
 
 #include "NvFlowTimer.h"
 
 namespace NvFlowGridSimple
 {
+    static bool flowOracleDiagnosticsEnabled()
+    {
+#if defined(_WIN32)
+        size_t valueLength = 0u;
+        char value[8] = {};
+        return getenv_s(&valueLength, value, sizeof(value), "FLOW_ORACLE_DIAGNOSTICS") == 0 && value[0] == '1';
+#else
+        const char* value = getenv("FLOW_ORACLE_DIAGNOSTICS");
+        return value && value[0] == '1';
+#endif
+    }
+
+    static void flowOracleGridInitMark(const char* stage, const char* event)
+    {
+        if (!flowOracleDiagnosticsEnabled()) return;
+        static std::chrono::steady_clock::time_point stageStart;
+        const auto now = std::chrono::steady_clock::now();
+        if (strcmp(event, "end") == 0)
+            printf("[FLOW_ORACLE] frame=0 stage=grid_init.%s event=end elapsed_ms=%.3f\n", stage, std::chrono::duration<double, std::milli>(now - stageStart).count());
+        else
+        {
+            stageStart = now;
+            printf("[FLOW_ORACLE] frame=0 stage=grid_init.%s event=begin\n", stage);
+        }
+        fflush(stdout);
+    }
+
+    static void flowOracleGridTailMark(const char* step, const char* event)
+    {
+        if (!flowOracleDiagnosticsEnabled()) return;
+        fprintf(stderr, "[GRID_CREATE] step=%s event=%s\n", step, event);
+        fflush(stderr);
+    }
+
+    struct FlowOracleGridExitMarker
+    {
+        ~FlowOracleGridExitMarker()
+        {
+            flowOracleGridTailMark("scope_exit", "mark");
+        }
+    };
+
     static const NvFlowUint densityLevelIdx = 0u;
     static const NvFlowUint velocityLevelIdx = 1u;
 
@@ -257,6 +301,7 @@ namespace NvFlowGridSimple
 
     NvFlowGrid* createGrid(NvFlowContextInterface* contextInterface, NvFlowContext* context, NvFlowOpList* opListIn, NvFlowExtOpList* extOpListIn, const NvFlowGridDesc* desc)
     {
+        FlowOracleGridExitMarker exitMarker;
         auto ptr = new Grid();
 
         TimeStepper_init(&ptr->timeStepper);
@@ -318,14 +363,18 @@ namespace NvFlowGridSimple
         name##_pinsIn.contextInterface = &ptr->contextInterface; \
         name##_pinsIn.context = context; \
         NvFlow##name##PinsOut name##_pinsOut = {}; \
-        NvFlow##name##_init(&ptr->m##name, opList.p##name(), &name##_pinsIn, &name##_pinsOut);
+        flowOracleGridInitMark(#name, "begin"); \
+        NvFlow##name##_init(&ptr->m##name, opList.p##name(), &name##_pinsIn, &name##_pinsOut); \
+        flowOracleGridInitMark(#name, "end");
 
 #define NV_FLOW_OP_CREATE_EXT(name) \
         NvFlow##name##PinsIn name##_pinsIn = {}; \
         name##_pinsIn.contextInterface = &ptr->contextInterface; \
         name##_pinsIn.context = context; \
         NvFlow##name##PinsOut name##_pinsOut = {}; \
-        NvFlow##name##_init(&ptr->m##name, extOpList.p##name(), &name##_pinsIn, &name##_pinsOut);
+        flowOracleGridInitMark(#name, "begin"); \
+        NvFlow##name##_init(&ptr->m##name, extOpList.p##name(), &name##_pinsIn, &name##_pinsOut); \
+        flowOracleGridInitMark(#name, "end");
 
         NV_FLOW_OP_CREATE(SparseNanoVdbExport);
         NV_FLOW_OP_CREATE(AdvectionCombustionDensity);
@@ -357,25 +406,64 @@ namespace NvFlowGridSimple
 
 #undef NV_FLOW_OP_CREATE
 
+        flowOracleGridTailMark("after_last_operator", "mark");
+        flowOracleGridTailMark("before_tail_region", "mark");
+
+        flowOracleGridTailMark("texture_velocity", "begin");
         NvFlowTextureVariable_init(&ptr->contextInterface, &ptr->velocityVariable);
+        flowOracleGridTailMark("texture_velocity", "end");
+        flowOracleGridTailMark("texture_density", "begin");
         NvFlowTextureVariable_init(&ptr->contextInterface, &ptr->densityVariable);
+        flowOracleGridTailMark("texture_density", "end");
+        flowOracleGridTailMark("texture_density_interp", "begin");
         NvFlowTextureVariable_init(&ptr->contextInterface, &ptr->densityInterpVariable);
+        flowOracleGridTailMark("texture_density_interp", "end");
+        flowOracleGridTailMark("texture_coarse_density", "begin");
         NvFlowTextureVariable_init(&ptr->contextInterface, &ptr->coarseDensityVariable);
+        flowOracleGridTailMark("texture_coarse_density", "end");
+        flowOracleGridTailMark("texture_voxel_weight_fine", "begin");
         NvFlowTextureVariable_init(&ptr->contextInterface, &ptr->voxelWeightFineVariable);
+        flowOracleGridTailMark("texture_voxel_weight_fine", "end");
+        flowOracleGridTailMark("texture_voxel_weight_coarse", "begin");
         NvFlowTextureVariable_init(&ptr->contextInterface, &ptr->voxelWeightCoarseVariable);
+        flowOracleGridTailMark("texture_voxel_weight_coarse", "end");
+        flowOracleGridTailMark("texture_shadow", "begin");
         NvFlowTextureVariable_init(&ptr->contextInterface, &ptr->shadowVariable);
+        flowOracleGridTailMark("texture_shadow", "end");
+        flowOracleGridTailMark("texture_colormap", "begin");
         NvFlowTextureVariable_init(&ptr->contextInterface, &ptr->colormapVariable);
+        flowOracleGridTailMark("texture_colormap", "end");
 
+        flowOracleGridTailMark("buffer_temperature_nanovdb", "begin");
         NvFlowBufferVariable_init(&ptr->contextInterface, &ptr->temperatureNanoVdbVariable);
+        flowOracleGridTailMark("buffer_temperature_nanovdb", "end");
+        flowOracleGridTailMark("buffer_fuel_nanovdb", "begin");
         NvFlowBufferVariable_init(&ptr->contextInterface, &ptr->fuelNanoVdbVariable);
+        flowOracleGridTailMark("buffer_fuel_nanovdb", "end");
+        flowOracleGridTailMark("buffer_burn_nanovdb", "begin");
         NvFlowBufferVariable_init(&ptr->contextInterface, &ptr->burnNanoVdbVariable);
+        flowOracleGridTailMark("buffer_burn_nanovdb", "end");
+        flowOracleGridTailMark("buffer_smoke_nanovdb", "begin");
         NvFlowBufferVariable_init(&ptr->contextInterface, &ptr->smokeNanoVdbVariable);
+        flowOracleGridTailMark("buffer_smoke_nanovdb", "end");
+        flowOracleGridTailMark("buffer_velocity_nanovdb", "begin");
         NvFlowBufferVariable_init(&ptr->contextInterface, &ptr->velocityNanoVdbVariable);
+        flowOracleGridTailMark("buffer_velocity_nanovdb", "end");
+        flowOracleGridTailMark("buffer_divergence_nanovdb", "begin");
         NvFlowBufferVariable_init(&ptr->contextInterface, &ptr->divergenceNanoVdbVariable);
+        flowOracleGridTailMark("buffer_divergence_nanovdb", "end");
 
+        flowOracleGridTailMark("texture_splat_density", "begin");
         NvFlowTextureVariable_init(&ptr->contextInterface, &ptr->splatDensityVariable);
+        flowOracleGridTailMark("texture_splat_density", "end");
 
-        return cast(ptr);
+        flowOracleGridTailMark("after_tail_region", "mark");
+        flowOracleGridTailMark("before_return", "mark");
+        flowOracleGridTailMark("grid_create", "end");
+
+        NvFlowGrid* returnValue = cast(ptr);
+        flowOracleGridTailMark("return_value_ready", "mark");
+        return returnValue;
     }
 
     void destroyGrid(NvFlowContext* context, NvFlowGrid* grid)

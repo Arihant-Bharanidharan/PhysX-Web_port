@@ -36,6 +36,7 @@
 #include "NvBlastExtAuthoringBooleanToolImpl.h"
 #include "NvBlastExtAuthoringTriangulator.h"
 #include "NvBlastExtAuthoringPerlinNoise.h"
+#include <cstdio>
 #include <NvBlastNvSharedHelpers.h>
 
 #include <vector>

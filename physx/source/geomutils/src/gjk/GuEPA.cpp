@@ -8,12 +8,24 @@
 #include "GuGJKSimplex.h"
 #include "CmPriorityQueue.h"
 #include "foundation/PxAllocator.h"
+#if defined(PXW_M19_PCM_TRACE)
+#include <cstdio>
+#endif
 
 namespace physx
 {
 namespace Gu
 {
 	using namespace aos;
+
+#if defined(PXW_M19_PCM_TRACE)
+	static void traceM19EpaVec(const char* label, const Vec3VArg v)
+	{
+		PxReal x = 0.0f, y = 0.0f, z = 0.0f;
+		FStore(V3GetX(v), &x); FStore(V3GetY(v), &y); FStore(V3GetZ(v), &z);
+		std::printf("M19EPA|%s=(%.9g,%.9g,%.9g)\n", label, double(x), double(y), double(z));
+	}
+#endif
 
 	class ConvexV;
 
@@ -89,6 +101,10 @@ namespace Gu
 			A[i] = a.supportPoint(aInd[i]);
 			B[i] = b.supportPoint(bInd[i]);
 		}
+	#if defined(PXW_M19_PCM_TRACE)
+		std::printf("M19EPA|entry|size=%u|source=indices\n", unsigned(size));
+		for(PxU32 i=0; i<size; ++i) { const Vec3V q = V3Sub(A[i], B[i]); char label[32]; std::snprintf(label, sizeof(label), "entry_m%u", unsigned(i)); traceM19EpaVec(label, q); }
+	#endif
 		
 		EPA epa;
 
@@ -103,6 +119,10 @@ namespace Gu
 	
 		const Vec3V* A = aPnt;
 		const Vec3V* B = bPnt;
+	#if defined(PXW_M19_PCM_TRACE)
+		std::printf("M19EPA|entry|size=%u|source=points\n", unsigned(size));
+		for(PxU32 i=0; i<size; ++i) { const Vec3V q = V3Sub(A[i], B[i]); char label[32]; std::snprintf(label, sizeof(label), "entry_m%u", unsigned(i)); traceM19EpaVec(label, q); }
+	#endif
 		
 		EPA epa;
 
@@ -286,9 +306,21 @@ namespace Gu
 	bool EPA::expandTriangle(PxI32& numVerts, const FloatVArg upperBound)
 	{
 		numVerts = 3;
+	#if defined(PXW_M19_PCM_TRACE)
+		const Vec3V q0 = V3Sub(aBuf[0], bBuf[0]);
+		const Vec3V q1 = V3Sub(aBuf[1], bBuf[1]);
+		const Vec3V q2 = V3Sub(aBuf[2], bBuf[2]);
+		const Vec3V n = V3Cross(V3Sub(q1, q0), V3Sub(q2, q0));
+		traceM19EpaVec("size3_m0", q0); traceM19EpaVec("size3_m1", q1); traceM19EpaVec("size3_m2", q2);
+		traceM19EpaVec("size3_normal_raw", n);
+	#endif
 
 		Facet * PX_RESTRICT f0 = addFacet(0, 1, 2, upperBound);
 		Facet * PX_RESTRICT f1 = addFacet(1, 0, 2, upperBound);
+	#if defined(PXW_M19_PCM_TRACE)
+		std::printf("M19EPA|size3_facets|f0_heap=%s|f1_heap=%s|f0_dist=%.9g|f1_dist=%.9g\n",
+			f0->m_inHeap ? "true" : "false", f1->m_inHeap ? "true" : "false", double(f0->m_planeDist), double(f1->m_planeDist));
+	#endif
 
 		if(heap.empty())
 			return false;

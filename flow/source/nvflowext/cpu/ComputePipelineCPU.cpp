@@ -106,6 +106,16 @@ void computePipeline_dispatch(Context* context, const NvFlowPassComputeParams* p
         ptr->resources[idx] = dstResource;
     }
 
+    // The CPU backend expects an explicitly generated native callback in
+    // bytecode.data. GPU shader blobs (SPIR-V/DXIL) are not callable CPU
+    // functions; never jump through a missing or non-native payload.
+    if (ptr->desc.bytecode.data == nullptr || ptr->desc.bytecode.sizeInBytes == 0u)
+    {
+        context->logPrint(eNvFlowLogLevel_error,
+                          "NvFlow CPU compute dispatch skipped: no native CPU shader callback was provided");
+        return;
+    }
+
     computePipeline_mainBlock_t mainBlock = (computePipeline_mainBlock_t)ptr->desc.bytecode.data;
 
     NvFlowUint totalBlocks = params->gridDim.x * params->gridDim.y * params->gridDim.z;

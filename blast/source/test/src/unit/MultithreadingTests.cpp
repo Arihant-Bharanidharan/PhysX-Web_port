@@ -345,11 +345,11 @@ public:
                 {
                     GeneratorAsset::Vec3 localPos = settings.extents*GeneratorAsset::Vec3((float)rand() / RAND_MAX - 0.5f, (float)rand() / RAND_MAX - 0.5f, (float)rand() / RAND_MAX - 0.5f);
                     auto newTask = std::unique_ptr<DamageActorTask>(new DamageActorTask(actor, &testAsset, localPos, relativeDamageRadius, relativeDamageRadius*1.2f, compressiveDamage, actorTestFunction));
-                    dispatcher.addTask(std::move(newTask));
+                    dispatcher.addTask(TaskDispatcher::TaskPtr(newTask.release()));
                 };
 
                 // on task finished function for dispatcher (main thread)
-                TaskDispatcher::OnTaskFinishedFunction onTaskFinishedFunction = [&](TaskDispatcher& dispatcher, std::unique_ptr<TaskDispatcher::Task> task) {
+                TaskDispatcher::OnTaskFinishedFunction onTaskFinishedFunction = [&](TaskDispatcher& dispatcher, TaskDispatcher::TaskPtr task) {
                     const DamageActorTask* damageTask = static_cast<const DamageActorTask*>(task.get());
                     const std::set<NvBlastActor*>& actors = damageTask->getResult();
                     for (NvBlastActor* actor : actors)

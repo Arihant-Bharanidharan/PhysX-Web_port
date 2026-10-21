@@ -1,0 +1,59 @@
+# PhysX-Web build outputs and generated artifacts.
+# Milestone evidence (tests/gpu/reference/, docs/) stays tracked.
+
+# Build trees
+/build/
+/build-*/
+*.cmake-build
+
+# Flow / Blast generated + vendored build trees
+/flow/_build/
+/flow/_generated/
+/flow/_compiler/
+/flow/external/
+/blast/_build/
+/ovphysx/_build/
+/schemas/_build/
+
+# Object files and intermediates
+*.o
+*.d
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.spv
+*.bin.cube
+
+# Node
+node_modules/
+
+# Runtime state written next to the running process
+NvFlowPerfLog.txt
+imgui.ini
+
+# Regenerable diagnostic logs (evidence summaries live under tests/ and docs/)
+/*.log
+/m19_stdout.log
+/m19_stderr.log
+m19-server.*.log
+
+# Swarm session state — local to this checkout, not project source
+/.swarm/
+
+# Temporary working scratch
+/.save28.txt
+/.tmp/
+
+# Editor and OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

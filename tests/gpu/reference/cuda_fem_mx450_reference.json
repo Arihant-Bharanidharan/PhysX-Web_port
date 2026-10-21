@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "subsystem": "fem_deformable_volume",
+  "backend": "native-cuda",
+  "gpu": "NVIDIA GeForce MX450",
+  "cuda_version": "12.8",
+  "dt": 0.0166666667,
+  "frames": 30,
+  "asset": {"constructor": "PxDeformableVolumeExt::createDeformableVolumeBox", "box": [1.0, 1.0, 1.0], "simulation_vertices": 125, "voxels_longest_axis": 4},
+  "initial_sample": [-0.5, 3.5, -0.5],
+  "final_sample": [-0.5, 2.244070, -0.5],
+  "repeat_runs": 3,
+  "repeat_spread": 0.0,
+  "tolerances": {"finite": true, "minimum_downward_displacement": 0.001},
+  "result": "pass"
+}

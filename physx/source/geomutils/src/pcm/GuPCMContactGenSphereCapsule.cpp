@@ -11,10 +11,36 @@
 #include "foundation/PxAlloca.h"
 #include "GuVecCapsule.h"
 #include "GuVecBox.h"
+#include "GuPCMContactCapsuleBoxTrace.h"
+#if defined(PXW_M19_PCM_TRACE)
+#include <cstdio>
+#include <cstring>
+#endif
 
 using namespace physx;
 using namespace Gu;
 using namespace aos;
+
+#if defined(PXW_M19_PCM_TRACE)
+namespace
+{
+const char* activeM19TraceFixture()
+{
+	return Gu::gPxwM19PcmTraceFixture;
+}
+
+void traceM19Candidate(const char* fixture, const char* source, PxU32 index, const PersistentContact& contact)
+{
+	PxVec3 pointA, pointB, normal;
+	V3StoreU(contact.mLocalPointA, pointA); V3StoreU(contact.mLocalPointB, pointB);
+	V3StoreU(Vec3V_From_Vec4V(contact.mLocalNormalPen), normal);
+	PxReal penetration = 0.0f; FStore(V4GetW(contact.mLocalNormalPen), &penetration);
+	std::fprintf(stderr, "M19PCM|fixture=%s|stage=candidate|source=%s|id=%u|point_a_capsule_local=(%.9g,%.9g,%.9g)|point_b_box_local=(%.9g,%.9g,%.9g)|normal_box_local=(%.9g,%.9g,%.9g)|penetration_or_distance=%.9g\n",
+		fixture, source, unsigned(index), double(pointA.x), double(pointA.y), double(pointA.z), double(pointB.x), double(pointB.y), double(pointB.z),
+		double(normal.x), double(normal.y), double(normal.z), double(penetration));
+}
+}
+#endif
 
 //ML: this function is shared by the sphere/capsule vs convex hulls full contact gen, capsule in the local space of polyData
 static bool testPolyDataAxis(const CapsuleV& capsule, const PolygonalData& polyData, const SupportLocal* map, const FloatVArg contactDist, FloatV& minOverlap, Vec3V& separatingAxis)
@@ -347,9 +373,19 @@ static void generatedContactsEEContacts(const CapsuleV& capsule, const Polygonal
 
 	const FloatV inflatedRadius = FAdd(capsule.radius, contactDist);
 
-	for (PxU32 rStart = 0, rEnd = PxU32(referencePolygon.mNbVerts - 1); rStart < referencePolygon.mNbVerts; rEnd = rStart++) 
+	for (PxU32 rStart = 0, rEnd = PxU32(referencePolygon.mNbVerts - 1), edgeOrdinal = 0; rStart < referencePolygon.mNbVerts; rEnd = rStart++, ++edgeOrdinal)
 	{
+		const PxU32 contactsBeforeEdge = numContacts;
 		generateEE(capsule.p0, capsule.p1, contactNormal,points0In0[rStart], points0In0[rEnd], aToB, manifoldContacts, numContacts, inflatedRadius);
+		#if defined(PXW_M19_PCM_TRACE)
+		const char* const traceFixture = activeM19TraceFixture();
+		if(traceFixture != NULL)
+		{
+			std::fprintf(stderr, "M19PCM|fixture=%s|stage=ee_edge|reference_face_index=%u|edge_ordinal=%u|face_vertex_start=%u|face_vertex_end=%u|hull_vertex_start=%u|hull_vertex_end=%u|candidate_accepted=%s\n",
+				traceFixture, unsigned(&referencePolygon - polyData.mPolygons), unsigned(edgeOrdinal), unsigned(rStart), unsigned(rEnd),
+				unsigned(inds[rStart]), unsigned(inds[rEnd]), numContacts != contactsBeforeEdge ? "true" : "false");
+		}
+		#endif
 	}
 }
 
@@ -358,6 +394,10 @@ bool Gu::generateCapsuleBoxFullContactManifold(const CapsuleV& capsule, const Po
 {
 	PX_UNUSED(renderOutput);
 	const PxU32 originalContacts = numContacts;
+	#if defined(PXW_M19_PCM_TRACE)
+	const char* const traceFixture = activeM19TraceFixture();
+	const bool traceM19 = traceFixture != NULL;
+	#endif
 
 	const HullPolygonData* referencePolygon = NULL;
 
@@ -367,8 +407,15 @@ bool Gu::generateCapsuleBoxFullContactManifold(const CapsuleV& capsule, const Po
 		//overwrite the normal
 		if(!testSATCapsulePoly(capsule, polyData, map, contactDist, minOverlap, normal))
 			return false;
-
-		referencePolygon = &polyData.mPolygons[getPolygonIndex(polyData, map, V3Neg(normal))];
+		const PxU32 referenceFeatureIndex = PxU32(getPolygonIndex(polyData, map, V3Neg(normal)));
+		referencePolygon = &polyData.mPolygons[referenceFeatureIndex];
+		#if defined(PXW_M19_PCM_TRACE)
+		if(traceM19)
+		{
+			PxReal overlap = 0.0f; FStore(minOverlap, &overlap);
+			std::fprintf(stderr, "M19PCM|fixture=%s|stage=reference_feature|mode=overlap_sat|reference_shape=box|incident_shape=capsule|feature_type=polygon_face|feature_index=%u|sat_min_overlap=%.9g\n", traceFixture, unsigned(referenceFeatureIndex), double(overlap));
+		}
+		#endif
 	}
 	else
 	{
@@ -377,7 +424,13 @@ bool Gu::generateCapsuleBoxFullContactManifold(const CapsuleV& capsule, const Po
 		const PxReal tolerance = PxClamp(margin, lowerEps, upperEps);
 
 		const PxU32 featureIndex = getWitnessPolygonIndex(polyData, map, V3Neg(normal), closest, tolerance);
-		referencePolygon = &polyData.mPolygons[featureIndex];	
+		referencePolygon = &polyData.mPolygons[featureIndex];
+		#if defined(PXW_M19_PCM_TRACE)
+		if(traceM19)
+		{
+			std::fprintf(stderr, "M19PCM|fixture=%s|stage=reference_feature|mode=gjk_epa_witness|reference_shape=box|incident_shape=capsule|feature_type=polygon_face|feature_index=%u|tolerance=%.9g\n", traceFixture, unsigned(featureIndex), double(tolerance));
+		}
+		#endif
 	}
 
 #if PCM_LOW_LEVEL_DEBUG
@@ -388,10 +441,29 @@ bool Gu::generateCapsuleBoxFullContactManifold(const CapsuleV& capsule, const Po
 #endif
 	generatedCapsuleBoxFaceContacts(capsule, polyData, *referencePolygon, map, aToB, manifoldContacts, numContacts, contactDist, normal);
 	const PxU32 faceContacts = numContacts - originalContacts;
+	#if defined(PXW_M19_PCM_TRACE)
+	if(traceM19)
+	{
+		std::fprintf(stderr, "M19PCM|fixture=%s|stage=vf_summary|reference_face_index=%u|candidate_count=%u|coordinate_space=CAPSULE_LOCAL_AND_BOX_LOCAL\n",
+			traceFixture, unsigned(referencePolygon - polyData.mPolygons), unsigned(faceContacts));
+		for(PxU32 i = originalContacts; i < numContacts; ++i) traceM19Candidate(traceFixture, "VF", i - originalContacts, manifoldContacts[i]);
+	}
+	#endif
 	if(faceContacts < 2)
 	{
+		const PxU32 eeStart = numContacts;
 		generatedContactsEEContacts(capsule, polyData, *referencePolygon, map, aToB, manifoldContacts, numContacts, contactDist, normal);
+		#if defined(PXW_M19_PCM_TRACE)
+		if(traceM19)
+		{
+			std::fprintf(stderr, "M19PCM|fixture=%s|stage=ee_summary|candidate_count=%u|coordinate_space=CAPSULE_LOCAL_AND_BOX_LOCAL\n", traceFixture, unsigned(numContacts - eeStart));
+			for(PxU32 i = eeStart; i < numContacts; ++i) traceM19Candidate(traceFixture, "EE", i - eeStart, manifoldContacts[i]);
+		}
+		#endif
 	}
+	#if defined(PXW_M19_PCM_TRACE)
+	if(traceM19) std::fprintf(stderr, "M19PCM|fixture=%s|stage=pre_reduction|candidate_count=%u\n", traceFixture, unsigned(numContacts));
+	#endif
 
 	return true;
 }

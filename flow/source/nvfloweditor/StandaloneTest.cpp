@@ -29,12 +29,62 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdarg.h>
+#include <chrono>
+#include <string.h>
 
 #include "NvFlowLoader.h"
 
 struct FlowStandaloneInstance;
 struct FlowStandaloneBuffer;
 struct FlowStandaloneSemaphore;
+
+static const char* flowOracleStage = "startup";
+static std::chrono::steady_clock::time_point flowOracleStageStart;
+
+static bool flowOracleReadEnv(const char* name, char* value, size_t valueSize)
+{
+#if defined(_WIN32)
+    size_t valueLength = 0u;
+    return getenv_s(&valueLength, value, valueSize, name) == 0 && valueLength > 0u;
+#else
+    const char* source = getenv(name);
+    if (!source || valueSize == 0u)
+    {
+        return false;
+    }
+    snprintf(value, valueSize, "%s", source);
+    return true;
+#endif
+}
+
+static void flowOracleMark(uint32_t frame, const char* stage, const char* event)
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (strcmp(event, "end") == 0)
+    {
+        const double elapsedMs = std::chrono::duration<double, std::milli>(now - flowOracleStageStart).count();
+        printf("[FLOW_ORACLE] frame=%u stage=%s event=end elapsed_ms=%.3f\n", frame, stage, elapsedMs);
+    }
+    else
+    {
+        flowOracleStage = stage;
+        flowOracleStageStart = now;
+        printf("[FLOW_ORACLE] frame=%u stage=%s event=begin t_ms=%.3f\n", frame, stage,
+            std::chrono::duration<double, std::milli>(now.time_since_epoch()).count());
+    }
+    fflush(stdout);
+}
+
+static uint64_t flowOracleChecksum64(const uint8_t* data, uint64_t size)
+{
+    uint64_t checksum = 14695981039346656037ull;
+    for (uint64_t idx = 0u; data && idx < size; idx++)
+    {
+        checksum ^= data[idx];
+        checksum *= 1099511628211ull;
+    }
+    return checksum;
+}
 
 struct FlowStandaloneOutput
 {
@@ -118,7 +168,9 @@ static void logPrint(NvFlowLogLevel level, const char* format, ...)
 
 bool flowStandaloneInitInstance(FlowStandaloneInstance* ptr, uint32_t deviceIdx, bool cudaInteropEnabled, uint32_t maxBlocks)
 {
+    flowOracleMark(0u, "loader_init", "begin");
     NvFlowLoaderInit(&ptr->loader, flowLoaderError, nullptr);
+    flowOracleMark(0u, "loader_init", "end");
 
     if (!ptr->loader.module_nvflow || !ptr->loader.module_nvflowext)
     {
@@ -130,18 +182,44 @@ bool flowStandaloneInitInstance(FlowStandaloneInstance* ptr, uint32_t deviceIdx,
     {
         NvFlowBool32 validation = NV_FLOW_TRUE;
 
+        flowOracleMark(0u, "device_manager_create", "begin");
         ptr->deviceManager = ptr->loader.deviceInterface.createDeviceManager(validation, nullptr, 0u);
+        flowOracleMark(0u, "device_manager_create", "end");
+
+        if (!ptr->deviceManager)
+        {
+            printf("FlowStandaloneInstance init() failed: no device manager (Vulkan GPU unavailable)\n");
+            return false;
+        }
 
         NvFlowDeviceDesc deviceDesc = {};
         deviceDesc.deviceIndex = deviceIdx;
         deviceDesc.enableExternalUsage = cudaInteropEnabled;
         deviceDesc.logPrint = logPrint;
 
+        flowOracleMark(0u, "vulkan_device_create", "begin");
         ptr->device = ptr->loader.deviceInterface.createDevice(ptr->deviceManager, &deviceDesc);
+        flowOracleMark(0u, "vulkan_device_create", "end");
 
+        if (!ptr->device)
+        {
+            printf("FlowStandaloneInstance init() failed: no device for index %u (Vulkan GPU unavailable)\n", deviceIdx);
+            return false;
+        }
+
+        flowOracleMark(0u, "queue_acquire", "begin");
         ptr->deviceQueue = ptr->loader.deviceInterface.getDeviceQueue(ptr->device);
+        flowOracleMark(0u, "queue_acquire", "end");
 
+        if (!ptr->deviceQueue)
+        {
+            printf("FlowStandaloneInstance init() failed: no device queue for index %u\n", deviceIdx);
+            return false;
+        }
+
+        flowOracleMark(0u, "context_interface", "begin");
         NvFlowContextInterface_duplicate(&ptr->contextInterface, ptr->loader.deviceInterface.getContextInterface(ptr->deviceQueue));
+        flowOracleMark(0u, "context_interface", "end");
     }
 
     NvFlowContext* context = ptr->loader.deviceInterface.getContext(ptr->deviceQueue);
@@ -155,8 +233,18 @@ bool flowStandaloneInitInstance(FlowStandaloneInstance* ptr, uint32_t deviceIdx,
             gridDesc.maxLocations = maxBlocks;
         }
 
+        flowOracleMark(0u, "grid_create", "begin");
         ptr->grid = ptr->loader.gridInterface.createGrid(&ptr->contextInterface, context, ptr->loader.opList_orig, ptr->loader.extOpList_orig, &gridDesc);
+        char diagnosticsEnabled[8] = {};
+        if (flowOracleReadEnv("FLOW_ORACLE_DIAGNOSTICS", diagnosticsEnabled, sizeof(diagnosticsEnabled)))
+        {
+            fprintf(stderr, "[GRID_CALLER] event=returned\n");
+            fflush(stderr);
+        }
+        flowOracleMark(0u, "grid_create", "end");
+        flowOracleMark(0u, "grid_params_create", "begin");
         ptr->gridParamsNamed = ptr->loader.gridParamsInterface.createGridParamsNamed("flowUsd");
+        flowOracleMark(0u, "grid_params_create", "end");
     }
 
     return true;
@@ -277,15 +365,18 @@ void flowStandaloneUpdateInstance(FlowStandaloneInstance* ptr, double absoluteSi
     NvFlowGridParamsSnapshot* paramsSnapshot = ptr->loader.gridParamsInterface.getParamsSnapshot(gridParams, absoluteSimTime, 0llu);
     if (ptr->loader.gridParamsInterface.mapParamsDesc(gridParams, paramsSnapshot, &gridParamsDesc))
     {
+        flowOracleMark((uint32_t)absoluteSimTime, "gpu_dispatch_submit_prepare", "begin");
         ptr->loader.gridInterface.simulate(
             context,
             ptr->grid,
             &gridParamsDesc,
             NV_FLOW_FALSE
         );
+        flowOracleMark((uint32_t)absoluteSimTime, "gpu_dispatch_submit_prepare", "end");
 
         //ptr->loader.gridInterface.offscreen(context, ptr->grid, &gridParamsDesc);
 
+        flowOracleMark((uint32_t)absoluteSimTime, "readback_request", "begin");
         ptr->loader.gridInterface.getRenderData(context, ptr->grid, &renderData);
 
         if (renderData.nanoVdb.temperatureNanoVdb)
@@ -312,12 +403,15 @@ void flowStandaloneUpdateInstance(FlowStandaloneInstance* ptr, double absoluteSi
         {
             divergenceNanoVdbAcquire = ptr->contextInterface.enqueueAcquireBuffer(context, renderData.nanoVdb.divergenceNanoVdb);
         }
+        flowOracleMark((uint32_t)absoluteSimTime, "readback_request", "end");
 
         ptr->loader.gridParamsInterface.unmapParamsDesc(gridParams, paramsSnapshot);
     }
 
     NvFlowUint64 flushedFrameID = 0llu;
+    flowOracleMark((uint32_t)absoluteSimTime, "gpu_submit", "begin");
     int deviceReset = ptr->loader.deviceInterface.flush(ptr->deviceQueue, &flushedFrameID, (NvFlowDeviceSemaphore*)waitSemaphore, (NvFlowDeviceSemaphore*)signalSemaphore);
+    flowOracleMark((uint32_t)absoluteSimTime, "gpu_submit", "end");
     if (deviceReset)
     {
         printf("FlowStandalone device reset!\n");
@@ -326,13 +420,20 @@ void flowStandaloneUpdateInstance(FlowStandaloneInstance* ptr, double absoluteSi
 
     if (cpuWait)
     {
+        flowOracleMark((uint32_t)absoluteSimTime, "sync_wait", "begin");
         ptr->loader.deviceInterface.waitForFrame(ptr->deviceQueue, flushedFrameID);
+        flowOracleMark((uint32_t)absoluteSimTime, "sync_wait", "end");
     }
 
+    flowOracleMark((uint32_t)absoluteSimTime, "completion_query", "begin");
     NvFlowUint64 lastCompletedFrame = ptr->contextInterface.getLastFrameCompleted(context);
+    flowOracleMark((uint32_t)absoluteSimTime, "completion_query", "end");
 
+    flowOracleMark((uint32_t)absoluteSimTime, "buffer_recycle", "begin");
     flowStandaloneDestroyBuffers(ptr);
+    flowOracleMark((uint32_t)absoluteSimTime, "buffer_recycle", "end");
 
+    flowOracleMark((uint32_t)absoluteSimTime, "readback_map", "begin");
     if (temperatureNanoVdbAcquire)
     {
         if (!ptr->contextInterface.getAcquiredBuffer(context, temperatureNanoVdbAcquire, &ptr->temperatureNanoVdb))
@@ -375,6 +476,8 @@ void flowStandaloneUpdateInstance(FlowStandaloneInstance* ptr, double absoluteSi
             printf("Failed to acquire divergence buffer!!!\n");
         }
     }
+
+    flowOracleMark((uint32_t)absoluteSimTime, "readback_map", "end");
 
     output.temperatureNanoVdb = (FlowStandaloneBuffer*)ptr->temperatureNanoVdb;
     output.fuelNanoVdb = (FlowStandaloneBuffer*)ptr->fuelNanoVdb;
@@ -465,12 +568,46 @@ void flowStandaloneCloseSemaphoreExternalHandle(FlowStandaloneInstance* ptr, Flo
 
 int testStandaloneMode()
 {
-    FlowStandaloneInstance* ptr = flowStandaloneCreateInstance(0u, false, 0u);
+    uint32_t deviceIdx = 0u;
+    char deviceIndexEnv[16] = {};
+    if (flowOracleReadEnv("FLOW_ORACLE_DIAGNOSTICS", deviceIndexEnv, sizeof(deviceIndexEnv)))
+    {
+        memset(deviceIndexEnv, 0, sizeof(deviceIndexEnv));
+        if (flowOracleReadEnv("FLOW_ORACLE_DEVICE_INDEX", deviceIndexEnv, sizeof(deviceIndexEnv)))
+        {
+            const long parsedDeviceIndex = strtol(deviceIndexEnv, nullptr, 10);
+            if (parsedDeviceIndex >= 0 && parsedDeviceIndex < 64)
+            {
+                deviceIdx = (uint32_t)parsedDeviceIndex;
+            }
+        }
+        printf("[FLOW_ORACLE] requested_device_index=%u\n", deviceIdx);
+        fflush(stdout);
+    }
+    flowOracleMark(0u, "standalone_instance_create", "begin");
+    FlowStandaloneInstance* ptr = flowStandaloneCreateInstance(deviceIdx, false, 0u);
+    flowOracleMark(0u, "standalone_instance_create", "end");
 
+    if (!ptr)
+    {
+        printf("Flow standalone oracle unavailable: no Vulkan device\n");
+        return 2;
+    }
     NvFlowGridParamsNamed* paramSrcNamed = ptr->loader.gridParamsInterface.createGridParamsNamed("flowUsd");
     NvFlowGridParams* paramSrc = ptr->loader.gridParamsInterface.mapGridParamsNamed(paramSrcNamed);
 
-    for (uint32_t idx = 0u; idx < 500; idx++)
+    uint32_t frameCount = 60u;
+    char frameCountEnv[16] = {};
+    if (flowOracleReadEnv("FLOW_ORACLE_FRAMES", frameCountEnv, sizeof(frameCountEnv)))
+    {
+        const long parsedFrames = strtol(frameCountEnv, nullptr, 10);
+        if (parsedFrames > 0 && parsedFrames <= 60)
+        {
+            frameCount = (uint32_t)parsedFrames;
+        }
+    }
+
+    for (uint32_t idx = 0u; idx < frameCount; idx++)
     {
         static NvFlowGridSimulateLayerParams testSimulate = NvFlowGridSimulateLayerParams_default;
         static NvFlowGridEmitterSphereParams testSpheres = NvFlowEmitterSphereParams_default;
@@ -504,9 +641,21 @@ int testStandaloneMode()
         ptr->loader.gridParamsInterface.commitParams(paramSrc, &gridParamsDescSnapshot);
 
         FlowStandaloneOutput output = {};
+        flowOracleMark(idx, "frame", "begin");
+        flowOracleMark(idx, "flow_update", "begin");
         flowStandaloneUpdateInstance(ptr, (double)idx, &output, true, nullptr, nullptr);
+        flowOracleMark(idx, "flow_update", "end");
 
+        flowOracleMark(idx, "state_extraction", "begin");
         printf("Standalone instance smoke size = %d\n", (uint32_t)output.smokeNanoVdbReadbackSize);
+        printf("[FLOW_ORACLE] frame=%u current_frame=%llu readback_frame=%llu smoke_bytes=%llu\n", idx,
+            (unsigned long long)output.currentFrame, (unsigned long long)output.readbackFrame,
+            (unsigned long long)output.smokeNanoVdbReadbackSize);
+        printf("[FLOW_ORACLE] frame=%u smoke_readback_present=%u smoke_fnv1a64=%016llx\n", idx,
+            output.smokeNanoVdbReadback != nullptr ? 1u : 0u,
+            (unsigned long long)flowOracleChecksum64(output.smokeNanoVdbReadback, output.smokeNanoVdbReadbackSize));
+        flowOracleMark(idx, "state_extraction", "end");
+        flowOracleMark(idx, "frame", "end");
     }
 
     ptr->loader.gridParamsInterface.destroyGridParamsNamed(paramSrcNamed);

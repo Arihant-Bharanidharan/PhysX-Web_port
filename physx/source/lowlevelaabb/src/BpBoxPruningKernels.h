@@ -10,7 +10,7 @@
 
 #define	CODEALIGN16		//_asm	align 16
 
-#if PX_INTEL_FAMILY
+#if PX_INTEL_FAMILY && !defined(PX_SIMD_DISABLED)
 	#define SIMD_OVERLAP_TEST_14a(box)	_mm_movemask_ps(_mm_cmpngt_ps(b, _mm_load_ps(box)))==15
 
 	#define SIMD_OVERLAP_INIT_9c(box)	\

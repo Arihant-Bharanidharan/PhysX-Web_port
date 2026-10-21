@@ -27,8 +27,59 @@
 
 #include "CommonVulkan.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
 namespace NvFlowVulkan
 {
+static bool flowOraclePipelineDiagnosticsEnabled()
+{
+#if defined(_WIN32)
+    size_t valueLength = 0u;
+    char value[8] = {};
+    return getenv_s(&valueLength, value, sizeof(value), "FLOW_ORACLE_DIAGNOSTICS") == 0 && value[0] == '1';
+#else
+    const char* value = getenv("FLOW_ORACLE_DIAGNOSTICS");
+    return value && value[0] == '1';
+#endif
+}
+
+static void flowOraclePipelineIdentity(const NvFlowBytecode& bytecode, char* name, size_t nameSize, unsigned long long* hash)
+{
+    const uint32_t* words = (const uint32_t*)bytecode.data;
+    const NvFlowUint64 wordCount = bytecode.sizeInBytes / sizeof(uint32_t);
+    const char* suffix = "_Params_std140";
+    snprintf(name, nameSize, "unknown");
+    *hash = 14695981039346656037ull;
+    const uint8_t* bytes = (const uint8_t*)bytecode.data;
+    for (NvFlowUint64 idx = 0u; idx < bytecode.sizeInBytes; idx++)
+    {
+        *hash ^= bytes[idx];
+        *hash *= 1099511628211ull;
+    }
+    for (NvFlowUint64 idx = 5u; words && idx < wordCount;)
+    {
+        const uint32_t instruction = words[idx];
+        const uint32_t instructionWords = instruction >> 16u;
+        const uint32_t opcode = instruction & 0xffffu;
+        if (instructionWords == 0u || idx + instructionWords > wordCount) break;
+        if (opcode == 5u && instructionWords >= 3u)
+        {
+            const char* candidate = (const char*)(words + idx + 2u);
+            const char* found = strstr(candidate, suffix);
+            if (found && (size_t)(found - candidate) > 0u)
+            {
+                size_t copySize = (size_t)(found - candidate);
+                if (copySize >= nameSize) copySize = nameSize - 1u;
+                memcpy(name, candidate, copySize);
+                name[copySize] = '\0';
+                return;
+            }
+        }
+        idx += instructionWords;
+    }
+}
 
 NvFlowUint computePipeline_computeNumSets(NvFlowUint descriptorsPerSet)
 {
@@ -55,6 +106,13 @@ NvFlowComputePipeline* createComputePipeline(NvFlowContext* contextIn, const NvF
 
     ptr->desc = *desc;
 
+    char oracleShaderName[128] = {};
+    unsigned long long oracleShaderHash = 0ull;
+    if (flowOraclePipelineDiagnosticsEnabled())
+    {
+        flowOraclePipelineIdentity(desc->bytecode, oracleShaderName, sizeof(oracleShaderName), &oracleShaderHash);
+    }
+
     ptr->flowDescriptorType_to_vkDescriptorType[eNvFlowDescriptorType_constantBuffer] = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     ptr->flowDescriptorType_to_vkDescriptorType[eNvFlowDescriptorType_structuredBuffer] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     ptr->flowDescriptorType_to_vkDescriptorType[eNvFlowDescriptorType_buffer] = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
@@ -73,7 +131,40 @@ NvFlowComputePipeline* createComputePipeline(NvFlowContext* contextIn, const NvF
         shaderModuleCreateInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         shaderModuleCreateInfo.codeSize = ptr->desc.bytecode.sizeInBytes;
         shaderModuleCreateInfo.pCode = (const uint32_t*)ptr->desc.bytecode.data;
-        loader->vkCreateShaderModule(vulkanDevice, &shaderModuleCreateInfo, nullptr, &ptr->module);
+        const bool oracleDiagnostics = flowOraclePipelineDiagnosticsEnabled();
+#if defined(_WIN32)
+        LARGE_INTEGER qpcFrequency = {};
+        LARGE_INTEGER qpcBegin = {};
+        LARGE_INTEGER qpcEnd = {};
+#endif
+        if (oracleDiagnostics)
+        {
+#if defined(_WIN32)
+            QueryPerformanceFrequency(&qpcFrequency);
+            QueryPerformanceCounter(&qpcBegin);
+            fprintf(stderr, "[VULKAN_SHADER_MODULE] step=vkCreateShaderModule begin bytecode_bytes=%llu thread_id=%lu qpc=%llu\n",
+                (unsigned long long)ptr->desc.bytecode.sizeInBytes, (unsigned long)GetCurrentThreadId(),
+                (unsigned long long)qpcBegin.QuadPart);
+#else
+            fprintf(stderr, "[VULKAN_SHADER_MODULE] step=vkCreateShaderModule begin bytecode_bytes=%llu\n",
+                (unsigned long long)ptr->desc.bytecode.sizeInBytes);
+#endif
+            fflush(stderr);
+        }
+        const VkResult shaderModuleResult = loader->vkCreateShaderModule(vulkanDevice, &shaderModuleCreateInfo, nullptr, &ptr->module);
+        if (oracleDiagnostics)
+        {
+#if defined(_WIN32)
+            QueryPerformanceCounter(&qpcEnd);
+            fprintf(stderr, "[VULKAN_SHADER_MODULE] step=vkCreateShaderModule end result=%d elapsed_ms=%.3f qpc=%llu\n",
+                (int)shaderModuleResult,
+                qpcFrequency.QuadPart ? 1000.0 * double(qpcEnd.QuadPart - qpcBegin.QuadPart) / double(qpcFrequency.QuadPart) : -1.0,
+                (unsigned long long)qpcEnd.QuadPart);
+#else
+            fprintf(stderr, "[VULKAN_SHADER_MODULE] step=vkCreateShaderModule end result=%d\n", (int)shaderModuleResult);
+#endif
+            fflush(stderr);
+        }
     }
     else
     {
@@ -167,6 +258,11 @@ NvFlowComputePipeline* createComputePipeline(NvFlowContext* contextIn, const NvF
 
     // create pipeline
     {
+#if defined(_WIN32)
+        LARGE_INTEGER pipelineFrequency = {};
+        LARGE_INTEGER pipelineBegin = {};
+        LARGE_INTEGER pipelineEnd = {};
+#endif
         VkPipelineShaderStageCreateInfo stage = {};
         stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stage.pNext = nullptr;
@@ -182,7 +278,21 @@ NvFlowComputePipeline* createComputePipeline(NvFlowContext* contextIn, const NvF
         createInfo.stage = stage;
         createInfo.layout = ptr->pipelineLayout;
 
-        loader->vkCreateComputePipelines(
+        if (flowOraclePipelineDiagnosticsEnabled())
+        {
+#if defined(_WIN32)
+            QueryPerformanceFrequency(&pipelineFrequency);
+            QueryPerformanceCounter(&pipelineBegin);
+            fprintf(stderr, "[VULKAN_PIPELINE] name=%s hash=%016llx step=vkCreateComputePipelines begin bytecode_bytes=%llu bindings=%u module=%p pipeline_layout=%p thread_id=%lu qpc=%llu\n",
+                oracleShaderName, oracleShaderHash, (unsigned long long)ptr->desc.bytecode.sizeInBytes, ptr->desc.numBindingDescs, ptr->module, ptr->pipelineLayout,
+                (unsigned long)GetCurrentThreadId(), (unsigned long long)pipelineBegin.QuadPart);
+#else
+            fprintf(stderr, "[VULKAN_PIPELINE] name=%s hash=%016llx step=vkCreateComputePipelines begin bytecode_bytes=%llu bindings=%u module=%p pipeline_layout=%p\n",
+                oracleShaderName, oracleShaderHash, (unsigned long long)ptr->desc.bytecode.sizeInBytes, ptr->desc.numBindingDescs, ptr->module, ptr->pipelineLayout);
+#endif
+            fflush(stderr);
+        }
+        const VkResult pipelineResult = loader->vkCreateComputePipelines(
             vulkanDevice,
             VK_NULL_HANDLE,
             1u,
@@ -190,6 +300,20 @@ NvFlowComputePipeline* createComputePipeline(NvFlowContext* contextIn, const NvF
             nullptr,
             &ptr->pipeline
         );
+        if (flowOraclePipelineDiagnosticsEnabled())
+        {
+#if defined(_WIN32)
+            QueryPerformanceCounter(&pipelineEnd);
+            fprintf(stderr, "[VULKAN_PIPELINE] name=%s hash=%016llx step=vkCreateComputePipelines end result=%d elapsed_ms=%.3f qpc=%llu pipeline=%p\n",
+                oracleShaderName, oracleShaderHash, (int)pipelineResult,
+                pipelineFrequency.QuadPart ? 1000.0 * double(pipelineEnd.QuadPart - pipelineBegin.QuadPart) / double(pipelineFrequency.QuadPart) : -1.0,
+                (unsigned long long)pipelineEnd.QuadPart, ptr->pipeline);
+#else
+            fprintf(stderr, "[VULKAN_PIPELINE] name=%s hash=%016llx step=vkCreateComputePipelines end result=%d pipeline=%p\n",
+                oracleShaderName, oracleShaderHash, (int)pipelineResult, ptr->pipeline);
+#endif
+            fflush(stderr);
+        }
     }
 
     return cast(ptr);

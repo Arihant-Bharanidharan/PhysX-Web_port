@@ -1,5 +1,17 @@
 # AGENTS.md — NVIDIA PhysX Repository
 
+## PhysX-Web rules
+
+- M0 is a regression baseline: run `./scripts/test-m0.sh` before extending M1.
+- Use real upstream PhysX only; never add a JavaScript physics fallback.
+- Keep upstream divergence minimal and document every direct `physx/` patch.
+- WSL2 is the canonical native reference environment; do not use the broken Windows MinGW 6.3 toolchain.
+- Validate both native and WASM paths; browser verification remains required after WASM changes.
+- Favor bulk APIs, TypedArray/SoA views, and batched operations over chatty JS/WASM calls.
+- Do not begin WebGPU, pthread architecture, or CUDA replacement work before its scheduled milestone.
+- Never claim a test was executed unless it was actually run and its result recorded.
+- Read `HANDOFF.md` before changing PhysX-Web code.
+
 ## ovphysx (primary AI-agent use case)
 
 Self-contained Python/C library for USD-based physics simulation — the fastest

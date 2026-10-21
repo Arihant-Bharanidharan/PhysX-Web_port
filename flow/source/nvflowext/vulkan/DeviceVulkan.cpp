@@ -34,11 +34,26 @@
 #endif
 
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <chrono>
 
 NvFlowContextInterface* NvFlowGetContextInterface_vulkan();
 
 namespace NvFlowVulkan
 {
+static bool flowOracleDiagnosticsEnabled()
+{
+    char value[8] = {};
+#if defined(_WIN32)
+    size_t valueLength = 0u;
+    return getenv_s(&valueLength, value, sizeof(value), "FLOW_ORACLE_DIAGNOSTICS") == 0 && valueLength > 0u && value[0] == '1';
+#else
+    const char* source = getenv("FLOW_ORACLE_DIAGNOSTICS");
+    return source && source[0] == '1';
+#endif
+}
+
 /// ************************** Device Manager **************************************
 
 NvFlowDeviceManager* createDeviceManager(NvFlowBool32 enableValidationOnDebugBuild, NvFlowThreadPoolInterface* threadPoolInterface, NvFlowUint threadCount)
@@ -148,6 +163,14 @@ NvFlowDeviceManager* createDeviceManager(NvFlowBool32 enableValidationOnDebugBui
 
                 loader->vkGetPhysicalDeviceProperties(ptr->physicalDevices[i], &ptr->deviceProps[i]);
                 ptr->physicalDeviceDescs[i] = physicalDeviceDesc;
+            }
+            if (flowOracleDiagnosticsEnabled())
+            {
+                printf("[FLOW_ORACLE] enumerated_vulkan_device index=%u vendor=0x%04x device=0x%04x name=%s api=%u.%u.%u\n",
+                    i, ptr->deviceProps[i].vendorID, ptr->deviceProps[i].deviceID, ptr->deviceProps[i].deviceName,
+                    VK_VERSION_MAJOR(ptr->deviceProps[i].apiVersion), VK_VERSION_MINOR(ptr->deviceProps[i].apiVersion),
+                    VK_VERSION_PATCH(ptr->deviceProps[i].apiVersion));
+                fflush(stdout);
             }
         }
     }
@@ -288,6 +311,14 @@ NvFlowDevice* createDevice(NvFlowDeviceManager* deviceManagerIn, const NvFlowDev
     // get properties
     instanceLoader->vkGetPhysicalDeviceProperties(ptr->physicalDevice, &ptr->physicalDeviceProperties);
     instanceLoader->vkGetPhysicalDeviceMemoryProperties(ptr->physicalDevice, &ptr->memoryProperties);
+    if (flowOracleDiagnosticsEnabled())
+    {
+        printf("[FLOW_ORACLE] selected_vulkan_device index=%u vendor=0x%04x device=0x%04x name=%s api=%u.%u.%u\n",
+            desc->deviceIndex, ptr->physicalDeviceProperties.vendorID, ptr->physicalDeviceProperties.deviceID,
+            ptr->physicalDeviceProperties.deviceName, VK_VERSION_MAJOR(ptr->physicalDeviceProperties.apiVersion),
+            VK_VERSION_MINOR(ptr->physicalDeviceProperties.apiVersion), VK_VERSION_PATCH(ptr->physicalDeviceProperties.apiVersion));
+        fflush(stdout);
+    }
 
     // get graphics queue
     deviceLoader->vkGetDeviceQueue(ptr->vulkanDevice, ptr->graphicsQueueIdx, 0u, &ptr->graphicsQueue);
@@ -575,6 +606,13 @@ int flushStepA(DeviceQueue* ptr, NvFlowDeviceSemaphore* waitSemaphore, NvFlowDev
     }
 
     VkResult result = loader->vkQueueSubmit(ptr->graphicsQueue, 1u, &submitInfo, ptr->fences[ptr->commandBufferIdx].fence);
+    if (flowOracleDiagnosticsEnabled())
+    {
+        printf("[FLOW_ORACLE] stage=vkQueueSubmit event=end result=%d queue=%p command_buffer=%p fence_slot=%u fence=%p frame=%llu\n",
+            (int)result, (void*)ptr->graphicsQueue, (void*)ptr->commandBuffer, ptr->commandBufferIdx,
+            (void*)ptr->fences[ptr->commandBufferIdx].fence, (unsigned long long)ptr->nextFenceValue);
+        fflush(stdout);
+    }
 
     // mark signaled fence value
     ptr->fences[ptr->commandBufferIdx].value = ptr->nextFenceValue;
@@ -594,9 +632,16 @@ void deviceQueue_fenceUpdate(DeviceQueue* ptr, NvFlowUint fenceIdx, NvFlowBool32
     {
         auto loader = &ptr->device->loader;
 
+        const bool oracleDiagnosticRun = flowOracleDiagnosticsEnabled();
         uint64_t timeout = blocking ? ~0llu : 0llu;
-
-        if (VK_SUCCESS == loader->vkWaitForFences(ptr->vulkanDevice, 1u, &ptr->fences[fenceIdx].fence, VK_TRUE, timeout))
+#if defined(_WIN32)
+        if (oracleDiagnosticRun && blocking)
+        {
+            timeout = 5000000000llu;
+        }
+#endif
+        const VkResult waitResult = loader->vkWaitForFences(ptr->vulkanDevice, 1u, &ptr->fences[fenceIdx].fence, VK_TRUE, timeout);
+        if (waitResult == VK_SUCCESS)
         {
             loader->vkResetFences(ptr->vulkanDevice, 1u, &ptr->fences[fenceIdx].fence);
 
@@ -605,6 +650,39 @@ void deviceQueue_fenceUpdate(DeviceQueue* ptr, NvFlowUint fenceIdx, NvFlowBool32
             {
                 ptr->lastFenceCompleted = ptr->fences[fenceIdx].value;
             }
+        }
+        // A zero-timeout, nonblocking fence poll commonly returns VK_TIMEOUT while GPU work is in flight.
+        else if (oracleDiagnosticRun && (waitResult != VK_TIMEOUT || blocking))
+        {
+            printf("[FLOW_ORACLE] stage=vkWaitForFences event=error result=%d blocking=%u slot=%u fence=%p fence_value=%llu last_completed=%llu next=%llu\n",
+                (int)waitResult, (unsigned int)blocking, fenceIdx, (void*)ptr->fences[fenceIdx].fence,
+                (unsigned long long)ptr->fences[fenceIdx].value, (unsigned long long)ptr->lastFenceCompleted,
+                (unsigned long long)ptr->nextFenceValue);
+            fflush(stdout);
+#if defined(_WIN32)
+            if (waitResult == VK_TIMEOUT)
+            {
+                void* stack[24] = {};
+                const USHORT stackCount = CaptureStackBackTrace(0u, 24u, stack, nullptr);
+                printf("[FLOW_ORACLE] timeout stage=vkWaitForFences thread_id=%lu frames=%u expected_frame=%llu\n",
+                    (unsigned long)GetCurrentThreadId(), (unsigned int)stackCount,
+                    (unsigned long long)ptr->fences[fenceIdx].value);
+                for (USHORT stackIdx = 0u; stackIdx < stackCount; stackIdx++)
+                {
+                    HMODULE module = nullptr;
+                    wchar_t modulePath[MAX_PATH] = {};
+                    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                        (LPCWSTR)stack[stackIdx], &module);
+                    if (module)
+                    {
+                        GetModuleFileNameW(module, modulePath, MAX_PATH);
+                    }
+                    printf("[FLOW_ORACLE] stack[%u]=%p module=%ls\n", (unsigned int)stackIdx, stack[stackIdx], modulePath);
+                }
+                fflush(stdout);
+                ExitProcess(125u);
+            }
+#endif
         }
     }
 }
@@ -671,6 +749,13 @@ void waitForFrame(NvFlowDeviceQueue* deviceQueue, NvFlowUint64 frameID)
 {
     auto ptr = cast(deviceQueue);
 
+#if defined(_WIN32)
+    NvFlowUint64 pollCount = 0u;
+    const bool oracleDiagnosticRun = flowOracleDiagnosticsEnabled();
+    const auto waitStart = std::chrono::steady_clock::now();
+    auto nextDiagnostic = waitStart + std::chrono::seconds(1);
+#endif
+
     // avoid waiting on future frames
     if (frameID >= ptr->nextFenceValue)
     {
@@ -679,6 +764,7 @@ void waitForFrame(NvFlowDeviceQueue* deviceQueue, NvFlowUint64 frameID)
 
     while (ptr->lastFenceCompleted < frameID)
     {
+        pollCount++;
         NvFlowUint64 minFenceValue = 0llu;
         NvFlowUint minFenceIdx = 0u;
         for (NvFlowUint fenceIdx = 0u; fenceIdx < kMaxFramesInFlight; fenceIdx++)
@@ -698,6 +784,52 @@ void waitForFrame(NvFlowDeviceQueue* deviceQueue, NvFlowUint64 frameID)
         {
             deviceQueue_fenceUpdate(ptr, minFenceIdx, NV_FLOW_TRUE);
         }
+
+        #if defined(_WIN32)
+        if (oracleDiagnosticRun)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= nextDiagnostic)
+            {
+                const double elapsedSeconds = std::chrono::duration<double>(now - waitStart).count();
+                printf("[FLOW_ORACLE] stage=waitForFrame event=poll thread_id=%lu poll=%llu target=%llu completed=%llu next=%llu min_fence=%llu min_slot=%u fences=",
+                    (unsigned long)GetCurrentThreadId(), (unsigned long long)pollCount,
+                    (unsigned long long)frameID, (unsigned long long)ptr->lastFenceCompleted,
+                    (unsigned long long)ptr->nextFenceValue, (unsigned long long)minFenceValue, minFenceIdx);
+                for (NvFlowUint fenceIdx = 0u; fenceIdx < kMaxFramesInFlight; fenceIdx++)
+                {
+                    printf("[%u:%u:%llu]", fenceIdx, ptr->fences[fenceIdx].active,
+                        (unsigned long long)ptr->fences[fenceIdx].value);
+                }
+                printf(" elapsed_s=%.3f\n", elapsedSeconds);
+                fflush(stdout);
+                nextDiagnostic = now + std::chrono::seconds(1);
+
+                if (elapsedSeconds >= 5.0)
+                {
+                    void* stack[24] = {};
+                    const USHORT stackCount = CaptureStackBackTrace(0u, 24u, stack, nullptr);
+                    printf("[FLOW_ORACLE] timeout stage=waitForFrame thread_id=%lu frames=%u VkWaitForFences(blocking=true) target=%llu completed=%llu\n",
+                        (unsigned long)GetCurrentThreadId(), (unsigned int)stackCount,
+                        (unsigned long long)frameID, (unsigned long long)ptr->lastFenceCompleted);
+                    for (USHORT stackIdx = 0u; stackIdx < stackCount; stackIdx++)
+                    {
+                        HMODULE module = nullptr;
+                        wchar_t modulePath[MAX_PATH] = {};
+                        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)stack[stackIdx], &module);
+                        if (module)
+                        {
+                            GetModuleFileNameW(module, modulePath, MAX_PATH);
+                        }
+                        printf("[FLOW_ORACLE] stack[%u]=%p module=%ls\n", (unsigned int)stackIdx, stack[stackIdx], modulePath);
+                    }
+                    fflush(stdout);
+                    ExitProcess(124u);
+                }
+            }
+        }
+        #endif
     }
 
     // update internal context

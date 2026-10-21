@@ -64,17 +64,23 @@ void editorCompute_init(EditorCompute* ptr, const NvFlowSwapchainDesc* swapchain
 
     NvFlowContextInterface_duplicate(&ptr->contextInterface, ptr->loader.deviceInterface.getContextInterface(ptr->deviceQueue));
 
-    // testing external semaphore
-    NvFlowUint64 testHandle = 0u;
-    NvFlowDeviceSemaphore* testSemaphore = ptr->loader.deviceInterface.createSemaphore(ptr->device);
-
-    ptr->loader.deviceInterface.getSemaphoreExternalHandle(testSemaphore, &testHandle, sizeof(testHandle));
-
-    printf("Test semaphore handle = %llu\n", testHandle);
-
-    ptr->loader.deviceInterface.closeSemaphoreExternalHandle(testSemaphore, &testHandle, sizeof(testHandle));
-
-    ptr->loader.deviceInterface.destroySemaphore(testSemaphore);
+    // External semaphore handles are only needed by the interactive swapchain
+    // path. In WSL/headless GPU runs Vulkan may expose no external-handle
+    // callback; probing it here would dereference a null function pointer.
+    if (!ptr->headless)
+    {
+        NvFlowUint64 testHandle = 0u;
+        NvFlowDeviceSemaphore* testSemaphore = ptr->loader.deviceInterface.createSemaphore(ptr->device);
+        if (testSemaphore && ptr->loader.deviceInterface.getSemaphoreExternalHandle)
+        {
+            ptr->loader.deviceInterface.getSemaphoreExternalHandle(testSemaphore, &testHandle, sizeof(testHandle));
+            printf("Test semaphore handle = %llu\n", testHandle);
+            if (ptr->loader.deviceInterface.closeSemaphoreExternalHandle)
+                ptr->loader.deviceInterface.closeSemaphoreExternalHandle(testSemaphore, &testHandle, sizeof(testHandle));
+        }
+        if (testSemaphore)
+            ptr->loader.deviceInterface.destroySemaphore(testSemaphore);
+    }
 }
 
 void editorCompute_destroy(EditorCompute* ptr)
@@ -137,6 +143,15 @@ void editorCompute_reportEntries(void* userdata, NvFlowUint64 captureID, NvFlowU
     for (NvFlowUint profEntryIdx = 0u; profEntryIdx < numEntries; profEntryIdx++)
     {
         const NvFlowProfilerEntry profEntry = entries[profEntryIdx];
+
+        // CPU backends may emit an unlabeled aggregate entry when a pass is
+        // skipped (for example, when no native CPU shader callback exists).
+        // It is not a named statistic and must not be passed to strcmp or
+        // persisted as a null label.
+        if (profEntry.label == nullptr)
+        {
+            continue;
+        }
 
         // update minInactiveEntry
         for (; minInactiveEntry < ptr->statEntries_active.size; minInactiveEntry++)

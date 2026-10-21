@@ -31,10 +31,10 @@
 #include <mutex>
 #include <queue>
 #include <list>
-#include <future>
 #include <condition_variable>
 #include <memory>
 #include <atomic>
+#include <functional>
 
 class TaskDispatcher
 {
@@ -46,21 +46,28 @@ public:
         virtual ~Task() {};
     };
 
-    typedef std::function<void(TaskDispatcher& dispatcher, std::unique_ptr<Task>)> OnTaskFinishedFunction;
+    struct TaskDeleter
+    {
+        void operator()(Task* task) const { delete task; }
+    };
+
+    using TaskPtr = std::unique_ptr<Task, TaskDeleter>;
+
+    typedef std::function<void(TaskDispatcher& dispatcher, TaskPtr)> OnTaskFinishedFunction;
 
     TaskDispatcher(uint32_t threadCount, OnTaskFinishedFunction onTaskFinished) :
         m_workingThreadsCount(0), m_onTaskFinished(onTaskFinished)
     {
-        m_threads.resize(threadCount);
+        m_threads.reserve(threadCount);
         for (uint32_t i = 0; i < threadCount; i++)
         {
-            m_threads[i] = std::unique_ptr<Thread>(new Thread(i, m_completionSemaphore));
+            m_threads.emplace_back(new Thread(i, m_completionSemaphore));
             m_threads[i]->start();
             m_freeThreads.push(m_threads[i].get());
         }
     }
 
-    void addTask(std::unique_ptr<Task> task)
+    void addTask(TaskPtr task)
     {
         m_tasks.push(std::move(task));
     }
@@ -90,7 +97,7 @@ public:
             {
                 if (thread->isTaskFinished())
                 {
-                    std::unique_ptr<Task> task;
+                    TaskPtr task(nullptr, TaskDeleter{});
                     thread->collectTask(task);
                     m_onTaskFinished(*this, std::move(task));
 
@@ -136,7 +143,7 @@ private:
     class Thread
     {
     public:
-        Thread(uint32_t id_, Semaphore& completionSemaphore) : m_id(id_), m_completionSemaphore(completionSemaphore), m_running(false), m_taskFinished(false) {}
+        Thread(uint32_t id_, Semaphore& completionSemaphore) : m_id(id_), m_completionSemaphore(completionSemaphore), m_running(false), m_task(nullptr, TaskDeleter{}), m_taskFinished(false) {}
         virtual ~Thread() { stop(); }
 
         void start()
@@ -158,17 +165,17 @@ private:
             }
         }
 
-        void processTask(std::unique_ptr<Task> task)
+        void processTask(TaskPtr task)
         {
             m_task = std::move(task);
             m_taskFinished = false;
             m_newTaskSemaphore.notify();
         }
 
-        void collectTask(std::unique_ptr<Task>& task)
+        void collectTask(TaskPtr& task)
         {
             task = std::move(m_task);
-            m_task = nullptr;
+            m_task.reset();
             m_taskFinished = false;
         }
 
@@ -198,7 +205,7 @@ private:
         std::thread           m_thread;
         bool                  m_running;
 
-        std::unique_ptr<Task> m_task;
+        TaskPtr m_task;
         std::atomic<bool>     m_taskFinished;
 
         Semaphore             m_newTaskSemaphore;
@@ -207,7 +214,7 @@ private:
 private:
     uint32_t                             m_workingThreadsCount;
 
-    std::queue<std::unique_ptr<Task>>    m_tasks;
+    std::queue<TaskPtr>                  m_tasks;
     OnTaskFinishedFunction               m_onTaskFinished;
 
     std::vector<std::unique_ptr<Thread>> m_threads;

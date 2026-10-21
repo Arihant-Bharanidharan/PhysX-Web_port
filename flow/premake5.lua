@@ -24,7 +24,7 @@ workspace "nvflow"
     flags { "FatalCompileWarnings", "NoPCH", "NoIncrementalLink" }
 
     floatingpoint "Fast"
-    disablewarnings { "4550" }
+    disablewarnings { "4550", "4756" }
 
     includedirs { "shared", "include/nvflow", "include/nvflow/shaders", generatedDir }
 

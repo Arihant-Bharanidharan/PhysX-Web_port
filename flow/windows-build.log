@@ -1,0 +1,6 @@
+Setting user environment variable PM_PACKAGES_ROOT to D:\packman-repo
+
+SUCCESS: Specified value was saved.
+Running packman in preparation for premake ...
+Unsupported Visual Studio version: 
+!!! Failure while building nvflow !!!

@@ -9,7 +9,11 @@
 
 #include <sys/types.h>
 #include <sys/socket.h>
+#if PX_EMSCRIPTEN
+#include <poll.h>
+#else
 #include <sys/poll.h>
+#endif
 #include <sys/time.h>
 #include <netdb.h>
 #include <arpa/inet.h>

@@ -7,11 +7,20 @@ echo Running packman in preparation for premake ...
 
 call "%~dp0buildtools\packman\packman.cmd" pull "%~dp0dependencies.xml" -p windows-x86_64
 
-for /f "tokens=*" %%i in ('"%PM_vswhere_PATH%\VsWhere.exe" -latest -property installationPath') do (
+:: Some Packman versions do not propagate PM_vswhere_PATH after init/pull.
+:: Recover it from the installed package without changing the build selection.
+if not defined PM_PACKAGES_ROOT set "PM_PACKAGES_ROOT=D:\packman-repo"
+set "VSWHERE_EXE=C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+if not exist "%VSWHERE_EXE%" set "VSWHERE_EXE=%PM_vswhere_PATH%\VsWhere.exe"
+if not exist "%VSWHERE_EXE%" (
+    for /d %%i in ("D:\packman-repo\chk\VsWhere\*") do set "VSWHERE_EXE=%%~fi\VsWhere.exe"
+)
+
+for /f "tokens=*" %%i in ('"%VSWHERE_EXE%" -latest -products * -property installationPath') do (
     set InstallDir=%%i
 )
 
-for /f "tokens=*" %%i in ('"%PM_vswhere_PATH%\VsWhere.exe" -latest -property installationVersion') do (
+for /f "tokens=*" %%i in ('"%VSWHERE_EXE%" -latest -products * -property installationVersion') do (
     set "VS_VERSION=%%i"
 )
 

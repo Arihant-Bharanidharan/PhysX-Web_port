@@ -1,0 +1,88 @@
+{
+  "schema": "physx-web.gpu-reference.v1",
+  "subsystem": "Flow",
+  "platform": "windows",
+  "backend": "vulkan",
+  "gpu": {
+    "name": "NVIDIA GeForce MX450",
+    "vendor_id": "0x10de",
+    "device_id": "0x1f97",
+    "driver": "617.14",
+    "vulkan_api": "1.4.351"
+  },
+  "source": {
+    "physx_upstream_revision": "da950a3537927784951853c66618036f332ca0ce",
+    "flow_revision": "vendored NVIDIA Flow source snapshot; no independent Flow Git revision is available in this workspace",
+    "workspace_was_dirty": true,
+    "flow_shader_compiler": "Slang 2025.6.1",
+    "shader_profile": "sm_5_1",
+    "entry_point": "main"
+  },
+  "simulation": {
+    "dt_seconds": 0.016666666666666666,
+    "frames": 60,
+    "scene": "Flow StandaloneTest; default NvFlowGridDesc; default simulation/sphere/offscreen/render params; NanoVDB export and CPU readback enabled",
+    "device_index": 1,
+    "sample_frames": [0, 7, 15, 31, 59],
+    "samples": [
+      { "frame": 0, "current_frame": 2, "readback_frame": 2, "smoke_bytes": 3533568, "smoke_fnv1a64": "614902af69f0b3cb" },
+      { "frame": 7, "current_frame": 9, "readback_frame": 9, "smoke_bytes": 4356864, "smoke_fnv1a64": "80226fac2e7ccfde" },
+      { "frame": 15, "current_frame": 17, "readback_frame": 17, "smoke_bytes": 5042944, "smoke_fnv1a64": "3291b963abe803c9" },
+      { "frame": 31, "current_frame": 33, "readback_frame": 33, "smoke_bytes": 6415104, "smoke_fnv1a64": "ed74bcd436f795c5" },
+      { "frame": 59, "current_frame": 61, "readback_frame": 61, "smoke_bytes": 10529792, "smoke_fnv1a64": "a84fca48ebd5c171" }
+    ],
+    "state_evolution": {
+      "initial_to_final_checksum_changed": true,
+      "initial_smoke_bytes": 3533568,
+      "final_smoke_bytes": 10529792,
+      "readback_present": true
+    }
+  },
+  "pipeline_validation": {
+    "pipeline_creations": 120,
+    "vk_success": 120,
+    "emitter_nanovdb_cs": { "bytes": 4778712, "module_ms": 2.928, "cold_pipeline_ms": 134169.45, "result": "VK_SUCCESS", "hash_fnv1a64": "ab77361f5ca1ae9d" },
+    "emitter_nanovdb2_cs": { "bytes": 21340, "module_ms": 0.019, "pipeline_ms": 58.06, "result": "VK_SUCCESS", "hash_fnv1a64": "03184362a647f18e" },
+    "emitter_nanovdb_allocate": { "vulkan_pipeline": false, "classification": "CPU-side Flow operator; no generated Vulkan shader header" },
+    "timing_buckets_ms": {
+      "under_100": 88,
+      "100_to_5000": 31,
+      "5000_to_30000": 0,
+      "over_30000": 1
+    },
+    "shader_names": "All 88 unique runtime module hashes matched generated Release Vulkan headers; repeated pipeline instances remain separate timing records."
+  },
+  "readback": {
+    "source": "Flow NanoVDB export readback mapped to CPU after waitForFrame",
+    "synchronization": "waitForFrame completed; readback_frame matched current_frame at captured samples",
+    "checksum": "FNV-1a 64-bit over the complete smoke NanoVDB readback bytes"
+  },
+  "repeatability": {
+    "complete_runs": 2,
+    "frames_each": 60,
+    "clean_exit_each": true,
+    "initial_and_final_smoke_byte_sizes_match": true,
+    "checksum_policy": "Checksums are per-run observations; bitwise cross-run identity is not required"
+  },
+  "tolerances": {
+    "repeat_smoke_readback_size_percent": 5,
+    "require_finite_readback_sizes": true,
+    "require_initial_to_final_checksum_change": true,
+    "require_bitwise_cross_run_checksum_identity": false
+  },
+  "timing_metadata": {
+    "initialization_scope": "from standalone_instance_create begin through first frame begin, using FLOW_ORACLE monotonic t_ms markers",
+    "successful_run_1_total_initialization_ms": 277249.825,
+    "successful_run_1_grid_create_ms": 275928.236,
+    "successful_run_2_total_initialization_ms": 146971.047,
+    "successful_run_2_grid_create_ms": 145617.770,
+    "successful_run_2_total_process_exit_code": 0,
+    "successful_run_2_completed_frames": 60,
+    "successful_run_2_successful_queue_submissions": 61,
+    "frame0_begin_to_frame59_end_wall_ms": [796.013, 1438.506],
+    "frame_scope_max_ms": [0.066, 24.524],
+    "frame_scope_timing_note": "frame scope excludes some asynchronous GPU work; use synchronized readback stages for GPU completion timing",
+    "cold_startup_performance_limitation": "EmitterNanoVdbCS driver pipeline compile dominates initialization; correctness is unaffected"
+  },
+  "result": "pass"
+}

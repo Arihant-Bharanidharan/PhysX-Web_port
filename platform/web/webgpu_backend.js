@@ -1,0 +1,2828 @@
+import { validateBounds } from "./broadphase_reference.js";
+
+const LIMIT_NAMES = [
+  "maxBindGroups",
+  "maxBufferSize",
+  "maxComputeInvocationsPerWorkgroup",
+  "maxComputeWorkgroupSizeX",
+  "maxComputeWorkgroupSizeY",
+  "maxComputeWorkgroupSizeZ",
+  "maxComputeWorkgroupsPerDimension",
+  "maxStorageBufferBindingSize",
+];
+
+const BROADPHASE_WGSL = `
+struct Aabb { objectId: u32, flags: u32, minX: f32, minY: f32, minZ: f32, maxX: f32, maxY: f32, maxZ: f32 };
+struct Pair { a: u32, b: u32 };
+struct PairState { count: atomic<u32>, overflow: atomic<u32> };
+struct Params { objectCount: u32, pairCapacity: u32, pad0: u32, pad1: u32 };
+@group(0) @binding(0) var<storage, read> bounds: array<Aabb>;
+@group(0) @binding(1) var<storage, read_write> pairs: array<Pair>;
+@group(0) @binding(2) var<storage, read_write> state: PairState;
+@group(0) @binding(3) var<uniform> params: Params;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let linear = gid.x;
+  let objectCount = params.objectCount;
+  if (objectCount < 2u || linear >= objectCount * objectCount) { return; }
+  let i = linear / objectCount;
+  let j = linear % objectCount;
+  if (i >= j) { return; }
+  let a = bounds[i];
+  let b = bounds[j];
+  let overlap = a.minX <= b.maxX && a.maxX >= b.minX &&
+                a.minY <= b.maxY && a.maxY >= b.minY &&
+                a.minZ <= b.maxZ && a.maxZ >= b.minZ;
+  if (!overlap) { return; }
+  let slot = atomicAdd(&state.count, 1u);
+  if (slot < params.pairCapacity) {
+    pairs[slot].a = min(a.objectId, b.objectId);
+    pairs[slot].b = max(a.objectId, b.objectId);
+  } else {
+    atomicStore(&state.overflow, 1u);
+  }
+}`;
+
+const SPHERE_NARROWPHASE_WGSL = `
+struct Params { shapeCount: u32, pairCount: u32, pad0: u32, pad1: u32 };
+@group(0) @binding(0) var<storage, read> shapeWords: array<u32>;
+@group(0) @binding(1) var<storage, read> pairIndices: array<u32>;
+@group(0) @binding(2) var<storage, read_write> contactWords: array<u32>;
+@group(0) @binding(3) var<uniform> params: Params;
+
+fn rotateByQuaternion(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+  let qv = q.xyz;
+  return v + 2.0 * cross(qv, cross(qv, v) + q.w * v);
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let pairIndex = gid.x;
+  if (pairIndex >= params.pairCount) { return; }
+  let aIndex = pairIndices[pairIndex * 2u];
+  let bIndex = pairIndices[pairIndex * 2u + 1u];
+  if (aIndex >= params.shapeCount || bIndex >= params.shapeCount || aIndex == bIndex) { return; }
+  let a = aIndex * 20u;
+  let b = bIndex * 20u;
+  let output = pairIndex * 8u;
+  contactWords[output] = shapeWords[a];
+  contactWords[output + 1u] = shapeWords[b];
+  contactWords[output + 2u] = 0u;
+  contactWords[output + 3u] = 0u;
+  contactWords[output + 4u] = bitcast<u32>(0.0);
+  contactWords[output + 5u] = bitcast<u32>(0.0);
+  contactWords[output + 6u] = bitcast<u32>(0.0);
+  contactWords[output + 7u] = bitcast<u32>(0.0);
+
+  // This first narrowphase slice is intentionally sphere/sphere geometry only.
+  if (shapeWords[a + 1u] != 1u || shapeWords[b + 1u] != 1u ||
+      (shapeWords[a + 2u] & 64u) == 0u || (shapeWords[b + 2u] & 64u) == 0u) { return; }
+  contactWords[output + 2u] = 1u; // supported pair
+  let actorA = vec3<f32>(bitcast<f32>(shapeWords[a + 4u]), bitcast<f32>(shapeWords[a + 5u]), bitcast<f32>(shapeWords[a + 6u]));
+  let rotationA = vec4<f32>(bitcast<f32>(shapeWords[a + 8u]), bitcast<f32>(shapeWords[a + 9u]), bitcast<f32>(shapeWords[a + 10u]), bitcast<f32>(shapeWords[a + 11u]));
+  let localA = vec3<f32>(bitcast<f32>(shapeWords[a + 12u]), bitcast<f32>(shapeWords[a + 13u]), bitcast<f32>(shapeWords[a + 14u]));
+  let actorB = vec3<f32>(bitcast<f32>(shapeWords[b + 4u]), bitcast<f32>(shapeWords[b + 5u]), bitcast<f32>(shapeWords[b + 6u]));
+  let rotationB = vec4<f32>(bitcast<f32>(shapeWords[b + 8u]), bitcast<f32>(shapeWords[b + 9u]), bitcast<f32>(shapeWords[b + 10u]), bitcast<f32>(shapeWords[b + 11u]));
+  let localB = vec3<f32>(bitcast<f32>(shapeWords[b + 12u]), bitcast<f32>(shapeWords[b + 13u]), bitcast<f32>(shapeWords[b + 14u]));
+  let centerA = actorA + rotateByQuaternion(rotationA, localA);
+  let centerB = actorB + rotateByQuaternion(rotationB, localB);
+  let delta = centerA - centerB; // PhysX direction depenetrates the first shape.
+  let distanceSquared = dot(delta, delta);
+  let radiusSum = bitcast<f32>(shapeWords[a + 3u]) + bitcast<f32>(shapeWords[b + 3u]);
+  // PhysX computePenetration reports an intersection at exact tangency with
+  // zero depenetration depth, so keep its inclusive contact classification.
+  if (distanceSquared > radiusSum * radiusSum) { return; }
+  let distance = sqrt(distanceSquared);
+  var direction = vec3<f32>(1.0, 0.0, 0.0);
+  if (distance > 0.0) { direction = delta / distance; }
+  let depth = radiusSum - distance;
+  contactWords[output + 2u] = 3u; // supported and overlapping
+  contactWords[output + 4u] = bitcast<u32>(direction.x);
+  contactWords[output + 5u] = bitcast<u32>(direction.y);
+  contactWords[output + 6u] = bitcast<u32>(direction.z);
+  contactWords[output + 7u] = bitcast<u32>(depth);
+}`;
+
+// Test-only support mapping probe. Inputs and returned points are in one
+// caller-defined common support frame; capsule radius remains a separate
+// PhysX margin and is deliberately not added to this core support point.
+const M19_CAPSULE_BOX_SUPPORT_WGSL = `
+struct SupportShape { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32> };
+@group(0) @binding(0) var<storage, read> directions: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> shape: SupportShape;
+@group(0) @binding(2) var<storage, read_write> results: array<vec4<f32>>;
+struct Params { directionCount: u32, pad0: u32, pad1: u32, pad2: u32 };
+@group(0) @binding(3) var<uniform> params: Params;
+
+fn supportCapsule(direction: vec3<f32>) -> vec3<f32> {
+  let p0 = shape.p0.xyz;
+  let p1 = shape.p1.xyz;
+  // PhysX CapsuleV uses strict greater-than; ties select p1.
+  return select(p1, p0, dot(p0, direction) > dot(p1, direction));
+}
+
+fn supportBox(direction: vec3<f32>) -> vec3<f32> {
+  let extent = shape.halfExtents.xyz;
+  return select(-extent, extent, direction > vec3<f32>(0.0));
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let index = gid.x;
+  if (index >= params.directionCount) { return; }
+  let direction = directions[index].xyz;
+  results[index * 2u] = vec4<f32>(supportCapsule(direction), 0.0);
+  results[index * 2u + 1u] = vec4<f32>(supportBox(direction), 0.0);
+}`;
+
+// Test-only port of Gu::getWitnessPolygonIndex for the native PCM box face
+// order. It consumes the actual GJK/EPA witness and normal rather than
+// approximating them with a closest-point-on-AABB query.
+const M19_CAPSULE_BOX_FEATURE_WGSL = `
+struct FeatureInput { halfExtents: vec4<f32>, witnessBox: vec4<f32>, penetrationNormal: vec4<f32>, params: vec4<f32> };
+@group(0) @binding(0) var<storage, read> input: FeatureInput;
+@group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
+
+@compute @workgroup_size(1)
+fn main() {
+  let normals = array<vec3<f32>, 6>(
+    vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(1.0, 0.0, 0.0),
+    vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(-1.0, 0.0, 0.0),
+    vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, -1.0, 0.0));
+  let axes = array<u32, 6>(2u, 0u, 2u, 0u, 1u, 1u);
+  let halfExtents = input.halfExtents.xyz;
+  let witness = input.witnessBox.xyz;
+  let tolerance = input.params.x;
+  var distances: array<f32, 6>;
+  var minDistance = 3.402823e+38;
+  var maxDistance = -3.402823e+38;
+  var firstPassFace = 0u;
+  var maxDistanceFace = 0u;
+  for (var face = 0u; face < 6u; face++) {
+    let signedDistance = dot(normals[face], witness) - halfExtents[axes[face]];
+    distances[face] = select(3.402823e+38, abs(signedDistance), signedDistance >= -tolerance);
+    if (minDistance > distances[face]) {
+      minDistance = distances[face];
+      firstPassFace = face;
+    }
+    if (signedDistance > maxDistance) {
+      maxDistance = signedDistance;
+      maxDistanceFace = face;
+    }
+  }
+
+  var selectedFace = firstPassFace;
+  var bestProjection = dot(normals[firstPassFace], -input.penetrationNormal.xyz);
+  if (minDistance == 3.402823e+38) {
+    selectedFace = maxDistanceFace;
+  } else {
+    for (var face = 0u; face < 6u; face++) {
+      if (tolerance > distances[face] - minDistance && firstPassFace != face) {
+        let projection = dot(normals[face], -input.penetrationNormal.xyz);
+        if (bestProjection > projection) {
+          selectedFace = face;
+          bestProjection = projection;
+        }
+      }
+    }
+  }
+  output[0] = vec4<f32>(f32(selectedFace), f32(firstPassFace), f32(maxDistanceFace), minDistance);
+  output[1] = vec4<f32>(bestProjection, tolerance, maxDistance, 0.0);
+  output[2] = vec4<f32>(normals[selectedFace], 0.0);
+  output[3] = vec4<f32>(distances[0], distances[1], distances[2], distances[3]);
+  output[4] = vec4<f32>(distances[4], distances[5], 0.0, 0.0);
+}`;
+
+// Test-only port of PhysX testSATCapsulePoly for a box in box-local space.
+// It evaluates the six ordered box-face axes and every directed box-hull edge
+// crossed with the capsule segment axis, preserving the strict first-minimum
+// tie rule used by the native loop.
+const M19_CAPSULE_BOX_SAT_WGSL = `
+struct SatInput { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32>, semantics: vec4<f32> };
+@group(0) @binding(0) var<storage, read> input: SatInput;
+@group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
+
+fn boxVertex(index: u32, extent: vec3<f32>) -> vec3<f32> {
+  let vertices = array<vec3<f32>, 8>(
+    vec3<f32>(-extent.x,-extent.y,-extent.z), vec3<f32>( extent.x,-extent.y,-extent.z),
+    vec3<f32>( extent.x, extent.y,-extent.z), vec3<f32>(-extent.x, extent.y,-extent.z),
+    vec3<f32>(-extent.x,-extent.y, extent.z), vec3<f32>( extent.x,-extent.y, extent.z),
+    vec3<f32>( extent.x, extent.y, extent.z), vec3<f32>(-extent.x, extent.y, extent.z));
+  return vertices[index];
+}
+
+@compute @workgroup_size(1)
+fn main() {
+  let p0 = input.p0.xyz; let p1 = input.p1.xyz;
+  let extent = input.halfExtents.xyz;
+  let radius = input.semantics.x; let contactDistance = input.semantics.y;
+  let faceNormals = array<vec3<f32>, 6>(
+    vec3<f32>(0.0,0.0,-1.0), vec3<f32>(1.0,0.0,0.0),
+    vec3<f32>(0.0,0.0,1.0), vec3<f32>(-1.0,0.0,0.0),
+    vec3<f32>(0.0,1.0,0.0), vec3<f32>(0.0,-1.0,0.0));
+  let faces = array<vec4<u32>, 6>(
+    vec4<u32>(0u,3u,2u,1u), vec4<u32>(1u,2u,6u,5u),
+    vec4<u32>(5u,6u,7u,4u), vec4<u32>(4u,7u,3u,0u),
+    vec4<u32>(3u,7u,6u,2u), vec4<u32>(4u,0u,1u,5u));
+  var intersects = true; var minimumOverlap = 3.402823e+38;
+  var separatingAxis = vec3<f32>(0.0,1.0,0.0);
+  for (var faceIndex = 0u; faceIndex < 6u; faceIndex++) {
+    let axis = faceNormals[faceIndex];
+    let boxRadius = dot(abs(axis), extent);
+    let projection0 = dot(p0, axis); let projection1 = dot(p1, axis);
+    let minCapsule = min(projection0, projection1) - radius;
+    let maxCapsule = max(projection0, projection1) + radius;
+    if (minCapsule > boxRadius + contactDistance || -boxRadius > maxCapsule + contactDistance) { intersects = false; }
+    let overlap = boxRadius - minCapsule;
+    if (overlap < minimumOverlap) { minimumOverlap = overlap; separatingAxis = axis; }
+  }
+  let capsuleAxis = p1 - p0;
+  for (var faceIndex = 0u; faceIndex < 6u; faceIndex++) {
+    let face = faces[faceIndex];
+    for (var edgeIndex = 0u; edgeIndex < 4u; edgeIndex++) {
+      let startIndex = face[(edgeIndex + 3u) % 4u]; let endIndex = face[edgeIndex];
+      let edge = boxVertex(endIndex, extent) - boxVertex(startIndex, extent);
+      let rawAxis = cross(capsuleAxis, edge); let lengthSquared = dot(rawAxis, rawAxis);
+      if (lengthSquared > 1.0e-6) {
+        let axis = rawAxis * inverseSqrt(lengthSquared);
+        let boxRadius = dot(abs(axis), extent);
+        let projection0 = dot(p0, axis); let projection1 = dot(p1, axis);
+        let minCapsule = min(projection0, projection1) - radius;
+        let maxCapsule = max(projection0, projection1) + radius;
+        if (minCapsule > boxRadius + contactDistance || -boxRadius > maxCapsule + contactDistance) { intersects = false; }
+        let overlap = boxRadius - minCapsule;
+        if (overlap < minimumOverlap) { minimumOverlap = overlap; separatingAxis = axis; }
+      }
+    }
+  }
+  var selectedFace = 0u; var bestProjection = dot(faceNormals[0], separatingAxis);
+  for (var faceIndex = 1u; faceIndex < 6u; faceIndex++) {
+    let projection = dot(faceNormals[faceIndex], separatingAxis);
+    if (projection > bestProjection) { selectedFace = faceIndex; bestProjection = projection; }
+  }
+  output[0] = vec4<f32>(select(0.0,1.0,intersects), minimumOverlap, f32(selectedFace), bestProjection);
+  output[1] = vec4<f32>(separatingAxis, 0.0);
+}`;
+
+// Test-only port of PhysX's witness-face VF stage for an axis-aligned box in
+// box-local coordinates. The caller supplies capsule core endpoints after
+// the capsule-to-box transform and the EPA contact normal.
+const M19_CAPSULE_BOX_VF_WGSL = `
+struct FaceInput { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32>, normal: vec4<f32>, semantics: vec4<f32> };
+@group(0) @binding(0) var<storage, read> input: FaceInput;
+@group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
+
+@compute @workgroup_size(1)
+fn main() {
+  let normals = array<vec3<f32>, 6>(
+    vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(1.0, 0.0, 0.0),
+    vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(-1.0, 0.0, 0.0),
+    vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, -1.0, 0.0));
+  let axes = array<u32, 6>(2u, 0u, 2u, 0u, 1u, 1u);
+  let face = u32(input.semantics.y);
+  let axis = axes[face];
+  let halfExtents = input.halfExtents.xyz;
+  let planeNormal = normals[face];
+  let normal = input.normal.xyz;
+  let denom = dot(planeNormal, normal);
+  var recip = 0.0;
+  if (denom > 0.0) { recip = 1.0 / denom; }
+  let contactLimit = input.semantics.x + input.semantics.z;
+  let endpoints = array<vec3<f32>, 2>(input.p0.xyz, input.p1.xyz);
+  var count = 0u;
+  for (var endpoint = 0u; endpoint < 2u; endpoint++) {
+    let pointA = endpoints[endpoint];
+    let planePoint = planeNormal * halfExtents[axis];
+    let t = dot(planeNormal, pointA - planePoint) * recip;
+    if (t <= contactLimit) {
+      let pointB = pointA - normal * t;
+      var inside = true;
+      for (var coordinate = 0u; coordinate < 3u; coordinate++) {
+        if (coordinate != axis && abs(pointB[coordinate]) > halfExtents[coordinate]) { inside = false; }
+      }
+      if (inside) {
+        let base = 1u + count * 4u;
+        output[base] = vec4<f32>(pointA, 0.0);
+        output[base + 1u] = vec4<f32>(pointB, 0.0);
+        output[base + 2u] = vec4<f32>(normal, 0.0);
+        output[base + 3u] = vec4<f32>(t, f32(endpoint), 0.0, 0.0);
+        count++;
+      }
+    }
+  }
+  output[0] = vec4<f32>(f32(count), 0.0, 0.0, 0.0);
+}`;
+
+const M19_CAPSULE_BOX_EE_WGSL = `
+struct EdgeInput { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32>, normal: vec4<f32>, semantics: vec4<f32> };
+@group(0) @binding(0) var<storage, read> input: EdgeInput;
+@group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
+
+@compute @workgroup_size(1)
+fn main() {
+  let faceStarts = array<u32, 24>(0u,3u,2u,1u, 1u,2u,6u,5u,
+    5u,6u,7u,4u, 4u,7u,3u,0u, 3u,7u,6u,2u, 4u,0u,1u,5u);
+  let faceEnds = array<u32, 24>(1u,0u,3u,2u, 5u,1u,2u,6u,
+    4u,5u,6u,7u, 0u,4u,7u,3u, 2u,3u,7u,6u, 5u,4u,0u,1u);
+  let signs = array<vec3<f32>, 8>(
+    vec3<f32>(-1.0,-1.0,-1.0), vec3<f32>(1.0,-1.0,-1.0),
+    vec3<f32>(1.0,1.0,-1.0), vec3<f32>(-1.0,1.0,-1.0),
+    vec3<f32>(-1.0,-1.0,1.0), vec3<f32>(1.0,-1.0,1.0),
+    vec3<f32>(1.0,1.0,1.0), vec3<f32>(-1.0,1.0,1.0));
+  let face = u32(input.semantics.y);
+  let capsuleRadiusAndContactDistance = input.semantics.x + input.semantics.z;
+  let p = input.p0.xyz;
+  let q = input.p1.xyz;
+  let normal = input.normal.xyz;
+  let pq = q - p;
+  var count = 0u;
+  for (var edgeOrdinal = 0u; edgeOrdinal < 4u; edgeOrdinal++) {
+    let edgeIndex = face * 4u + edgeOrdinal;
+    let startVertex = faceStarts[edgeIndex];
+    let endVertex = faceEnds[edgeIndex];
+    let a = signs[startVertex] * input.halfExtents.xyz;
+    let b = signs[endVertex] * input.halfExtents.xyz;
+    let ab = b - a;
+    let n = cross(ab, normal);
+    let d = dot(n, a);
+    let np = dot(n, p);
+    let nq = dot(n, q);
+    if ((np - d) * (nq - d) <= 0.0) {
+      let npq = dot(n, pq);
+      if (npq != 0.0) {
+        let segmentT = (d - np) / npq;
+        let localPointA = p + pq * segmentT;
+        let perNormal = cross(normal, pq);
+        let ap = localPointA - a;
+        let edgeDenominator = dot(perNormal, ab);
+        if (edgeDenominator != 0.0) {
+          let edgeT = dot(perNormal, ap) / edgeDenominator;
+          if (edgeT >= -0.005 && edgeT <= 1.005) {
+            let v = ap - ab * edgeT;
+            let signedDistance = dot(v, normal);
+            if (signedDistance <= capsuleRadiusAndContactDistance) {
+              let pointB = localPointA - v;
+              let base = 1u + count * 4u;
+              output[base] = vec4<f32>(localPointA, 0.0);
+              output[base + 1u] = vec4<f32>(pointB, 0.0);
+              output[base + 2u] = vec4<f32>(normal, 0.0);
+              output[base + 3u] = vec4<f32>(signedDistance, f32(edgeOrdinal), f32(startVertex), f32(endVertex));
+              count++;
+            }
+          }
+        }
+      }
+    }
+  }
+  output[0] = vec4<f32>(f32(count), 0.0, 0.0, 0.0);
+}`;
+
+const M19_CAPSULE_BOX_REDUCER_WGSL = `
+@group(0) @binding(0) var<storage, read> input: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
+
+fn pointA(index: u32) -> vec3<f32> { return input[1u + index * 3u].xyz; }
+fn pointB(index: u32) -> vec3<f32> { return input[2u + index * 3u].xyz; }
+fn normalPen(index: u32) -> vec4<f32> { return input[3u + index * 3u]; }
+
+@compute @workgroup_size(1)
+fn main() {
+  let count = u32(input[0].x);
+  var first = 0u;
+  var second = select(0xffffffffu, 1u, count > 1u);
+  if (count > 2u) {
+    var deepest = normalPen(0u).w;
+    for (var i = 1u; i < count; i++) {
+      let penetration = normalPen(i).w;
+      if (deepest > penetration) { deepest = penetration; first = i; }
+    }
+    var furthestDistance = dot(pointB(0u) - pointB(first), pointB(0u) - pointB(first));
+    second = 0u;
+    for (var i = 1u; i < count; i++) {
+      let delta = pointB(i) - pointB(first);
+      let distanceSquared = dot(delta, delta);
+      if (distanceSquared > furthestDistance) { furthestDistance = distanceSquared; second = i; }
+    }
+    let originalSecond = second;
+    let maxDepth = normalPen(second).w;
+    for (var i = 0u; i < count; i++) {
+      if (i != first && i != originalSecond) {
+        let delta0 = pointB(first) - pointB(i);
+        let delta1 = pointB(originalSecond) - pointB(i);
+        let dd0 = dot(delta0, delta0);
+        let dd1 = dot(delta1, delta1);
+        if (dd0 > dd1 && maxDepth > normalPen(i).w) { second = i; }
+      }
+    }
+  }
+  output[0] = vec4<f32>(f32(count), f32(first), select(-1.0, f32(second), count > 1u), 0.0);
+  if (count > 0u) {
+    output[1] = input[1u + first * 3u]; output[2] = input[2u + first * 3u]; output[3] = input[3u + first * 3u];
+  }
+  if (count > 1u) {
+    output[4] = input[1u + second * 3u]; output[5] = input[2u + second * 3u]; output[6] = input[3u + second * 3u];
+  }
+}`;
+
+const M19_CAPSULE_BOX_GJK_WGSL = `
+// PhysX PCM's CapsuleV support is the core segment. Capsule radius and
+// contact distance are a separate classification margin, not support-point
+// inflation. semantics.x=radius; semantics.y=contactDistance.
+struct InputShape { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32>, initialDirection: vec4<f32>, semantics: vec4<f32> };
+struct Params { maxIterations: u32, simplexSize: u32, pad1: u32, pad2: u32 };
+@group(0) @binding(0) var<storage, read> shape: InputShape;
+@group(0) @binding(1) var<storage, read_write> result: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform> params: Params;
+
+struct SupportVertex { m: vec3<f32>, a: vec3<f32>, b: vec3<f32> };
+
+fn supportMinkowski(direction: vec3<f32>) -> SupportVertex {
+  let capsule = select(shape.p1.xyz, shape.p0.xyz, dot(shape.p0.xyz, direction) > dot(shape.p1.xyz, direction));
+  let box = select(-shape.halfExtents.xyz, shape.halfExtents.xyz, direction < vec3<f32>(0.0));
+  return SupportVertex(capsule - box, capsule, box);
+}
+fn coreSegmentBoxClosestPoints(closestSegment: ptr<function, vec3<f32>>, closestBox: ptr<function, vec3<f32>>) -> f32 {
+  let axis = shape.p1.xyz - shape.p0.xyz;
+  var low = 0.0; var high = 1.0;
+  // Squared distance to an AABB is convex along a segment. This bounded
+  // diagnostic minimization is used only at a proven separating terminal to
+  // apply PhysX's separate radius+contactDistance classification margin.
+  for (var i = 0u; i < 32u; i++) {
+    let t0 = (2.0 * low + high) / 3.0; let t1 = (low + 2.0 * high) / 3.0;
+    let p0 = shape.p0.xyz + axis * t0; let p1 = shape.p0.xyz + axis * t1;
+    let d0 = p0 - clamp(p0, -shape.halfExtents.xyz, shape.halfExtents.xyz);
+    let d1 = p1 - clamp(p1, -shape.halfExtents.xyz, shape.halfExtents.xyz);
+    if (dot(d0,d0) < dot(d1,d1)) { high = t1; } else { low = t0; }
+  }
+  var t = (low + high) * 0.5;
+  var p = shape.p0.xyz + axis * t;
+  var q = clamp(p, -shape.halfExtents.xyz, shape.halfExtents.xyz);
+  let closestDelta = p - q;
+  // Parallel capsule/face configurations can have a continuum of equally
+  // close points. Prefer the segment midpoint when it lies on that minimum
+  // within float32 roundoff; this matches the symmetric PhysX simplex witness.
+  let center = (shape.p0.xyz + shape.p1.xyz) * 0.5;
+  let centerBox = clamp(center, -shape.halfExtents.xyz, shape.halfExtents.xyz);
+  let centerDelta = center - centerBox;
+  if (dot(centerDelta, centerDelta) <= dot(closestDelta, closestDelta) + 6.0e-8) {
+    p = center;
+    q = centerBox;
+  }
+  // A segment can meet the AABB's face-parallel minimum interval at an
+  // endpoint. Ternary search converges to an arbitrary point in that interval
+  // (and may leave a tiny tangential residual); PhysX's capsule simplex keeps
+  // the endcap witness. Prefer p0/p1 when their squared distance is the same
+  // minimum within float32 roundoff. Keep p0 precedence deterministic.
+  let tolerance = 6.0e-8;
+  let endpoint0 = shape.p0.xyz;
+  let endpointBox0 = clamp(endpoint0, -shape.halfExtents.xyz, shape.halfExtents.xyz);
+  let endpointDelta0 = endpoint0 - endpointBox0;
+  let endpointDistance0 = dot(endpointDelta0, endpointDelta0);
+  let selectedDistance = dot(p - q, p - q);
+  if (endpointDistance0 <= selectedDistance + tolerance) {
+    p = endpoint0;
+    q = endpointBox0;
+  } else {
+    let endpoint1 = shape.p1.xyz;
+    let endpointBox1 = clamp(endpoint1, -shape.halfExtents.xyz, shape.halfExtents.xyz);
+    let endpointDelta1 = endpoint1 - endpointBox1;
+    let endpointDistance1 = dot(endpointDelta1, endpointDelta1);
+    if (endpointDistance1 <= selectedDistance + tolerance) {
+      p = endpoint1;
+      q = endpointBox1;
+    }
+  }
+  *closestSegment = p;
+  *closestBox = q;
+  let d = p - q;
+  return length(d);
+}
+
+fn finite3(value: vec3<f32>) -> bool {
+  return all(value == value) && all(abs(value) < vec3<f32>(1.0e30));
+}
+
+fn lineSimplex(simplex: ptr<function, array<SupportVertex, 4>>, count: ptr<function, u32>, direction: ptr<function, vec3<f32>>) -> u32 {
+  let a = (*simplex)[0].m; let b = (*simplex)[1].m;
+  let ab = b - a; let ao = -a;
+  if (dot(ab, ao) > 0.0) {
+    *direction = cross(cross(ab, ao), ab);
+    if (dot(*direction, *direction) < 1.0e-20) { *direction = ao; }
+    *count = 2u;
+    return 1u; // AB region retained.
+  } else {
+    *count = 1u; *direction = ao;
+    return 2u; // A region retained.
+  }
+}
+
+fn triangleSimplex(simplex: ptr<function, array<SupportVertex, 4>>, count: ptr<function, u32>, direction: ptr<function, vec3<f32>>) -> u32 {
+  let a = (*simplex)[0].m; let b = (*simplex)[1].m; let c = (*simplex)[2].m;
+  let ab = b - a; let ac = c - a; let ao = -a; let abc = cross(ab, ac);
+  if (dot(cross(abc, ac), ao) > 0.0) {
+    if (dot(ac, ao) > 0.0) {
+      (*simplex)[1] = (*simplex)[2]; *count = 2u;
+      *direction = cross(cross(ac, ao), ac);
+      if (dot(*direction, *direction) < 1.0e-20) { *direction = ao; }
+      return 3u; // AC region retained.
+    } else {
+      return 10u + lineSimplex(simplex, count, direction); // AB/A fallback.
+    }
+  }
+  if (dot(cross(ab, abc), ao) > 0.0) {
+    return 20u + lineSimplex(simplex, count, direction); // AB/A fallback.
+  }
+  if (dot(abc, ao) > 0.0) {
+    *direction = abc;
+  } else {
+    let oldB = (*simplex)[1]; let oldC = (*simplex)[2];
+    (*simplex)[1] = oldC; (*simplex)[2] = oldB; *direction = -abc;
+  }
+  *count = 3u;
+  return select(5u, 6u, dot(abc, ao) <= 0.0); // ABC winding selected.
+}
+
+fn outsideFace(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, opposite: vec3<f32>) -> bool {
+  var normal = cross(b - a, c - a);
+  if (dot(normal, opposite - a) > 0.0) { normal = -normal; }
+  return dot(normal, -a) > 1.0e-7;
+}
+
+@compute @workgroup_size(1)
+fn main() {
+  var simplex: array<SupportVertex, 4>;
+  var count = 0u;
+  // PhysX passes the seed as its closest/search vector and samples capsule
+  // support at its negation; GJK's support direction is therefore -seed.
+  var direction = -shape.initialDirection.xyz;
+  var status = 3u; // FAILED unless a bounded path proves a classification.
+  var usedIterations = 0u;
+  var witnessA = vec3<f32>(0.0); var witnessB = vec3<f32>(0.0); var witnessNormal = vec3<f32>(0.0); var witnessDistance = 0.0;
+  var witnessValid = false;
+  var witnessUsedClosestPairFallback = false;
+  if (!finite3(direction) || !finite3(shape.p0.xyz) || !finite3(shape.p1.xyz) || !finite3(shape.halfExtents.xyz) ||
+      dot(shape.halfExtents.xyz, vec3<f32>(1.0)) <= 0.0) {
+    result[0] = vec4<f32>(f32(status), 0.0, 0.0, 0.0); result[1] = vec4<f32>(0.0); return;
+  }
+  if (dot(direction, direction) < 1.0e-20) { direction = vec3<f32>(1.0, 0.0, 0.0); }
+  direction = normalize(direction);
+  for (var iteration = 0u; iteration < min(params.maxIterations, 32u); iteration++) {
+    usedIterations = iteration + 1u;
+    let point = supportMinkowski(direction);
+    let traceBase = 14u + iteration * 16u;
+    let supportDot = dot(point.m, direction);
+    if (params.pad1 != 0u) {
+      result[traceBase] = vec4<f32>(direction, supportDot);
+      result[traceBase + 1u] = vec4<f32>(point.a, 0.0);
+      result[traceBase + 2u] = vec4<f32>(point.b, 0.0);
+      result[traceBase + 3u] = vec4<f32>(point.m, 0.0);
+    }
+    if (!finite3(point.m) || !finite3(point.a) || !finite3(point.b)) {
+      status = 3u;
+      if (params.pad1 != 0u) { result[traceBase + 13u] = vec4<f32>(f32(count),f32(count),0.0,3.0); }
+      break;
+    }
+    if (supportDot < -1.0e-7) {
+      var closestSegment = vec3<f32>(0.0); var closestBox = vec3<f32>(0.0);
+      let coreDistance = coreSegmentBoxClosestPoints(&closestSegment, &closestBox);
+      // Native GuGJKPenetration: sumExpandedMargin = capsule radius +
+      // contactDist; BoxV's PCM margin is not added to this predicate.
+      status = select(0u, 1u, coreDistance <= shape.semantics.x + shape.semantics.y + 1.0e-6);
+      // This terminal bypasses simplex insertion, so preserve the exact
+      // capsule-core/AABB closest pair needed by the downstream diagnostic.
+      // Do not invent a normal for zero-distance core overlap.
+      // Retain the simplex's own barycentric witness whenever GJK has one;
+      // the closest-pair fallback is only for the empty-simplex terminal.
+      if (status == 1u && count == 0u) {
+        witnessA = closestSegment; witnessB = closestBox;
+        let witnessDelta = closestSegment - closestBox;
+        witnessDistance = length(witnessDelta);
+        if (witnessDistance > 1.0e-20) {
+          witnessNormal = witnessDelta / witnessDistance;
+          witnessValid = true;
+          witnessUsedClosestPairFallback = true;
+        }
+      }
+      if (params.pad1 != 0u) { result[traceBase + 13u] = vec4<f32>(f32(count),f32(count),0.0,1.0); }
+      break;
+    } // SEPARATED core shapes.
+    for (var shiftIndex = min(count, 3u); shiftIndex > 0u; shiftIndex--) { simplex[shiftIndex] = simplex[shiftIndex - 1u]; }
+    simplex[0] = point; count = min(count + 1u, 4u);
+    let countBeforeReduction = count;
+    if (params.pad1 != 0u) {
+      for (var traceIndex = 0u; traceIndex < countBeforeReduction; traceIndex++) { result[traceBase + 4u + traceIndex] = vec4<f32>(simplex[traceIndex].m, 0.0); }
+    }
+    let ao = -simplex[0].m;
+    var decision = 0u;
+    var terminal = 0u;
+    if (count == 1u) { direction = ao; decision = 30u; }
+    else if (count == 2u) { decision = lineSimplex(&simplex, &count, &direction); }
+    else if (count == 3u) {
+      decision = triangleSimplex(&simplex, &count, &direction);
+    } else {
+      let a = simplex[0].m; let b = simplex[1].m; let c = simplex[2].m; let d = simplex[3].m;
+      if (outsideFace(a, b, c, d)) { count = 3u; decision = 40u + triangleSimplex(&simplex, &count, &direction); }
+      else if (outsideFace(a, c, d, b)) { simplex[1] = simplex[2]; simplex[2] = simplex[3]; count = 3u; decision = 60u + triangleSimplex(&simplex, &count, &direction); }
+      else if (outsideFace(a, d, b, c)) { let oldB = simplex[1]; simplex[1] = simplex[3]; simplex[2] = oldB; count = 3u; decision = 80u + triangleSimplex(&simplex, &count, &direction); }
+      else { status = 2u; terminal = 2u; decision = 100u; } // OVERLAP_REQUIRES_EPA.
+    }
+    if (!finite3(direction)) { status = 3u; terminal = 3u; }
+    if (terminal == 0u && dot(direction, direction) < 1.0e-20) { status = 2u; terminal = 2u; } // Core overlap; native PCM enters EPA.
+    if (terminal == 0u && iteration + 1u == min(params.maxIterations, 32u)) { terminal = 5u; }
+    if (params.pad1 != 0u) {
+      for (var traceIndex = 0u; traceIndex < count; traceIndex++) { result[traceBase + 8u + traceIndex] = vec4<f32>(simplex[traceIndex].m, 0.0); }
+      result[traceBase + 12u] = vec4<f32>(direction, 0.0);
+      result[traceBase + 13u] = vec4<f32>(f32(countBeforeReduction),f32(count),f32(decision),f32(terminal));
+    }
+    if (terminal != 0u) { break; }
+  }
+  if (status == 3u && usedIterations < min(params.maxIterations, 32u)) { status = 3u; }
+  result[0] = vec4<f32>(f32(status), f32(usedIterations), f32(count), select(0.0, 1.0, status == 2u));
+  result[1] = vec4<f32>(direction, 0.0);
+  for (var index = 0u; index < 4u; index++) {
+    if (index < count) {
+      result[2u + index] = vec4<f32>(simplex[index].m, 0.0);
+      result[6u + index] = vec4<f32>(simplex[index].a, 0.0);
+      result[10u + index] = vec4<f32>(simplex[index].b, 0.0);
+    } else {
+      result[2u + index] = vec4<f32>(0.0); result[6u + index] = vec4<f32>(0.0); result[10u + index] = vec4<f32>(0.0);
+    }
+  }
+  if (status == 1u && count > 0u && !witnessValid) {
+    if (count == 1u) {
+      witnessA = simplex[0].a; witnessB = simplex[0].b; witnessValid = true;
+    } else if (count == 2u) {
+      let edge = simplex[1].m - simplex[0].m;
+      let denominator = dot(edge, edge);
+      var t = 0.0;
+      if (denominator > 0.0) { t = clamp(dot(-simplex[0].m, edge) / denominator, 0.0, 1.0); }
+      witnessA = simplex[0].a + (simplex[1].a - simplex[0].a) * t;
+      witnessB = simplex[0].b + (simplex[1].b - simplex[0].b) * t;
+      witnessValid = true;
+    } else if (count == 3u) {
+      let a = simplex[0].m; let b = simplex[1].m; let c = simplex[2].m;
+      let triangleNormal = cross(b - a, c - a);
+      let denominator = dot(triangleNormal, triangleNormal);
+      if (denominator > 1.0e-20) {
+        let closest = triangleNormal * (dot(triangleNormal, a) / denominator);
+        let va = dot(triangleNormal, cross(b - closest, c - closest));
+        let vb = dot(triangleNormal, cross(c - closest, a - closest));
+        let vc = dot(triangleNormal, cross(a - closest, b - closest));
+        let total = va + vb + vc;
+        if (abs(total) > 1.0e-20) {
+          let weightB = vb / total; let weightC = vc / total; let weightA = 1.0 - weightB - weightC;
+          witnessA = simplex[0].a * weightA + simplex[1].a * weightB + simplex[2].a * weightC;
+          witnessB = simplex[0].b * weightA + simplex[1].b * weightB + simplex[2].b * weightC;
+          witnessValid = true;
+        }
+      }
+    }
+    if (witnessValid) {
+      let closest = witnessA - witnessB;
+      witnessDistance = length(closest);
+      if (witnessDistance > 1.0e-20) { witnessNormal = closest / witnessDistance; }
+      else { witnessValid = false; }
+    }
+  }
+  // For an axis-aligned face normal, PhysX's capsule GJK witness selects the
+  // first endpoint when that endpoint lies on the same minimum-distance
+  // plateau. A diagonal corner normal instead keeps the simplex barycentric
+  // witness (the corner corpus row relies on that interior representative).
+  // Apply this only when it preserves the reconstructed distance within
+  // float32 roundoff; otherwise retain the simplex witness unchanged.
+  if (status == 1u && count > 0u && witnessValid && !witnessUsedClosestPairFallback) {
+    let axisAlignedNormal = max(abs(witnessNormal.x), max(abs(witnessNormal.y), abs(witnessNormal.z))) >= 0.99999;
+    let endpoint = shape.p0.xyz;
+    let endpointBox = clamp(endpoint, -shape.halfExtents.xyz, shape.halfExtents.xyz);
+    let endpointDelta = endpoint - endpointBox;
+    if (axisAlignedNormal && abs(dot(endpointDelta, endpointDelta) - witnessDistance * witnessDistance) <= 6.0e-8) {
+      witnessA = endpoint;
+      witnessB = endpointBox;
+      witnessDistance = length(endpointDelta);
+      witnessNormal = endpointDelta / witnessDistance;
+    }
+  }
+  result[526u] = vec4<f32>(witnessA, 0.0);
+  result[527u] = vec4<f32>(witnessB, 0.0);
+  result[528u] = vec4<f32>(witnessNormal, 0.0);
+  result[529u] = vec4<f32>(witnessDistance, f32(count), select(0.0, 1.0, witnessValid), select(0.0, 1.0, witnessUsedClosestPairFallback));
+}`;
+
+// Bounded test-only EPA over the support pairs preserved in the terminal GJK simplex.
+const M19_CAPSULE_BOX_EPA_WGSL = `
+struct InputShape { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32>, pad: vec4<f32> };
+struct Params { maxIterations: u32, simplexSize: u32, pad1: u32, pad2: u32 };
+struct Vertex { m: vec3<f32>, a: vec3<f32>, b: vec3<f32> };
+struct Face { i0: u32, i1: u32, i2: u32, valid: u32, normal: vec3<f32>, distance: f32 };
+struct Edge { a: u32, b: u32 };
+@group(0) @binding(0) var<storage, read> shape: InputShape;
+@group(0) @binding(1) var<storage, read> simplex: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> result: array<vec4<f32>>;
+@group(0) @binding(3) var<uniform> params: Params;
+
+const MAX_EPA_VERTICES: u32 = 64u;
+const MAX_EPA_FACES: u32 = 128u;
+const MAX_EPA_EDGES: u32 = 192u;
+const MAX_EPA_ITERATIONS: u32 = 48u;
+const EPA_EPSILON: f32 = 1.0e-5;
+const GEOMETRY_EPSILON: f32 = 1.0e-10;
+// Float32 acceptance for a projected point that is already proven to lie on
+// the selected converged EPA facet. It is intentionally independent of the
+// EPA support-progress threshold.
+const BARYCENTRIC_EPSILON: f32 = 1.0e-5;
+const BOOTSTRAP_SUPPORT_EPSILON: f32 = 1.0e-6;
+const BOOTSTRAP_VOLUME_EPSILON: f32 = 1.0e-6;
+
+fn finite3(v: vec3<f32>) -> bool { return all(v == v) && all(abs(v) < vec3<f32>(1.0e30)); }
+fn finite1(v: f32) -> bool { return v == v && abs(v) < 1.0e30; }
+fn coreSupportA(d: vec3<f32>) -> vec3<f32> { return select(shape.p1.xyz, shape.p0.xyz, dot(shape.p0.xyz, d) > dot(shape.p1.xyz, d)); }
+fn coreSupportB(d: vec3<f32>) -> vec3<f32> { return select(-shape.halfExtents.xyz, shape.halfExtents.xyz, d < vec3<f32>(0.0)); }
+fn makeFace(vertices: ptr<function, array<Vertex, 64>>, i0: u32, i1: u32, i2: u32) -> Face {
+  var face = Face(i0, i1, i2, 0u, vec3<f32>(0.0), 0.0);
+  let a = (*vertices)[i0].m; let b = (*vertices)[i1].m; let c = (*vertices)[i2].m;
+  var n = cross(b - a, c - a); let n2 = dot(n, n);
+  if (!finite3(n) || n2 <= GEOMETRY_EPSILON) { return face; }
+  n *= inverseSqrt(n2); var d = dot(n, a);
+  if (d < 0.0) { let swap = face.i1; face.i1 = face.i2; face.i2 = swap; n = -n; d = -d; }
+  if (!finite3(n) || !finite1(d)) { return face; }
+  face.normal = n; face.distance = d; face.valid = 1u; return face;
+}
+fn pushHorizonEdge(edges: ptr<function, array<Edge, 192>>, edgeCount: ptr<function, u32>, a: u32, b: u32) -> u32 {
+  for (var i = 0u; i < *edgeCount; i++) {
+    if ((*edges)[i].a == b && (*edges)[i].b == a) {
+      (*edges)[i] = (*edges)[*edgeCount - 1u]; *edgeCount = *edgeCount - 1u; return 1u;
+    }
+    if ((*edges)[i].a == a && (*edges)[i].b == b) { return 0u; }
+  }
+  if (*edgeCount >= MAX_EPA_EDGES) { return 2u; }
+  (*edges)[*edgeCount] = Edge(a, b); *edgeCount = *edgeCount + 1u; return 1u;
+}
+fn barycentric(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
+  let n = cross(b-a,c-a); let n2 = dot(n,n);
+  if (!finite3(n) || n2 <= GEOMETRY_EPSILON) { return vec3<f32>(-1.0); }
+  let wa = dot(n,cross(b-p,c-p)) / n2;
+  let wb = dot(n,cross(c-p,a-p)) / n2;
+  return vec3<f32>(wa,wb,1.0-wa-wb);
+}
+fn validBarycentric(w: vec3<f32>) -> bool {
+  let sum = w.x+w.y+w.z;
+  return finite3(w) && all(w >= vec3<f32>(-BARYCENTRIC_EPSILON)) && all(w <= vec3<f32>(1.0+BARYCENTRIC_EPSILON)) && abs(sum-1.0) <= BARYCENTRIC_EPSILON;
+}
+
+@compute @workgroup_size(1)
+fn main() {
+  var vertices: array<Vertex, 64>; var faces: array<Face, 128>; var edges: array<Edge, 192>;
+  var vertexCount = params.simplexSize; var faceCount = 0u; var status = 3u; var iterations = 0u;
+  var maxHorizonEdges = 0u; var duplicateSupportEncountered = 0u; var postConvergenceFailure = 0u;
+  var bootstrapStatus = 0u; var bootstrapCandidate = 0xffffffffu; var bootstrapVolume = 0.0;
+  if (params.simplexSize != 3u && params.simplexSize != 4u) { result[0] = vec4<f32>(8.0,0.0,0.0,0.0); result[390] = vec4<f32>(8.0, f32(bootstrapCandidate), bootstrapVolume, 0.0); return; }
+  for (var i = 0u; i < params.simplexSize; i++) {
+    vertices[i] = Vertex(simplex[i].xyz, simplex[4u+i].xyz, simplex[8u+i].xyz);
+    if (!finite3(vertices[i].m) || !finite3(vertices[i].a) || !finite3(vertices[i].b) ||
+        length(vertices[i].m - (vertices[i].a - vertices[i].b)) > 1.0e-5) {
+      result[0] = vec4<f32>(7.0,0.0,0.0,0.0); result[390] = vec4<f32>(7.0, f32(bootstrapCandidate), bootstrapVolume, 0.0); return;
+    }
+  }
+  if (params.simplexSize == 3u) {
+    var e0 = vertices[1].m - vertices[0].m; var e1 = vertices[2].m - vertices[0].m; var normal = cross(e0,e1); var n2 = dot(normal,normal);
+    // PhysX's native EPA accepts a size-3 simplex and expands the triangle.
+    // If the WGSL GJK terminal contains a duplicate support pair, repair that
+    // line simplex with one deterministic perpendicular support before the
+    // native-compatible size-3 expansion. This is a topology repair only; it
+    // does not change geometry, margins, or classification thresholds.
+    if (!finite3(normal) || n2 <= BOOTSTRAP_VOLUME_EPSILON) {
+      var baseI = 0u; var baseJ = 1u; var bestD2 = dot(vertices[1].m - vertices[0].m, vertices[1].m - vertices[0].m);
+      let d02 = dot(vertices[2].m - vertices[0].m, vertices[2].m - vertices[0].m);
+      let d12 = dot(vertices[2].m - vertices[1].m, vertices[2].m - vertices[1].m);
+      if (d02 > bestD2) { baseJ = 2u; bestD2 = d02; }
+      if (d12 > bestD2) { baseI = 1u; baseJ = 2u; bestD2 = d12; }
+      let baseA = vertices[baseI]; let baseB = vertices[baseJ];
+      let repairDirs = array<vec3<f32>,6>(vec3<f32>(1.0,0.0,0.0), vec3<f32>(-1.0,0.0,0.0), vec3<f32>(0.0,1.0,0.0), vec3<f32>(0.0,-1.0,0.0), vec3<f32>(0.0,0.0,1.0), vec3<f32>(0.0,0.0,-1.0));
+      var repaired = false;
+      for (var ri = 0u; ri < 6u; ri++) {
+        let sa = coreSupportA(repairDirs[ri]); let sb = coreSupportB(repairDirs[ri]); let sm = sa-sb;
+        let rn = cross(sm-baseA.m, baseB.m-baseA.m); let rd2 = dot(sm-baseA.m,sm-baseA.m);
+        if (finite3(sm) && rd2 > BOOTSTRAP_SUPPORT_EPSILON && dot(rn,rn) > BOOTSTRAP_VOLUME_EPSILON) {
+          vertices[0] = baseA; vertices[1] = baseB; vertices[2] = Vertex(sm,sa,sb); repaired = true; break;
+        }
+      }
+      if (!repaired) {
+        for (var ti = 0u; ti < 3u; ti++) { result[395u+ti] = vec4<f32>(vertices[ti].m,0.0); result[398u+ti] = vec4<f32>(vertices[ti].a,0.0); result[401u+ti] = vec4<f32>(vertices[ti].b,0.0); }
+        result[0] = vec4<f32>(9.0,0.0,3.0,0.0); result[390] = vec4<f32>(9.0, f32(bootstrapCandidate), bootstrapVolume, n2); return;
+      }
+      e0 = vertices[1].m - vertices[0].m; e1 = vertices[2].m - vertices[0].m; normal = cross(e0,e1); n2 = dot(normal,normal);
+    }
+    // Fixed order: triangle normal, reverse normal, in-plane perpendiculars,
+    // then edge directions. Each uses exactly the existing core supports.
+    let directions = array<vec3<f32>,8>(normal,-normal,cross(normal,e0),cross(normal,e1),e0,-e0,e1,-e1);
+    var sawDuplicate = false; var sawCoplanar = false; var accepted = false;
+    for (var ci = 0u; ci < 8u; ci++) {
+      let d = directions[ci];
+      if (!finite3(d) || dot(d,d) <= BOOTSTRAP_SUPPORT_EPSILON) { sawCoplanar = true; continue; }
+      let sa = coreSupportA(d); let sb = coreSupportB(d); let sm = sa-sb;
+      if (!finite3(sa) || !finite3(sb) || !finite3(sm) || length(sm-(sa-sb)) > BOOTSTRAP_SUPPORT_EPSILON) { continue; }
+      var duplicate = false;
+      for (var vi = 0u; vi < 3u; vi++) { if (length(vertices[vi].m-sm) <= BOOTSTRAP_SUPPORT_EPSILON) { duplicate = true; } }
+      if (duplicate) { sawDuplicate = true; continue; }
+      let volume6 = dot(sm-vertices[0].m,normal);
+      if (!finite1(volume6) || abs(volume6) <= BOOTSTRAP_VOLUME_EPSILON) { sawCoplanar = true; continue; }
+      vertices[3] = Vertex(sm,sa,sb); vertexCount = 4u; bootstrapStatus = 1u; bootstrapCandidate = ci; bootstrapVolume = volume6; accepted = true; break;
+    }
+    if (!accepted) {
+      let failure = select(10u,9u,sawDuplicate && !sawCoplanar);
+      result[0] = vec4<f32>(f32(failure),0.0,3.0,0.0); result[390] = vec4<f32>(f32(failure),f32(bootstrapCandidate),bootstrapVolume,0.0); return;
+    }
+  }
+  let vol6 = abs(dot(vertices[1].m - vertices[0].m, cross(vertices[2].m - vertices[0].m, vertices[3].m - vertices[0].m)));
+  if (!finite1(vol6) || vol6 <= 1.0e-8) { result[0] = vec4<f32>(1.0,0.0,4.0,0.0); return; }
+  let center = (vertices[0].m + vertices[1].m + vertices[2].m + vertices[3].m) * 0.25;
+  let indices = array<vec3<u32>,4>(vec3<u32>(0u,1u,2u),vec3<u32>(0u,3u,1u),vec3<u32>(0u,2u,3u),vec3<u32>(1u,3u,2u));
+  for (var i = 0u; i < 4u; i++) {
+    var f = makeFace(&vertices, indices[i].x, indices[i].y, indices[i].z);
+    if (f.valid == 0u) { result[0] = vec4<f32>(1.0,0.0,4.0,f32(faceCount)); return; }
+    if (dot(f.normal, center - vertices[f.i0].m) > 0.0) {
+      let swap = f.i1; f.i1 = f.i2; f.i2 = swap; f.normal = -f.normal; f.distance = dot(f.normal, vertices[f.i0].m);
+    }
+    if (f.distance < -1.0e-6) { result[0] = vec4<f32>(1.0,0.0,4.0,f32(faceCount)); return; }
+    f.distance = max(f.distance, 0.0); faces[faceCount] = f; faceCount++;
+  }
+  for (var i = 0u; i < 4u; i++) {
+    if (dot(faces[i].normal, -vertices[faces[i].i0].m) > 1.0e-5) { result[0] = vec4<f32>(1.0,0.0,4.0,f32(faceCount)); return; }
+  }
+  var finalFace = Face(0u,0u,0u,0u,vec3<f32>(0.0),0.0);
+  var statusNow = 3u;
+  for (var iteration = 0u; iteration < min(params.maxIterations, MAX_EPA_ITERATIONS); iteration++) {
+    iterations = iteration + 1u; var closestIndex = 0xffffffffu; var closestDistance = 1.0e30;
+    for (var fi = 0u; fi < faceCount; fi++) {
+      if (faces[fi].valid != 0u && faces[fi].distance < closestDistance - 1.0e-7) { closestIndex = fi; closestDistance = faces[fi].distance; }
+    }
+    if (closestIndex == 0xffffffffu) { statusNow = 2u; break; }
+    let f = faces[closestIndex]; let sa = coreSupportA(f.normal); let sb = coreSupportB(f.normal); let sm = sa - sb;
+    let supportDistance = dot(sm, f.normal); let delta = supportDistance - f.distance;
+    let traceBase = 7u + iteration * 8u;
+    if (params.pad1 != 0u) {
+      result[traceBase] = vec4<f32>(f.distance,supportDistance,delta,f32(closestIndex));
+      result[traceBase + 1u] = vec4<f32>(sa,0.0); result[traceBase + 2u] = vec4<f32>(sb,0.0); result[traceBase + 3u] = vec4<f32>(sm,0.0);
+      result[traceBase + 4u] = vec4<f32>(f.normal,f.distance);
+      result[traceBase + 5u] = vec4<f32>(f32(f.i0),f32(f.i1),f32(f.i2),0.0);
+    }
+    if (!finite3(sm) || !finite1(supportDistance) || !finite1(delta)) { statusNow = 7u; break; }
+    if (delta <= EPA_EPSILON) {
+      // A coplanar polygon can be represented by multiple triangles. Plane
+      // distance alone may choose a triangle whose plane projection lies just
+      // outside that triangle, even though an equal-distance sibling contains
+      // the point. Select only a converged face with a valid projected-point
+      // reconstruction; never clamp an actually outside projection.
+      var convergedFace = f;
+      var convergedProjection = f.normal * f.distance;
+      var convergedWeights = barycentric(convergedProjection,vertices[f.i0].m,vertices[f.i1].m,vertices[f.i2].m);
+      if (!validBarycentric(convergedWeights)) {
+        for (var candidateIndex = 0u; candidateIndex < faceCount; candidateIndex++) {
+          let candidate = faces[candidateIndex];
+          if (candidate.valid != 0u && candidate.distance <= f.distance + EPA_EPSILON) {
+            let candidateProjection = candidate.normal * candidate.distance;
+            let candidateWeights = barycentric(candidateProjection,vertices[candidate.i0].m,vertices[candidate.i1].m,vertices[candidate.i2].m);
+            let candidateSupport = coreSupportA(candidate.normal) - coreSupportB(candidate.normal);
+            if (validBarycentric(candidateWeights) && dot(candidateSupport,candidate.normal) - candidate.distance <= EPA_EPSILON) {
+              convergedFace = candidate; convergedProjection = candidateProjection; convergedWeights = candidateWeights;
+            }
+          }
+        }
+      }
+      finalFace = convergedFace; statusNow = select(7u,0u,validBarycentric(convergedWeights));
+      if (statusNow == 7u) { postConvergenceFailure = 1u; }
+      if (params.pad1 != 0u) { result[traceBase + 7u] = vec4<f32>(0.0,0.0,f32(vertexCount),f32(statusNow)); }
+      break;
+    }
+    var duplicate = false;
+    for (var vi = 0u; vi < vertexCount; vi++) { if (length(vertices[vi].m-sm) <= 1.0e-6) { duplicate = true; } }
+    if (duplicate) { duplicateSupportEncountered = 1u; statusNow = 7u; if (params.pad1 != 0u) { result[traceBase + 7u] = vec4<f32>(1.0,0.0,0.0,f32(statusNow)); } break; }
+    if (vertexCount >= MAX_EPA_VERTICES) { statusNow = 4u; break; }
+    let newIndex = vertexCount; vertices[newIndex] = Vertex(sm,sa,sb); vertexCount++;
+    var edgeCount = 0u; var kept: array<Face,128>; var keptCount = 0u; var visibleCount = 0u; var edgeError = false; var edgeCapacityError = false;
+    for (var fi = 0u; fi < faceCount; fi++) {
+      let old = faces[fi];
+      if (old.valid != 0u && dot(old.normal, sm - vertices[old.i0].m) > 1.0e-6) {
+        visibleCount++;
+        let edge0 = pushHorizonEdge(&edges,&edgeCount,old.i0,old.i1);
+        let edge1 = pushHorizonEdge(&edges,&edgeCount,old.i1,old.i2);
+        let edge2 = pushHorizonEdge(&edges,&edgeCount,old.i2,old.i0);
+        if (edge0 != 1u || edge1 != 1u || edge2 != 1u) { edgeError = true; }
+        if (edge0 == 2u || edge1 == 2u || edge2 == 2u) { edgeCapacityError = true; }
+      } else if (old.valid != 0u) { kept[keptCount] = old; keptCount++; }
+    }
+    maxHorizonEdges = max(maxHorizonEdges, edgeCount);
+    if (params.pad1 != 0u) { result[traceBase + 6u] = vec4<f32>(f32(visibleCount),f32(edgeCount),f32(vertexCount),f32(faceCount)); }
+    if (edgeError) { statusNow = select(7u,6u,edgeCapacityError); break; }
+    if (visibleCount == 0u || edgeCount == 0u) { statusNow = 2u; break; }
+    if (keptCount + edgeCount > MAX_EPA_FACES) { statusNow = 5u; break; }
+    faceCount = keptCount; for (var fi = 0u; fi < keptCount; fi++) { faces[fi] = kept[fi]; }
+    for (var ei = 0u; ei < edgeCount; ei++) {
+      let e = edges[ei]; let nf = makeFace(&vertices,e.a,e.b,newIndex);
+      if (nf.valid == 0u) { statusNow = 7u; break; }
+      faces[faceCount] = nf; faceCount++;
+    }
+    if (params.pad1 != 0u) { result[traceBase + 7u] = vec4<f32>(0.0,f32(edgeCount),f32(vertexCount),f32(statusNow)); }
+    if (statusNow == 7u) { break; }
+  }
+  if (statusNow == 0u) {
+    let projection = finalFace.normal * finalFace.distance;
+    var w = barycentric(projection,vertices[finalFace.i0].m,vertices[finalFace.i1].m,vertices[finalFace.i2].m);
+    let ba = vertices[finalFace.i0].m; let bb = vertices[finalFace.i1].m; let bc = vertices[finalFace.i2].m;
+    let edgeAB = bb - ba; let edgeAC = bc - ba; let rawDenominator = dot(edgeAB,edgeAB) * dot(edgeAC,edgeAC) - dot(edgeAB,edgeAC) * dot(edgeAB,edgeAC);
+    result[392] = vec4<f32>(w,dot(w,vec3<f32>(1.0)));
+    result[393] = vec4<f32>(projection,rawDenominator);
+    result[394] = vec4<f32>(edgeAB,length(cross(edgeAB,edgeAC)));
+    result[395] = vec4<f32>(vertices[finalFace.i0].m,0.0); result[396] = vec4<f32>(vertices[finalFace.i1].m,0.0); result[397] = vec4<f32>(vertices[finalFace.i2].m,0.0);
+    result[398] = vec4<f32>(vertices[finalFace.i0].a,0.0); result[399] = vec4<f32>(vertices[finalFace.i1].a,0.0); result[400] = vec4<f32>(vertices[finalFace.i2].a,0.0);
+    result[401] = vec4<f32>(vertices[finalFace.i0].b,0.0); result[402] = vec4<f32>(vertices[finalFace.i1].b,0.0); result[403] = vec4<f32>(vertices[finalFace.i2].b,0.0);
+    if (!validBarycentric(w)) { statusNow = 7u; postConvergenceFailure = 1u; }
+    else {
+      w = max(w,vec3<f32>(0.0)); w /= max(w.x+w.y+w.z,1.0e-20);
+      let wa = vertices[finalFace.i0].a*w.x + vertices[finalFace.i1].a*w.y + vertices[finalFace.i2].a*w.z;
+      let wb = vertices[finalFace.i0].b*w.x + vertices[finalFace.i1].b*w.y + vertices[finalFace.i2].b*w.z;
+      if (!finite3(wa) || !finite3(wb)) { statusNow = 7u; postConvergenceFailure = 2u; }
+      else {
+        result[1] = vec4<f32>(f32(finalFace.i0),f32(finalFace.i1),f32(finalFace.i2),finalFace.distance);
+        result[2] = vec4<f32>(finalFace.normal,0.0); result[3] = vec4<f32>(w,dot(w,vec3<f32>(1.0)));
+        result[4] = vec4<f32>(wa,0.0); result[5] = vec4<f32>(wb,0.0); result[6] = vec4<f32>(wa-wb,0.0);
+      }
+    }
+  }
+  result[0] = vec4<f32>(f32(statusNow),f32(iterations),f32(vertexCount),f32(faceCount));
+  result[390] = vec4<f32>(f32(bootstrapStatus),f32(bootstrapCandidate),bootstrapVolume,0.0);
+  result[391] = vec4<f32>(f32(maxHorizonEdges), f32(duplicateSupportEncountered), f32(postConvergenceFailure), 0.0);
+}`;
+
+// Mirrors PhysX 5.11 PxDefaultSimulationFilterShader plus PxScene's
+// static/static, static/kinematic and kinematic/kinematic pair gates.
+const DEFAULT_FILTER_WGSL = `
+struct Params { shapeCount: u32, pairCount: u32, pad0: u32, pad1: u32 };
+@group(0) @binding(0) var<storage, read> shapes: array<u32>;
+@group(0) @binding(1) var<storage, read> pairs: array<u32>;
+@group(0) @binding(2) var<storage, read> policy: array<u32>;
+@group(0) @binding(3) var<storage, read_write> results: array<u32>;
+@group(0) @binding(4) var<uniform> params: Params;
+
+fn applyOp(op: u32, a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
+  switch op {
+    case 0u: { return a & b; }
+    case 1u: { return a | b; }
+    case 2u: { return a ^ b; }
+    case 3u: { return ~(a & b) & vec4<u32>(65535u); }
+    case 4u: { return ~(a | b) & vec4<u32>(65535u); }
+    case 5u: { return ~(a ^ b) & vec4<u32>(65535u); }
+    case 6u: { return vec4<u32>(a.x & b.z, a.y & b.w, a.z & b.x, a.w & b.y); }
+    default: { return vec4<u32>(0u); }
+  }
+}
+
+fn classifyPair(a: u32, b: u32) -> u32 {
+  let aFlags = shapes[a + 1u]; let bFlags = shapes[b + 1u];
+  let aType = shapes[a + 2u]; let bType = shapes[b + 2u];
+  let aTrigger = (aFlags & 2u) != 0u; let bTrigger = (bFlags & 2u) != 0u;
+  if (((aFlags & 3u) == 0u) || ((bFlags & 3u) == 0u)) { return 0u; }
+  let aKin = (aFlags & 32u) != 0u; let bKin = (bFlags & 32u) != 0u;
+  if (aType == 1u && bType == 1u) { return 0u; }
+  if (!(aTrigger || bTrigger)) {
+    if (((aType == 1u && bKin) || (bType == 1u && aKin)) && policy[45u] != 0u) { return 0u; }
+    if ((aKin && bKin) && policy[44u] != 0u) { return 0u; }
+  }
+  if (aTrigger || bTrigger) { return 2u; }
+  let groupA = shapes[a + 3u]; let groupB = shapes[b + 3u];
+  if (groupA >= 32u || groupB >= 32u || ((policy[groupA] >> groupB) & 1u) == 0u) { return 0u; }
+  let maskA = vec4<u32>(shapes[a + 5u] & 65535u, shapes[a + 5u] >> 16u, shapes[a + 6u] & 65535u, shapes[a + 6u] >> 16u);
+  let maskB = vec4<u32>(shapes[b + 5u] & 65535u, shapes[b + 5u] >> 16u, shapes[b + 6u] & 65535u, shapes[b + 6u] >> 16u);
+  let c0 = vec4<u32>(policy[36u], policy[37u], policy[38u], policy[39u]);
+  let c1 = vec4<u32>(policy[40u], policy[41u], policy[42u], policy[43u]);
+  let left = applyOp(policy[32u], maskA, c0);
+  let right = applyOp(policy[33u], maskB, c1);
+  let combined = applyOp(policy[34u], left, right);
+  let anyBits = any(combined != vec4<u32>(0u));
+  if (anyBits != (policy[35u] != 0u)) { return 0u; }
+  return 1u;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x; if (i >= params.pairCount) { return; }
+  let ia = pairs[i * 2u]; let ib = pairs[i * 2u + 1u];
+  let a = ia * 8u; let b = ib * 8u; let o = i * 4u;
+  results[o] = shapes[a]; results[o + 1u] = shapes[b];
+  results[o + 2u] = classifyPair(a, b); results[o + 3u] = 0u;
+}`;
+
+// M19 v2 output separates fixed-size pair metadata from a global contact
+// array. Pair records are 8 words (32 bytes); contacts are 10 words (40 bytes).
+// Each pair reserves four deterministic contact slots. A contact stores world
+// position, the PxGenerateContacts normal convention, geometric separation, target separation
+// (geometric separation minus both restOffsets), flags, and reserved data.
+const SCENE_SPHERE_CONTACT_WGSL = `
+struct Params { shapeCount: u32, pairCapacity: u32, contactCapacity: u32, pad0: u32 };
+struct PairState { count: atomic<u32>, overflow: atomic<u32>, contactOverflow: atomic<u32>, pad0: atomic<u32> };
+@group(0) @binding(0) var<storage, read> shapes: array<u32>;
+@group(0) @binding(1) var<storage, read> pairs: array<u32>;
+@group(0) @binding(2) var<storage, read> policy: array<u32>;
+@group(0) @binding(3) var<storage, read_write> pairState: PairState;
+@group(0) @binding(4) var<storage, read_write> pairOutput: array<u32>;
+@group(0) @binding(5) var<uniform> params: Params;
+@group(0) @binding(6) var<storage, read_write> contactOutput: array<u32>;
+
+fn applyOp(op: u32, a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
+  switch op {
+    case 0u: { return a & b; } case 1u: { return a | b; } case 2u: { return a ^ b; }
+    case 3u: { return ~(a & b) & vec4<u32>(65535u); }
+    case 4u: { return ~(a | b) & vec4<u32>(65535u); }
+    case 5u: { return ~(a ^ b) & vec4<u32>(65535u); }
+    case 6u: { return vec4<u32>(a.x & b.z, a.y & b.w, a.z & b.x, a.w & b.y); }
+    default: { return vec4<u32>(0u); }
+  }
+}
+
+fn findShape(body: u32) -> u32 {
+  var low = 0u; var high = params.shapeCount;
+  for (var step = 0u; step < 32u; step++) {
+    if (low >= high) { break; }
+    let mid = low + (high - low) / 2u;
+    let id = shapes[mid * 31u];
+    if (id < body) { low = mid + 1u; } else { high = mid; }
+  }
+  if (low < params.shapeCount && shapes[low * 31u] == body) { return low; }
+  return 0xffffffffu;
+}
+
+fn classifyFilter(a: u32, b: u32) -> u32 {
+  let aFlags = shapes[a + 2u]; let bFlags = shapes[b + 2u];
+  let aType = shapes[a + 20u]; let bType = shapes[b + 20u];
+  let aTrigger = (aFlags & 2u) != 0u; let bTrigger = (bFlags & 2u) != 0u;
+  if (((aFlags & 3u) == 0u) || ((bFlags & 3u) == 0u)) { return 0u; }
+  let aKin = (aFlags & 32u) != 0u; let bKin = (bFlags & 32u) != 0u;
+  if (aType == 1u && bType == 1u) { return 0u; }
+  if (!(aTrigger || bTrigger)) {
+    if (((aType == 1u && bKin) || (bType == 1u && aKin)) && policy[45u] != 0u) { return 0u; }
+    if ((aKin && bKin) && policy[44u] != 0u) { return 0u; }
+  }
+  if (aTrigger || bTrigger) { return 2u; }
+  let ga = shapes[a + 21u]; let gb = shapes[b + 21u];
+  if (ga >= 32u || gb >= 32u || ((policy[ga] >> gb) & 1u) == 0u) { return 0u; }
+  let ma = vec4<u32>(shapes[a + 23u] & 65535u, shapes[a + 23u] >> 16u, shapes[a + 24u] & 65535u, shapes[a + 24u] >> 16u);
+  let mb = vec4<u32>(shapes[b + 23u] & 65535u, shapes[b + 23u] >> 16u, shapes[b + 24u] & 65535u, shapes[b + 24u] >> 16u);
+  let x = applyOp(policy[32u], ma, vec4<u32>(policy[36u], policy[37u], policy[38u], policy[39u]));
+  let y = applyOp(policy[33u], mb, vec4<u32>(policy[40u], policy[41u], policy[42u], policy[43u]));
+  let combined = applyOp(policy[34u], x, y);
+  if (any(combined != vec4<u32>(0u)) != (policy[35u] != 0u)) { return 0u; }
+  return 1u;
+}
+
+fn rotateByQuaternion(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+  let qv = q.xyz; return v + 2.0 * cross(qv, cross(qv, v) + q.w * v);
+}
+
+struct Penetration { supported: u32, overlap: u32, direction: vec3<f32>, depth: f32 };
+fn unsupportedPair() -> Penetration { return Penetration(0u, 0u, vec3<f32>(0.0), 0.0); }
+fn separatedPair() -> Penetration { return Penetration(1u, 0u, vec3<f32>(0.0), 0.0); }
+
+fn sphereBox(sphere: u32, box: u32, sphereFirst: bool) -> Penetration {
+  let sphereActor = vec3<f32>(bitcast<f32>(shapes[sphere + 4u]), bitcast<f32>(shapes[sphere + 5u]), bitcast<f32>(shapes[sphere + 6u]));
+  let sphereRotation = vec4<f32>(bitcast<f32>(shapes[sphere + 8u]), bitcast<f32>(shapes[sphere + 9u]), bitcast<f32>(shapes[sphere + 10u]), bitcast<f32>(shapes[sphere + 11u]));
+  let sphereLocal = vec3<f32>(bitcast<f32>(shapes[sphere + 12u]), bitcast<f32>(shapes[sphere + 13u]), bitcast<f32>(shapes[sphere + 14u]));
+  let sphereCenter = sphereActor + rotateByQuaternion(sphereRotation, sphereLocal);
+  let boxActor = vec3<f32>(bitcast<f32>(shapes[box + 4u]), bitcast<f32>(shapes[box + 5u]), bitcast<f32>(shapes[box + 6u]));
+  let boxRotation = vec4<f32>(bitcast<f32>(shapes[box + 8u]), bitcast<f32>(shapes[box + 9u]), bitcast<f32>(shapes[box + 10u]), bitcast<f32>(shapes[box + 11u]));
+  let boxLocal = vec3<f32>(bitcast<f32>(shapes[box + 12u]), bitcast<f32>(shapes[box + 13u]), bitcast<f32>(shapes[box + 14u]));
+  let boxCenter = boxActor + rotateByQuaternion(boxRotation, boxLocal);
+  let invRotation = vec4<f32>(-boxRotation.xyz, boxRotation.w);
+  let centerLocal = rotateByQuaternion(invRotation, sphereCenter - boxCenter);
+  let extent = vec3<f32>(bitcast<f32>(shapes[box + 3u]), bitcast<f32>(shapes[box + 25u]), bitcast<f32>(shapes[box + 26u]));
+  let closest = clamp(centerLocal, -extent, extent); let delta = centerLocal - closest;
+  let distanceSquared = dot(delta, delta); let radius = bitcast<f32>(shapes[sphere + 3u]);
+  let distance = sqrt(distanceSquared);
+  let contactDistance = bitcast<f32>(shapes[sphere + 28u]) + bitcast<f32>(shapes[box + 28u]);
+  if (distance - radius >= contactDistance) { return separatedPair(); }
+  var directionLocal = vec3<f32>(0.0); var depth = 0.0;
+  var overlap = distance <= radius;
+  if (distanceSquared > 1e-12) {
+    directionLocal = delta / distance; depth = radius - distance;
+  } else {
+    let face = extent - abs(centerLocal);
+    // PhysX's deterministic tie path for a centered sphere selects -Z.
+    var axis = 2u;
+    if (face.y < face.x) { if (face.y < face.z) { axis = 1u; } }
+    else if (face.x < face.z) { axis = 0u; }
+    var sign = -1.0; if (centerLocal[axis] > 0.0) { sign = 1.0; }
+    directionLocal[axis] = sign; depth = radius + face[axis];
+  }
+  var direction = rotateByQuaternion(boxRotation, directionLocal);
+  if (!sphereFirst) { direction = -direction; }
+  return Penetration(1u, select(0u, 1u, overlap), direction, depth);
+}
+
+struct Segment { pointA: vec3<f32>, pointB: vec3<f32>, radius: f32 };
+fn capsuleSegment(index: u32) -> Segment {
+  let actor = vec3<f32>(bitcast<f32>(shapes[index + 4u]), bitcast<f32>(shapes[index + 5u]), bitcast<f32>(shapes[index + 6u]));
+  let actorRotation = vec4<f32>(bitcast<f32>(shapes[index + 8u]), bitcast<f32>(shapes[index + 9u]), bitcast<f32>(shapes[index + 10u]), bitcast<f32>(shapes[index + 11u]));
+  let localPosition = vec3<f32>(bitcast<f32>(shapes[index + 12u]), bitcast<f32>(shapes[index + 13u]), bitcast<f32>(shapes[index + 14u]));
+  let localRotation = vec4<f32>(bitcast<f32>(shapes[index + 16u]), bitcast<f32>(shapes[index + 17u]), bitcast<f32>(shapes[index + 18u]), bitcast<f32>(shapes[index + 19u]));
+  let center = actor + rotateByQuaternion(actorRotation, localPosition);
+  let halfHeight = bitcast<f32>(shapes[index + 25u]);
+  let axis = rotateByQuaternion(actorRotation, rotateByQuaternion(localRotation, vec3<f32>(1.0, 0.0, 0.0)));
+  return Segment(center - axis * halfHeight, center + axis * halfHeight, bitcast<f32>(shapes[index + 3u]));
+}
+
+fn sphereCenter(index: u32) -> vec3<f32> {
+  let actor = vec3<f32>(bitcast<f32>(shapes[index + 4u]), bitcast<f32>(shapes[index + 5u]), bitcast<f32>(shapes[index + 6u]));
+  let actorRotation = vec4<f32>(bitcast<f32>(shapes[index + 8u]), bitcast<f32>(shapes[index + 9u]), bitcast<f32>(shapes[index + 10u]), bitcast<f32>(shapes[index + 11u]));
+  let localPosition = vec3<f32>(bitcast<f32>(shapes[index + 12u]), bitcast<f32>(shapes[index + 13u]), bitcast<f32>(shapes[index + 14u]));
+  return actor + rotateByQuaternion(actorRotation, localPosition);
+}
+
+fn sphereBoxPoint(sphere: u32, box: u32) -> vec4<f32> {
+  let boxActor = vec3<f32>(bitcast<f32>(shapes[box + 4u]), bitcast<f32>(shapes[box + 5u]), bitcast<f32>(shapes[box + 6u]));
+  let boxRotation = vec4<f32>(bitcast<f32>(shapes[box + 8u]), bitcast<f32>(shapes[box + 9u]), bitcast<f32>(shapes[box + 10u]), bitcast<f32>(shapes[box + 11u]));
+  let boxLocal = vec3<f32>(bitcast<f32>(shapes[box + 12u]), bitcast<f32>(shapes[box + 13u]), bitcast<f32>(shapes[box + 14u]));
+  let boxCenter = boxActor + rotateByQuaternion(boxRotation, boxLocal);
+  let sphereCenterValue = sphereCenter(sphere);
+  let centerLocal = rotateByQuaternion(vec4<f32>(-boxRotation.xyz, boxRotation.w), sphereCenterValue - boxCenter);
+  let extent = vec3<f32>(bitcast<f32>(shapes[box + 3u]), bitcast<f32>(shapes[box + 25u]), bitcast<f32>(shapes[box + 26u]));
+  let closest = clamp(centerLocal, -extent, extent); let delta = centerLocal - closest;
+  if (dot(delta, delta) <= 1e-12) {
+    let face = extent - abs(centerLocal);
+    var axis = 2u; if (face.y < face[axis]) { axis = 1u; }
+    if (face.x < face[axis]) { axis = 0u; }
+    var sign = 1.0; if (centerLocal[axis] < 0.0) { sign = -1.0; }
+    var surfaceLocal = centerLocal; surfaceLocal[axis] = sign * extent[axis];
+    return vec4<f32>(boxCenter + rotateByQuaternion(boxRotation, surfaceLocal), 1.0);
+  }
+  return vec4<f32>(boxCenter + rotateByQuaternion(boxRotation, closest), 1.0);
+}
+
+fn sphereBoxContactNormal(sphere: u32, box: u32, sphereFirst: bool) -> vec3<f32> {
+  let point = sphereBoxPoint(sphere, box).xyz;
+  let center = sphereCenter(sphere);
+  let boxActor = vec3<f32>(bitcast<f32>(shapes[box + 4u]), bitcast<f32>(shapes[box + 5u]), bitcast<f32>(shapes[box + 6u]));
+  let boxRotation = vec4<f32>(bitcast<f32>(shapes[box + 8u]), bitcast<f32>(shapes[box + 9u]), bitcast<f32>(shapes[box + 10u]), bitcast<f32>(shapes[box + 11u]));
+  let boxLocal = vec3<f32>(bitcast<f32>(shapes[box + 12u]), bitcast<f32>(shapes[box + 13u]), bitcast<f32>(shapes[box + 14u]));
+  let boxCenter = boxActor + rotateByQuaternion(boxRotation, boxLocal);
+  let centerLocal = rotateByQuaternion(vec4<f32>(-boxRotation.xyz, boxRotation.w), center - boxCenter);
+  let extent = vec3<f32>(bitcast<f32>(shapes[box + 3u]), bitcast<f32>(shapes[box + 25u]), bitcast<f32>(shapes[box + 26u]));
+  let inside = all(centerLocal >= -extent) && all(centerLocal <= extent);
+  var normal = vec3<f32>(0.0);
+  if (inside) {
+    var localDelta = rotateByQuaternion(vec4<f32>(-boxRotation.xyz, boxRotation.w), point - center);
+    if (dot(localDelta, localDelta) <= 1e-12) {
+      let face = extent - abs(centerLocal); var axis = 2u;
+      if (face.y < face[axis]) { axis = 1u; } if (face.x < face[axis]) { axis = 0u; }
+      localDelta[axis] = select(-1.0, 1.0, centerLocal[axis] >= 0.0);
+    }
+    normal = normalize(rotateByQuaternion(boxRotation, localDelta));
+  } else { normal = normalize(center - point); }
+  if (!sphereFirst) { normal = -normal; }
+  return normal;
+}
+
+fn sphereCapsule(sphere: u32, capsule: u32, sphereFirst: bool) -> Penetration {
+  let segment = capsuleSegment(capsule); let center = sphereCenter(sphere); let axis = segment.pointB - segment.pointA;
+  let axisLengthSquared = dot(axis, axis); var t = 0.0;
+  if (axisLengthSquared > 1e-12) { t = clamp(dot(center - segment.pointA, axis) / axisLengthSquared, 0.0, 1.0); }
+  let closest = segment.pointA + axis * t; let delta = center - closest; let distanceSquared = dot(delta, delta);
+  let radiusSum = segment.radius + bitcast<f32>(shapes[sphere + 3u]);
+  let distance = sqrt(distanceSquared); let contactDistance = bitcast<f32>(shapes[sphere + 28u]) + bitcast<f32>(shapes[capsule + 28u]);
+  if (distance - radiusSum >= contactDistance) { return separatedPair(); }
+  var direction = vec3<f32>(1.0, 0.0, 0.0);
+  if (distance > 1e-6) { direction = delta / distance; }
+  if (!sphereFirst) { direction = -direction; }
+  return Penetration(1u, select(0u, 1u, distance <= radiusSum), direction, radiusSum - distance);
+}
+
+fn capsuleCapsule(a: u32, b: u32) -> Penetration {
+  let first = capsuleSegment(a); let second = capsuleSegment(b);
+  let d1 = first.pointB - first.pointA; let d2 = second.pointB - second.pointA; let r = first.pointA - second.pointA;
+  let aa = dot(d1, d1); let ee = dot(d2, d2); let ff = dot(d2, r);
+  var s = 0.0; var t = 0.0;
+  if (aa <= 1e-12 && ee <= 1e-12) {
+    s = 0.0; t = 0.0;
+  } else if (aa <= 1e-12) {
+    t = clamp(ff / ee, 0.0, 1.0);
+  } else {
+    let cc = dot(d1, r);
+    if (ee <= 1e-12) { s = clamp(-cc / aa, 0.0, 1.0); }
+    else {
+      let bb = dot(d1, d2); let denominator = aa * ee - bb * bb;
+      if (abs(denominator) > 1e-6 * aa * ee) { s = clamp((bb * ff - cc * ee) / denominator, 0.0, 1.0); }
+      t = (bb * s + ff) / ee;
+      if (t < 0.0) { t = 0.0; s = clamp(-cc / aa, 0.0, 1.0); }
+      else if (t > 1.0) { t = 1.0; s = clamp((bb - cc) / aa, 0.0, 1.0); }
+    }
+  }
+  let delta = (first.pointA + d1 * s) - (second.pointA + d2 * t);
+  let distanceSquared = dot(delta, delta); let radiusSum = first.radius + second.radius;
+  let distance = sqrt(distanceSquared); let contactDistance = bitcast<f32>(shapes[a + 28u]) + bitcast<f32>(shapes[b + 28u]);
+  if (distance - radiusSum >= contactDistance) { return separatedPair(); }
+  var direction = vec3<f32>(1.0, 0.0, 0.0);
+  if (distance > 1e-6) { direction = delta / distance; }
+  return Penetration(1u, select(0u, 1u, distance <= radiusSum), direction, radiusSum - distance);
+}
+
+struct CapsuleContact { point: vec3<f32>, normal: vec3<f32>, separation: f32, valid: u32 };
+struct CapsuleManifold { count: u32, contacts: array<CapsuleContact, 4> };
+struct CapsuleBoxResult { penetration: Penetration, manifold: CapsuleManifold };
+fn projectedCapsuleContact(source: vec3<f32>, destinationStart: vec3<f32>, destinationDirection: vec3<f32>,
+                           destinationLength: f32, tolerance: f32, radius: f32, radiusSum: f32,
+                           reverseNormal: bool) -> CapsuleContact {
+  var result: CapsuleContact;
+  result.point = vec3<f32>(0.0); result.normal = vec3<f32>(0.0); result.separation = 0.0; result.valid = 0u;
+  let projection = dot(destinationDirection, source - destinationStart);
+  if (projection < -tolerance || projection > destinationLength + tolerance) { return result; }
+  let projected = destinationStart + destinationDirection * projection;
+  let delta = select(projected - source, source - projected, reverseNormal);
+  let distanceSquared = dot(delta, delta);
+  if (distanceSquared <= 1e-6) { return result; }
+  let distance = sqrt(distanceSquared);
+  result.normal = delta / distance;
+  result.point = select(projected, source, reverseNormal) - result.normal * radius;
+  result.separation = distance - radiusSum; result.valid = 1u;
+  return result;
+}
+
+struct SegmentClosest { pointA: vec3<f32>, pointB: vec3<f32>, distance: f32 };
+fn closestSegmentPair(p0: vec3<f32>, p1: vec3<f32>, q0: vec3<f32>, q1: vec3<f32>) -> SegmentClosest {
+  let d1 = p1 - p0; let d2 = q1 - q0; let r = p0 - q0;
+  let aa = dot(d1, d1); let ee = dot(d2, d2); let ff = dot(d2, r);
+  var s = 0.0; var t = 0.0;
+  if (aa <= 1e-12 && ee <= 1e-12) { return SegmentClosest(p0, q0, length(p0 - q0)); }
+  if (aa <= 1e-12) { t = clamp(ff / ee, 0.0, 1.0); }
+  else {
+    let cc = dot(d1, r);
+    if (ee <= 1e-12) { s = clamp(-cc / aa, 0.0, 1.0); }
+    else {
+      let bb = dot(d1, d2); let denominator = aa * ee - bb * bb;
+      if (abs(denominator) > 1e-6 * aa * ee) { s = clamp((bb * ff - cc * ee) / denominator, 0.0, 1.0); }
+      t = (bb * s + ff) / ee;
+      if (t < 0.0) { t = 0.0; s = clamp(-cc / aa, 0.0, 1.0); }
+      else if (t > 1.0) { t = 1.0; s = clamp((bb - cc) / aa, 0.0, 1.0); }
+    }
+  }
+  let pointA = p0 + d1 * s; let pointB = q0 + d2 * t;
+  return SegmentClosest(pointA, pointB, length(pointA - pointB));
+}
+
+struct CapsuleBoxAxisResult { overlap: u32, depth: f32 };
+fn capsuleBoxTestAxis(axisInput: vec3<f32>, p0: vec3<f32>, p1: vec3<f32>, radius: f32,
+                      extent: vec3<f32>) -> CapsuleBoxAxisResult {
+  let axis = normalize(axisInput);
+  let projection0 = dot(p0, axis); let projection1 = dot(p1, axis);
+  let minCapsule = min(projection0, projection1) - radius;
+  let maxCapsule = max(projection0, projection1) + radius;
+  let boxRadius = dot(abs(axis), extent);
+  let depth0 = maxCapsule + boxRadius;
+  let depth1 = boxRadius - minCapsule;
+  if (maxCapsule < -boxRadius || boxRadius < minCapsule) { return CapsuleBoxAxisResult(0u, 0.0); }
+  return CapsuleBoxAxisResult(1u, min(depth0, depth1));
+}
+
+fn capsuleBoxContact(capsule: u32, box: u32, capsuleFirst: bool) -> CapsuleBoxResult {
+  var result: CapsuleBoxResult;
+  result.penetration = separatedPair(); result.manifold.count = 0u;
+  let segment = capsuleSegment(capsule);
+  let actor = vec3<f32>(bitcast<f32>(shapes[box + 4u]), bitcast<f32>(shapes[box + 5u]), bitcast<f32>(shapes[box + 6u]));
+  let rotation = vec4<f32>(bitcast<f32>(shapes[box + 8u]), bitcast<f32>(shapes[box + 9u]), bitcast<f32>(shapes[box + 10u]), bitcast<f32>(shapes[box + 11u]));
+  let localPosition = vec3<f32>(bitcast<f32>(shapes[box + 12u]), bitcast<f32>(shapes[box + 13u]), bitcast<f32>(shapes[box + 14u]));
+  let center = actor + rotateByQuaternion(rotation, localPosition);
+  let inverseRotation = vec4<f32>(-rotation.xyz, rotation.w);
+  let p0 = rotateByQuaternion(inverseRotation, segment.pointA - center);
+  let p1 = rotateByQuaternion(inverseRotation, segment.pointB - center);
+  let extent = vec3<f32>(bitcast<f32>(shapes[box + 3u]), bitcast<f32>(shapes[box + 25u]), bitcast<f32>(shapes[box + 26u]));
+  let segmentAxis = p1 - p0;
+  var low = 0.0; var high = 1.0;
+  for (var iteration = 0u; iteration < 28u; iteration++) {
+    let t0 = (2.0 * low + high) / 3.0; let t1 = (low + 2.0 * high) / 3.0;
+    let point0 = p0 + segmentAxis * t0; let point1 = p0 + segmentAxis * t1;
+    let delta0 = point0 - clamp(point0, -extent, extent); let delta1 = point1 - clamp(point1, -extent, extent);
+    if (dot(delta0, delta0) < dot(delta1, delta1)) { high = t1; } else { low = t0; }
+  }
+  let segmentPoint = p0 + segmentAxis * ((low + high) * 0.5);
+  let boxPoint = clamp(segmentPoint, -extent, extent);
+  let delta = segmentPoint - boxPoint; let distance = length(delta); let contactDistance = bitcast<f32>(shapes[capsule + 28u]) + bitcast<f32>(shapes[box + 28u]);
+  if (distance - segment.radius > contactDistance) { return result; }
+  var localNormal = vec3<f32>(0.0); var depth = segment.radius - distance;
+  if (distance > 1e-6) { localNormal = delta / distance; }
+  else {
+    let capsuleAxis = segmentAxis / max(length(segmentAxis), 1e-12);
+    var minimumDepth = 1e30; var separatingAxis = vec3<f32>(0.0, 0.0, 1.0);
+    for (var axisIndex = 0u; axisIndex < 3u; axisIndex++) {
+      var boxAxis = vec3<f32>(0.0); boxAxis[axisIndex] = 1.0;
+      let faceTest = capsuleBoxTestAxis(boxAxis, p0, p1, segment.radius, extent);
+      if (faceTest.overlap == 0u) { return CapsuleBoxResult(separatedPair(), result.manifold); }
+      if (faceTest.depth < minimumDepth) { minimumDepth = faceTest.depth; separatingAxis = boxAxis; }
+      let edgeAxis = cross(capsuleAxis, boxAxis); let edgeLength = length(edgeAxis);
+      if (edgeLength > 1e-6) {
+        let edgeTest = capsuleBoxTestAxis(edgeAxis / edgeLength, p0, p1, segment.radius, extent);
+        if (edgeTest.overlap == 0u) { return CapsuleBoxResult(separatedPair(), result.manifold); }
+        if (edgeTest.depth < minimumDepth) { minimumDepth = edgeTest.depth; separatingAxis = edgeAxis / edgeLength; }
+      }
+    }
+    if (dot(separatingAxis, (p0 + p1) * 0.5) < 0.0) { separatingAxis = -separatingAxis; }
+    localNormal = separatingAxis; depth = minimumDepth;
+  }
+  let boxToCapsuleNormal = rotateByQuaternion(rotation, localNormal);
+  let pairNormal = select(-boxToCapsuleNormal, boxToCapsuleNormal, capsuleFirst);
+  result.penetration = Penetration(1u, select(0u, 1u, distance <= segment.radius), pairNormal, depth);
+
+  // Capsule endpoint/box-face contacts. Match PhysX's face projection: the
+  // endpoint's signed distance to the selected face determines separation;
+  // the emitted point lies on the capsule surface, not the box plane.
+  var faceAxis = 0u;
+  if (abs(localNormal.y) > abs(localNormal.x)) { faceAxis = 1u; }
+  if (abs(localNormal.z) > abs(localNormal[faceAxis])) { faceAxis = 2u; }
+  if (abs(abs(localNormal[faceAxis]) - 1.0) < 1e-4) {
+    let faceSign = select(-1.0, 1.0, localNormal[faceAxis] >= 0.0);
+    var facePoint = vec3<f32>(0.0); facePoint[faceAxis] = faceSign * extent[faceAxis];
+    for (var endpointIndex = 0u; endpointIndex < 2u; endpointIndex++) {
+      let endpoint = select(p0, p1, endpointIndex == 1u);
+      let faceDistance = dot(endpoint - facePoint, localNormal);
+      let projected = endpoint - localNormal * faceDistance;
+      let tangent0 = (faceAxis + 1u) % 3u; let tangent1 = (faceAxis + 2u) % 3u;
+      if (faceDistance < segment.radius + contactDistance &&
+          abs(projected[tangent0]) <= extent[tangent0] + 1e-5 &&
+          abs(projected[tangent1]) <= extent[tangent1] + 1e-5) {
+        let localPoint = endpoint - localNormal * segment.radius;
+        let worldPoint = center + rotateByQuaternion(rotation, localPoint);
+        var duplicate = false;
+        for (var existing = 0u; existing < result.manifold.count; existing++) {
+          duplicate = duplicate || length(result.manifold.contacts[existing].point - worldPoint) < 1e-4;
+        }
+        if (!duplicate && result.manifold.count < 4u) {
+          result.manifold.contacts[result.manifold.count] = CapsuleContact(worldPoint, pairNormal,
+            faceDistance - segment.radius, 1u);
+          result.manifold.count++;
+        }
+      }
+    }
+  }
+  // Edge/edge feature pass: test the capsule center segment against each of
+  // the box's 12 finite edges. Emit the point on the capsule surface using
+  // the selected PhysX-style pair normal; suppress duplicate feature points.
+  var vertices: array<vec3<f32>, 8>;
+  for (var vertex = 0u; vertex < 8u; vertex++) {
+    vertices[vertex] = vec3<f32>(select(-extent.x, extent.x, (vertex & 1u) != 0u),
+      select(-extent.y, extent.y, (vertex & 2u) != 0u), select(-extent.z, extent.z, (vertex & 4u) != 0u));
+  }
+  if (result.manifold.count == 0u) {
+    let point = select(center + rotateByQuaternion(rotation, boxPoint),
+      center + rotateByQuaternion(rotation, (p0 + p1) * 0.5), distance <= 1e-6);
+    let separation = select(distance - segment.radius, -(segment.radius + depth), distance <= 1e-6);
+    result.manifold.contacts[0] = CapsuleContact(point, pairNormal, separation, 1u);
+    result.manifold.count = 1u;
+  }
+  for (var vertex = 0u; vertex < 8u; vertex++) {
+    for (var axis = 0u; axis < 3u; axis++) {
+      let bit = 1u << axis;
+      if ((vertex & bit) == 0u) {
+        let closest = closestSegmentPair(p0, p1, vertices[vertex], vertices[vertex | bit]);
+        let alongNormal = dot(closest.pointA - closest.pointB, localNormal);
+        let tangent = closest.pointA - closest.pointB - localNormal * alongNormal;
+        if (closest.distance < segment.radius + contactDistance && length(tangent) < 1e-3) {
+          let worldPoint = center + rotateByQuaternion(rotation, closest.pointA - localNormal * segment.radius);
+          var duplicate = false;
+          for (var existing = 0u; existing < result.manifold.count; existing++) {
+            duplicate = duplicate || length(result.manifold.contacts[existing].point - worldPoint) < 1e-4;
+          }
+          if (!duplicate && result.manifold.count < 4u) {
+            result.manifold.contacts[result.manifold.count] = CapsuleContact(worldPoint, pairNormal,
+              alongNormal - segment.radius, 1u);
+            result.manifold.count++;
+          }
+        }
+      }
+    }
+  }
+  return result;
+}
+
+fn capsuleCapsuleManifold(a: u32, b: u32, contactDistance: f32) -> CapsuleManifold {
+  var result: CapsuleManifold; result.count = 0u;
+  let first = capsuleSegment(a); let second = capsuleSegment(b);
+  let radiusSum = first.radius + second.radius;
+  let startA = first.pointB; let directionA = normalize(first.pointA - first.pointB);
+  let startB = second.pointB; let directionB = normalize(second.pointA - second.pointB);
+  let lengthA = distance(first.pointA, first.pointB); let lengthB = distance(second.pointA, second.pointB);
+  if (lengthA > 1e-6 && lengthB > 1e-6 && abs(dot(directionA, directionB)) > 0.9998) {
+    let candidates = array<CapsuleContact, 4>(
+      projectedCapsuleContact(startB, startA, directionA, lengthA, lengthA * 0.001, first.radius, radiusSum, false),
+      projectedCapsuleContact(second.pointA, startA, directionA, lengthA, lengthA * 0.001, first.radius, radiusSum, false),
+      projectedCapsuleContact(startA, startB, directionB, lengthB, lengthB * 0.001, first.radius, radiusSum, true),
+      projectedCapsuleContact(first.pointA, startB, directionB, lengthB, lengthB * 0.001, first.radius, radiusSum, true));
+    for (var i = 0u; i < 4u; i++) {
+      if (candidates[i].valid != 0u && candidates[i].separation < contactDistance) {
+        result.contacts[result.count] = candidates[i]; result.count++;
+      }
+    }
+  }
+  return result;
+}
+
+fn capsuleCapsuleFallbackPoint(a: u32, b: u32, direction: vec3<f32>) -> vec3<f32> {
+  let first = capsuleSegment(a); let second = capsuleSegment(b);
+  let d1 = first.pointB - first.pointA; let d2 = second.pointB - second.pointA; let r = first.pointA - second.pointA;
+  let aa = dot(d1, d1); let ee = dot(d2, d2); let ff = dot(d2, r);
+  var s = 0.0; var t = 0.0;
+  if (aa <= 1e-12 && ee <= 1e-12) { s = 0.0; t = 0.0; }
+  else if (aa <= 1e-12) { t = clamp(ff / ee, 0.0, 1.0); }
+  else {
+    let cc = dot(d1, r);
+    if (ee <= 1e-12) { s = clamp(-cc / aa, 0.0, 1.0); }
+    else {
+      let bb = dot(d1, d2); let denominator = aa * ee - bb * bb;
+      if (abs(denominator) > 1e-6 * aa * ee) { s = clamp((bb * ff - cc * ee) / denominator, 0.0, 1.0); }
+      t = (bb * s + ff) / ee;
+      if (t < 0.0) { t = 0.0; s = clamp(-cc / aa, 0.0, 1.0); }
+      else if (t > 1.0) { t = 1.0; s = clamp((bb - cc) / aa, 0.0, 1.0); }
+    }
+  }
+  let closestA = first.pointA + d1 * s;
+  return closestA - direction * first.radius;
+}
+
+fn boxBox(a: u32, b: u32) -> Penetration {
+  let actorA = vec3<f32>(bitcast<f32>(shapes[a + 4u]), bitcast<f32>(shapes[a + 5u]), bitcast<f32>(shapes[a + 6u]));
+  let rotationA = vec4<f32>(bitcast<f32>(shapes[a + 8u]), bitcast<f32>(shapes[a + 9u]), bitcast<f32>(shapes[a + 10u]), bitcast<f32>(shapes[a + 11u]));
+  let localA = vec3<f32>(bitcast<f32>(shapes[a + 12u]), bitcast<f32>(shapes[a + 13u]), bitcast<f32>(shapes[a + 14u]));
+  let actorB = vec3<f32>(bitcast<f32>(shapes[b + 4u]), bitcast<f32>(shapes[b + 5u]), bitcast<f32>(shapes[b + 6u]));
+  let rotationB = vec4<f32>(bitcast<f32>(shapes[b + 8u]), bitcast<f32>(shapes[b + 9u]), bitcast<f32>(shapes[b + 10u]), bitcast<f32>(shapes[b + 11u]));
+  let localB = vec3<f32>(bitcast<f32>(shapes[b + 12u]), bitcast<f32>(shapes[b + 13u]), bitcast<f32>(shapes[b + 14u]));
+  let centerA = actorA + rotateByQuaternion(rotationA, localA); let centerB = actorB + rotateByQuaternion(rotationB, localB);
+  let extentA = vec3<f32>(bitcast<f32>(shapes[a + 3u]), bitcast<f32>(shapes[a + 25u]), bitcast<f32>(shapes[a + 26u]));
+  let extentB = vec3<f32>(bitcast<f32>(shapes[b + 3u]), bitcast<f32>(shapes[b + 25u]), bitcast<f32>(shapes[b + 26u]));
+  var axes: array<vec3<f32>, 15>;
+  axes[0] = rotateByQuaternion(rotationA, vec3<f32>(1.0, 0.0, 0.0));
+  axes[1] = rotateByQuaternion(rotationA, vec3<f32>(0.0, 1.0, 0.0));
+  axes[2] = rotateByQuaternion(rotationA, vec3<f32>(0.0, 0.0, 1.0));
+  axes[3] = rotateByQuaternion(rotationB, vec3<f32>(1.0, 0.0, 0.0));
+  axes[4] = rotateByQuaternion(rotationB, vec3<f32>(0.0, 1.0, 0.0));
+  axes[5] = rotateByQuaternion(rotationB, vec3<f32>(0.0, 0.0, 1.0));
+  for (var i = 0u; i < 3u; i++) { for (var j = 0u; j < 3u; j++) { axes[6u + i * 3u + j] = cross(axes[i], axes[3u + j]); } }
+  let contactDistance = bitcast<f32>(shapes[a + 28u]) + bitcast<f32>(shapes[b + 28u]);
+  var minimumDepth = 1e30; var minimumDirection = vec3<f32>(1.0, 0.0, 0.0);
+  let centerDelta = centerA - centerB;
+  for (var i = 0u; i < 15u; i++) {
+    let axisLengthSquared = dot(axes[i], axes[i]); if (axisLengthSquared < 1e-10) { continue; }
+    let axis = axes[i] * inverseSqrt(axisLengthSquared);
+    let radiusA = extentA.x * abs(dot(axis, axes[0])) + extentA.y * abs(dot(axis, axes[1])) + extentA.z * abs(dot(axis, axes[2]));
+    let radiusB = extentB.x * abs(dot(axis, axes[3])) + extentB.y * abs(dot(axis, axes[4])) + extentB.z * abs(dot(axis, axes[5]));
+    let signedDistance = dot(centerDelta, axis); let depth = radiusA + radiusB - abs(signedDistance);
+    if (depth <= -contactDistance) { return separatedPair(); }
+    if (depth < minimumDepth) { minimumDepth = depth; minimumDirection = axis * select(-1.0, 1.0, signedDistance >= 0.0); }
+  }
+  return Penetration(1u, select(0u, 1u, minimumDepth > 0.0), minimumDirection, minimumDepth);
+}
+
+struct BoxPolygon { count: u32, points: array<vec3<f32>, 8> };
+struct BoxManifold { count: u32, contacts: array<CapsuleContact, 4> };
+fn clipBoxPolygon(polygon: BoxPolygon, center: vec3<f32>, axis: vec3<f32>, limit: f32) -> BoxPolygon {
+  var clipped: BoxPolygon; clipped.count = 0u;
+  if (polygon.count == 0u) { return clipped; }
+  for (var i = 0u; i < polygon.count; i++) {
+    let previous = polygon.points[(i + polygon.count - 1u) % polygon.count];
+    let current = polygon.points[i];
+    let previousDistance = dot(previous - center, axis) - limit;
+    let currentDistance = dot(current - center, axis) - limit;
+    let previousInside = previousDistance <= 0.0; let currentInside = currentDistance <= 0.0;
+    if (previousInside != currentInside && clipped.count < 8u) {
+      let t = previousDistance / (previousDistance - currentDistance);
+      clipped.points[clipped.count] = previous + (current - previous) * t; clipped.count++;
+    }
+    if (currentInside && clipped.count < 8u) { clipped.points[clipped.count] = current; clipped.count++; }
+  }
+  return clipped;
+}
+
+fn boxBoxManifold(a: u32, b: u32, direction: vec3<f32>, contactDistance: f32) -> BoxManifold {
+  var result: BoxManifold; result.count = 0u;
+  let actorA = vec3<f32>(bitcast<f32>(shapes[a + 4u]), bitcast<f32>(shapes[a + 5u]), bitcast<f32>(shapes[a + 6u]));
+  let rotationA = vec4<f32>(bitcast<f32>(shapes[a + 8u]), bitcast<f32>(shapes[a + 9u]), bitcast<f32>(shapes[a + 10u]), bitcast<f32>(shapes[a + 11u]));
+  let localA = vec3<f32>(bitcast<f32>(shapes[a + 12u]), bitcast<f32>(shapes[a + 13u]), bitcast<f32>(shapes[a + 14u]));
+  let actorB = vec3<f32>(bitcast<f32>(shapes[b + 4u]), bitcast<f32>(shapes[b + 5u]), bitcast<f32>(shapes[b + 6u]));
+  let rotationB = vec4<f32>(bitcast<f32>(shapes[b + 8u]), bitcast<f32>(shapes[b + 9u]), bitcast<f32>(shapes[b + 10u]), bitcast<f32>(shapes[b + 11u]));
+  let localB = vec3<f32>(bitcast<f32>(shapes[b + 12u]), bitcast<f32>(shapes[b + 13u]), bitcast<f32>(shapes[b + 14u]));
+  let centerA = actorA + rotateByQuaternion(rotationA, localA); let centerB = actorB + rotateByQuaternion(rotationB, localB);
+  let extentA = vec3<f32>(bitcast<f32>(shapes[a + 3u]), bitcast<f32>(shapes[a + 25u]), bitcast<f32>(shapes[a + 26u]));
+  let extentB = vec3<f32>(bitcast<f32>(shapes[b + 3u]), bitcast<f32>(shapes[b + 25u]), bitcast<f32>(shapes[b + 26u]));
+  var axesA: array<vec3<f32>, 3>; var axesB: array<vec3<f32>, 3>;
+  axesA[0] = rotateByQuaternion(rotationA, vec3<f32>(1.0, 0.0, 0.0)); axesA[1] = rotateByQuaternion(rotationA, vec3<f32>(0.0, 1.0, 0.0)); axesA[2] = rotateByQuaternion(rotationA, vec3<f32>(0.0, 0.0, 1.0));
+  axesB[0] = rotateByQuaternion(rotationB, vec3<f32>(1.0, 0.0, 0.0)); axesB[1] = rotateByQuaternion(rotationB, vec3<f32>(0.0, 1.0, 0.0)); axesB[2] = rotateByQuaternion(rotationB, vec3<f32>(0.0, 0.0, 1.0));
+  var referenceA = true; var referenceAxis = 0u; var referenceAlignment = -1.0;
+  for (var i = 0u; i < 3u; i++) {
+    let alignA = abs(dot(axesA[i], direction)); if (alignA > referenceAlignment) { referenceA = true; referenceAxis = i; referenceAlignment = alignA; }
+    let alignB = abs(dot(axesB[i], direction)); if (alignB > referenceAlignment) { referenceA = false; referenceAxis = i; referenceAlignment = alignB; }
+  }
+  // Edge-edge SAT features need a separate closest-edge generator; do not
+  // manufacture a face polygon when neither box face owns the minimum axis.
+  if (referenceAlignment < 0.9) { return result; }
+  let refCenter = select(centerB, centerA, referenceA);
+  let refExtent = select(extentB, extentA, referenceA);
+  let incidentCenter = select(centerA, centerB, referenceA);
+  let incidentExtent = select(extentA, extentB, referenceA);
+  var refAxes: array<vec3<f32>, 3>; var incidentAxes: array<vec3<f32>, 3>;
+  if (referenceA) { refAxes = axesA; incidentAxes = axesB; }
+  else { refAxes = axesB; incidentAxes = axesA; }
+  let referenceToIncident = select(direction, -direction, referenceA);
+  let faceSign = select(-1.0, 1.0, dot(refAxes[referenceAxis], referenceToIncident) >= 0.0);
+  let planeCenter = refCenter + refAxes[referenceAxis] * refExtent[referenceAxis] * faceSign;
+  let incidentNormal = -referenceToIncident;
+  var incidentAxis = 0u; var incidentAlignment = abs(dot(incidentAxes[0], incidentNormal));
+  for (var i = 1u; i < 3u; i++) { let alignment = abs(dot(incidentAxes[i], incidentNormal)); if (alignment > incidentAlignment) { incidentAxis = i; incidentAlignment = alignment; } }
+  let incidentSign = select(-1.0, 1.0, dot(incidentAxes[incidentAxis], incidentNormal) >= 0.0);
+  let uAxis = (incidentAxis + 1u) % 3u; let vAxis = (incidentAxis + 2u) % 3u;
+  let faceCenter = incidentCenter + incidentAxes[incidentAxis] * incidentExtent[incidentAxis] * incidentSign;
+  let u = incidentAxes[uAxis] * incidentExtent[uAxis]; let v = incidentAxes[vAxis] * incidentExtent[vAxis];
+  var polygon: BoxPolygon; polygon.count = 4u;
+  polygon.points[0] = faceCenter - u - v; polygon.points[1] = faceCenter + u - v;
+  polygon.points[2] = faceCenter + u + v; polygon.points[3] = faceCenter - u + v;
+  let sideA = (referenceAxis + 1u) % 3u; let sideB = (referenceAxis + 2u) % 3u;
+  polygon = clipBoxPolygon(polygon, planeCenter, refAxes[sideA], refExtent[sideA] + contactDistance);
+  polygon = clipBoxPolygon(polygon, planeCenter, -refAxes[sideA], refExtent[sideA] + contactDistance);
+  polygon = clipBoxPolygon(polygon, planeCenter, refAxes[sideB], refExtent[sideB] + contactDistance);
+  polygon = clipBoxPolygon(polygon, planeCenter, -refAxes[sideB], refExtent[sideB] + contactDistance);
+  for (var i = 0u; i < polygon.count && result.count < 4u; i++) {
+    let point = polygon.points[i]; let separation = dot(point - planeCenter, referenceToIncident);
+    if (separation < contactDistance) {
+      result.contacts[result.count] = CapsuleContact(point, direction, separation, 1u); result.count++;
+    }
+  }
+  return result;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let pairIndex = gid.x;
+  let validPairCount = min(atomicLoad(&pairState.count), params.pairCapacity);
+  if (pairIndex >= validPairCount) { return; }
+  let bodyA = pairs[pairIndex * 2u]; let bodyB = pairs[pairIndex * 2u + 1u];
+  let indexA = findShape(bodyA); let indexB = findShape(bodyB);
+  let output = pairIndex * 8u; let contactStart = pairIndex * 4u;
+  pairOutput[output] = bodyA; pairOutput[output + 1u] = bodyB; pairOutput[output + 2u] = 0u;
+  pairOutput[output + 3u] = 0u; pairOutput[output + 4u] = min(contactStart, params.contactCapacity); pairOutput[output + 5u] = 0u;
+  pairOutput[output + 6u] = 0u; pairOutput[output + 7u] = 0u;
+  if (indexA == 0xffffffffu || indexB == 0xffffffffu) { pairOutput[output + 2u] = 3u; return; }
+  let a = indexA * 31u; let b = indexB * 31u;
+  let classification = classifyFilter(a, b);
+  pairOutput[output + 2u] = classification;
+  pairOutput[output + 6u] = shapes[a + 30u]; pairOutput[output + 7u] = shapes[b + 30u];
+  if (classification != 1u) { return; }
+  if ((shapes[a + 2u] & 64u) == 0u || (shapes[b + 2u] & 64u) == 0u) { return; }
+  let typeA = shapes[a + 1u]; let typeB = shapes[b + 1u];
+  var contact = unsupportedPair(); var contactPoint = vec3<f32>(0.0); var contactPointValid = false;
+  var contactNormal = vec3<f32>(0.0);
+  var capsuleContactCount = 0u;
+  var capsuleContactPoints: array<vec3<f32>, 4>;
+  var capsuleContactNormals: array<vec3<f32>, 4>;
+  var capsuleContactSeparations: array<f32, 4>;
+  var boxContactCount = 0u;
+  var boxContactPoints: array<vec3<f32>, 4>;
+  var boxContactNormals: array<vec3<f32>, 4>;
+  var boxContactSeparations: array<f32, 4>;
+  var geometricSeparation = 0.0;
+  if (typeA == 1u && typeB == 1u) {
+  let actorA = vec3<f32>(bitcast<f32>(shapes[a + 4u]), bitcast<f32>(shapes[a + 5u]), bitcast<f32>(shapes[a + 6u]));
+  let rotationA = vec4<f32>(bitcast<f32>(shapes[a + 8u]), bitcast<f32>(shapes[a + 9u]), bitcast<f32>(shapes[a + 10u]), bitcast<f32>(shapes[a + 11u]));
+  let localA = vec3<f32>(bitcast<f32>(shapes[a + 12u]), bitcast<f32>(shapes[a + 13u]), bitcast<f32>(shapes[a + 14u]));
+  let actorB = vec3<f32>(bitcast<f32>(shapes[b + 4u]), bitcast<f32>(shapes[b + 5u]), bitcast<f32>(shapes[b + 6u]));
+  let rotationB = vec4<f32>(bitcast<f32>(shapes[b + 8u]), bitcast<f32>(shapes[b + 9u]), bitcast<f32>(shapes[b + 10u]), bitcast<f32>(shapes[b + 11u]));
+  let localB = vec3<f32>(bitcast<f32>(shapes[b + 12u]), bitcast<f32>(shapes[b + 13u]), bitcast<f32>(shapes[b + 14u]));
+  let centerA = actorA + rotateByQuaternion(rotationA, localA); let centerB = actorB + rotateByQuaternion(rotationB, localB);
+  let delta = centerA - centerB; let distanceSquared = dot(delta, delta);
+  let radiusSum = bitcast<f32>(shapes[a + 3u]) + bitcast<f32>(shapes[b + 3u]);
+  let distance = sqrt(distanceSquared); var direction = vec3<f32>(1.0, 0.0, 0.0);
+  if (distance > 0.0) { direction = delta / distance; }
+  geometricSeparation = distance - radiusSum;
+  let contactDistance = bitcast<f32>(shapes[a + 28u]) + bitcast<f32>(shapes[b + 28u]);
+  // PhysX contactSphereSphere uses a strict radius + contactDistance gate;
+  // exact equality is not emitted as a contact.
+  if (geometricSeparation < contactDistance) {
+    contact = Penetration(1u, select(0u, 1u, geometricSeparation <= 0.0), direction, max(-geometricSeparation, 0.0));
+    let radiusB = bitcast<f32>(shapes[b + 3u]);
+    // PhysX PxGenerateContacts stores the point on shape 1 for sphere pairs,
+    // rather than the midpoint between both radius-offset surface points.
+    contactPoint = centerB + direction * radiusB;
+    contactPointValid = true;
+  } else { contact = separatedPair(); }
+  } else if (typeA == 1u && typeB == 3u) { contact = sphereBox(a, b, true); }
+  else if (typeA == 3u && typeB == 1u) { contact = sphereBox(b, a, false); }
+  else if (typeA == 3u && typeB == 3u) { contact = boxBox(a, b); }
+  else if (typeA == 1u && typeB == 2u) { contact = sphereCapsule(a, b, true); }
+  else if (typeA == 2u && typeB == 1u) { contact = sphereCapsule(b, a, false); }
+  else if (typeA == 2u && typeB == 2u) { contact = capsuleCapsule(a, b); }
+  if (contact.supported == 0u) { return; }
+  contactNormal = contact.direction;
+  if (contact.supported != 0u && contactPointValid == false) {
+    var pointResult = vec4<f32>(0.0);
+    if (typeA == 1u && typeB == 3u) { pointResult = sphereBoxPoint(a, b); contactNormal = sphereBoxContactNormal(a, b, true); }
+    else if (typeA == 3u && typeB == 1u) { pointResult = sphereBoxPoint(b, a); contactNormal = sphereBoxContactNormal(b, a, false); }
+    else if (typeA == 1u && typeB == 2u) {
+      let segment = capsuleSegment(b); let center = sphereCenter(a); let axis = segment.pointB - segment.pointA;
+      let t = clamp(dot(center - segment.pointA, axis) / max(dot(axis, axis), 1e-12), 0.0, 1.0);
+      let closest = segment.pointA + axis * t;
+      if (dot(center - closest, center - closest) > 1e-12) {
+        pointResult = vec4<f32>(center - contact.direction * bitcast<f32>(shapes[a + 3u]), 1.0);
+      }
+    } else if (typeA == 2u && typeB == 1u) {
+      pointResult = vec4<f32>(sphereCenter(b) + contact.direction * bitcast<f32>(shapes[b + 3u]), 1.0);
+    } else if (typeA == 2u && typeB == 2u) {
+      let capsuleManifold = capsuleCapsuleManifold(a, b, bitcast<f32>(shapes[a + 28u]) + bitcast<f32>(shapes[b + 28u]));
+      capsuleContactCount = capsuleManifold.count;
+      if (capsuleContactCount > 0u) {
+        for (var i = 0u; i < capsuleContactCount; i++) {
+          capsuleContactPoints[i] = capsuleManifold.contacts[i].point;
+          capsuleContactNormals[i] = capsuleManifold.contacts[i].normal;
+          capsuleContactSeparations[i] = capsuleManifold.contacts[i].separation;
+        }
+        pointResult = vec4<f32>(capsuleContactPoints[0], 1.0);
+      } else { pointResult = vec4<f32>(capsuleCapsuleFallbackPoint(a, b, contact.direction), 1.0); }
+    } else if (typeA == 3u && typeB == 3u) {
+      let boxManifold = boxBoxManifold(a, b, contact.direction, bitcast<f32>(shapes[a + 28u]) + bitcast<f32>(shapes[b + 28u]));
+      boxContactCount = boxManifold.count;
+      if (boxContactCount > 0u) {
+        for (var i = 0u; i < boxContactCount; i++) {
+          boxContactPoints[i] = boxManifold.contacts[i].point;
+          boxContactNormals[i] = boxManifold.contacts[i].normal;
+          boxContactSeparations[i] = boxManifold.contacts[i].separation;
+        }
+        pointResult = vec4<f32>(boxContactPoints[0], 1.0);
+        contactNormal = boxContactNormals[0];
+      }
+    }
+    if (pointResult.w > 0.5) { contactPoint = pointResult.xyz; contactPointValid = true; }
+  }
+  var pairFlags = 1u | (contact.overlap << 1u);
+  if (capsuleContactCount > 0u) { geometricSeparation = capsuleContactSeparations[0]; }
+  else if (boxContactCount > 0u) { geometricSeparation = boxContactSeparations[0]; }
+  else if (!(typeA == 1u && typeB == 1u)) { geometricSeparation = -contact.depth; }
+  pairOutput[output + 3u] = pairFlags;
+  // Contacts are an independent bounded resource. Do not write a partial
+  // record or alias another pair's four-slot reservation on overflow.
+  if (contact.overlap != 0u || contactPointValid) {
+    let isCapsuleManifold = capsuleContactCount > 0u; let isBoxManifold = boxContactCount > 0u;
+    let emittedContactCount = select(select(1u, boxContactCount, isBoxManifold), capsuleContactCount, isCapsuleManifold);
+    if (contactStart > params.contactCapacity || emittedContactCount > params.contactCapacity - contactStart) { atomicStore(&pairState.contactOverflow, 1u); return; }
+    for (var i = 0u; i < emittedContactCount; i++) {
+      let co = (contactStart + i) * 10u;
+      let generatedManifold = isCapsuleManifold || isBoxManifold;
+      let manifoldPoint = select(boxContactPoints[i], capsuleContactPoints[i], isCapsuleManifold);
+      let manifoldNormal = select(boxContactNormals[i], capsuleContactNormals[i], isCapsuleManifold);
+      let manifoldSeparation = select(boxContactSeparations[i], capsuleContactSeparations[i], isCapsuleManifold);
+      let point = select(contactPoint, manifoldPoint, generatedManifold);
+      let normal = select(contactNormal, manifoldNormal, generatedManifold);
+      let separation = select(geometricSeparation, manifoldSeparation, generatedManifold);
+      let positionValid = select(contactPointValid, true, generatedManifold);
+      contactOutput[co] = bitcast<u32>(point.x); contactOutput[co + 1u] = bitcast<u32>(point.y);
+      contactOutput[co + 2u] = bitcast<u32>(point.z);
+      contactOutput[co + 3u] = bitcast<u32>(normal.x); contactOutput[co + 4u] = bitcast<u32>(normal.y);
+      contactOutput[co + 5u] = bitcast<u32>(normal.z);
+      contactOutput[co + 6u] = bitcast<u32>(separation);
+      contactOutput[co + 7u] = bitcast<u32>(separation - bitcast<f32>(shapes[a + 29u]) - bitcast<f32>(shapes[b + 29u]));
+      contactOutput[co + 8u] = select(0u, 1u, positionValid); contactOutput[co + 9u] = 0u;
+    }
+    pairOutput[output + 5u] = emittedContactCount;
+  }
+}`;
+
+function adapterSummary(adapter) {
+  const info = adapter.info ?? {};
+  return {
+    vendor: info.vendor ?? "",
+    architecture: info.architecture ?? "",
+    device: info.device ?? "",
+    description: info.description ?? "",
+    features: [...adapter.features].sort(),
+    limits: Object.fromEntries(LIMIT_NAMES.map((name) => [name, adapter.limits[name]])),
+  };
+}
+
+async function withErrorScopes(device, operation) {
+  const scopes = ["internal", "out-of-memory", "validation"];
+  for (const scope of scopes) device.pushErrorScope(scope);
+  let result;
+  let failure;
+  try {
+    result = await operation();
+  } catch (error) {
+    failure = error;
+  }
+  for (const scope of [...scopes].reverse()) {
+    const error = await device.popErrorScope();
+    if (error && !failure) failure = new Error(`WebGPU ${scope} error: ${error.message}`);
+  }
+  if (failure) throw failure;
+  return result;
+}
+
+export async function requestWebGPUBackend({ powerPreference = "high-performance" } = {}) {
+  if (!globalThis.isSecureContext) {
+    return { backend: "webgpu", available: false, physicsFeatures: [], supportsWebgpuBroadphase: false, computeFeatures: [], limits: {}, unavailableReason: "WebGPU requires a secure context (HTTPS or localhost)." };
+  }
+  const gpu = globalThis.navigator?.gpu;
+  if (!gpu) return { backend: "webgpu", available: false, physicsFeatures: [], supportsWebgpuBroadphase: false, computeFeatures: [], limits: {}, unavailableReason: "navigator.gpu is unavailable in this browser." };
+
+  const adapter = await gpu.requestAdapter({ powerPreference });
+  if (!adapter) return { backend: "webgpu", available: false, physicsFeatures: [], supportsWebgpuBroadphase: false, computeFeatures: [], limits: {}, unavailableReason: "No WebGPU adapter was returned." };
+
+  const summary = adapterSummary(adapter);
+  const timestampQueries = adapter.features.has("timestamp-query");
+  const device = await adapter.requestDevice({ requiredFeatures: timestampQueries ? ["timestamp-query"] : [] });
+  let broadphasePipelinePromise = null;
+  let sphereNarrowphasePipelinePromise = null;
+  let m19CapsuleBoxSupportPipelinePromise = null;
+  let m19CapsuleBoxFeaturePipelinePromise = null;
+  let m19CapsuleBoxSatPipelinePromise = null;
+  let m19CapsuleBoxVfPipelinePromise = null;
+  let m19CapsuleBoxEePipelinePromise = null;
+  let m19CapsuleBoxReducerPipelinePromise = null;
+  let m19CapsuleBoxGjkPipelinePromise = null;
+  let m19CapsuleBoxEpaPipelinePromise = null;
+  let defaultFilterPipelinePromise = null;
+  let sceneSphereContactPipelinePromise = null;
+  let lost = null;
+  const loss = device.lost.then((info) => {
+    lost = { reason: info.reason, message: info.message };
+    return lost;
+  });
+
+  return {
+    backend: "webgpu",
+    available: true,
+    physicsFeatures: ["aabb-broadphase", "px-default-simulation-filter-exact-probe", "sphere-sphere-penetration-probe",
+      "sphere-sphere-contact-point-probe", "sphere-capsule-contact-point-probe", "sphere-box-contact-point-probe",
+      "sphere-box-penetration-probe", "box-box-penetration-probe", "sphere-capsule-penetration-probe", "capsule-capsule-penetration-probe"],
+    supportsWebgpuBroadphase: true,
+    supportsWebgpuSphereSpherePenetrationProbe: true,
+    supportsWebgpuDefaultSimulationFilterProbe: true,
+    supportsWebgpuFilteredPrimitivePenetrationProbe: true,
+    supportsWebgpuSphereSphereContactPointProbe: true,
+    supportsWebgpuPrimitiveContactPointProbe: true,
+    computeFeatures: ["wgsl-compute", "buffer-upload", "buffer-readback"],
+    limits: summary.limits,
+    device: {
+      vendor: summary.vendor,
+      architecture: summary.architecture,
+      device: summary.device,
+      description: summary.description,
+    },
+    adapter: summary,
+    get lost() { return lost; },
+    async probeValidationErrorScope() {
+      device.pushErrorScope("validation");
+      device.createBuffer({
+        size: 4,
+        usage: globalThis.GPUBufferUsage.MAP_READ | globalThis.GPUBufferUsage.STORAGE,
+      });
+      const error = await device.popErrorScope();
+      if (!error) throw new Error("Expected WebGPU validation error was not captured by its error scope.");
+      return { captured: true, message: error.message };
+    },
+    async runTrivialCompute(input = 41) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const usage = globalThis.GPUBufferUsage;
+      const mapMode = globalThis.GPUMapMode;
+      const storage = device.createBuffer({
+        size: 4,
+        usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC,
+      });
+      const readback = device.createBuffer({
+        size: 4,
+        usage: usage.MAP_READ | usage.COPY_DST,
+      });
+      try {
+        return await withErrorScopes(device, async () => {
+          device.queue.writeBuffer(storage, 0, new Uint32Array([input]));
+          const shader = device.createShaderModule({
+            label: "physx-web-phase0-increment",
+            code: `@group(0) @binding(0) var<storage, read_write> value: array<u32>;
+@compute @workgroup_size(1) fn main() { value[0] = value[0] + 1u; }`,
+          });
+          const pipeline = await device.createComputePipelineAsync({
+            label: "physx-web-phase0-increment",
+            layout: "auto",
+            compute: { module: shader, entryPoint: "main" },
+          });
+          const bindGroup = device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: storage } }],
+          });
+          const encoder = device.createCommandEncoder({ label: "physx-web-phase0" });
+          const pass = encoder.beginComputePass();
+          pass.setPipeline(pipeline);
+          pass.setBindGroup(0, bindGroup);
+          pass.dispatchWorkgroups(1);
+          pass.end();
+          encoder.copyBufferToBuffer(storage, 0, readback, 0, 4);
+          device.queue.submit([encoder.finish()]);
+          await device.queue.onSubmittedWorkDone();
+          await readback.mapAsync(mapMode.READ);
+          const output = new Uint32Array(readback.getMappedRange().slice(0))[0];
+          readback.unmap();
+          return { input, output, dispatches: 1, synchronized: true };
+        });
+      } finally {
+        storage.destroy();
+        readback.destroy();
+      }
+    },
+    async runCapsuleBoxSupportDiagnostic({ capsuleSegment, boxHalfExtents, directions }) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const validVec3 = (value, label, positive = false) => {
+        if (!Array.isArray(value) || value.length !== 3 || value.some((x) => !Number.isFinite(Math.fround(x)))) {
+          throw new TypeError(`${label} must be a finite float32 vec3`);
+        }
+        if (positive && value.some((x) => Math.fround(x) <= 0)) throw new RangeError(`${label} components must be positive`);
+        return value.map(Math.fround);
+      };
+      if (!Array.isArray(capsuleSegment) || capsuleSegment.length !== 2) throw new TypeError("capsuleSegment must contain p0 and p1");
+      const p0 = validVec3(capsuleSegment[0], "capsuleSegment.p0");
+      const p1 = validVec3(capsuleSegment[1], "capsuleSegment.p1");
+      const extents = validVec3(boxHalfExtents, "boxHalfExtents", true);
+      if (!Array.isArray(directions) || directions.length === 0) throw new TypeError("at least one support direction is required");
+      const dirs = directions.map((direction, index) => validVec3(direction, `directions[${index}]`));
+      const workgroups = Math.ceil(dirs.length / 64);
+      if (workgroups > summary.limits.maxComputeWorkgroupsPerDimension) throw new RangeError("support diagnostic exceeds adapter workgroup limit");
+      const usage = globalThis.GPUBufferUsage, mapMode = globalThis.GPUMapMode;
+      const directionBytes = dirs.length * 16, resultBytes = dirs.length * 32;
+      if ([directionBytes, resultBytes, 48].some((size) => size > summary.limits.maxStorageBufferBindingSize || size > summary.limits.maxBufferSize)) {
+        throw new RangeError("support diagnostic buffers exceed adapter limits");
+      }
+      const packedDirections = new Float32Array(dirs.length * 4);
+      dirs.forEach((direction, i) => packedDirections.set([...direction, 0], i * 4));
+      const packedShape = new Float32Array([...p0, 0, ...p1, 0, ...extents, 0]);
+      const directionBuffer = device.createBuffer({ size: directionBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const shapeBuffer = device.createBuffer({ size: 48, usage: usage.STORAGE | usage.COPY_DST });
+      const resultBuffer = device.createBuffer({ size: resultBytes, usage: usage.STORAGE | usage.COPY_SRC });
+      const paramsBuffer = device.createBuffer({ size: 16, usage: usage.UNIFORM | usage.COPY_DST });
+      const readback = device.createBuffer({ size: resultBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      try {
+        const result = await withErrorScopes(device, async () => {
+          device.queue.writeBuffer(directionBuffer, 0, packedDirections);
+          device.queue.writeBuffer(shapeBuffer, 0, packedShape);
+          device.queue.writeBuffer(paramsBuffer, 0, new Uint32Array([dirs.length, 0, 0, 0]));
+          if (!m19CapsuleBoxSupportPipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m19-capsule-box-support-diagnostic", code: M19_CAPSULE_BOX_SUPPORT_WGSL });
+            m19CapsuleBoxSupportPipelinePromise = device.createComputePipelineAsync({
+              label: "physx-web-m19-capsule-box-support-diagnostic", layout: "auto", compute: { module: shader, entryPoint: "main" },
+            });
+          }
+          const pipeline = await m19CapsuleBoxSupportPipelinePromise;
+          const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: directionBuffer } }, { binding: 1, resource: { buffer: shapeBuffer } },
+            { binding: 2, resource: { buffer: resultBuffer } }, { binding: 3, resource: { buffer: paramsBuffer } },
+          ] });
+          const encoder = device.createCommandEncoder({ label: "physx-web-m19-capsule-box-support-diagnostic" });
+          const pass = encoder.beginComputePass(); pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup);
+          pass.dispatchWorkgroups(workgroups); pass.end();
+          encoder.copyBufferToBuffer(resultBuffer, 0, readback, 0, resultBytes);
+          device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
+          await readback.mapAsync(mapMode.READ);
+          const floats = new Float32Array(readback.getMappedRange().slice(0));
+          const outputs = dirs.map((_, i) => ({
+            capsuleCoreSupport: [floats[i * 8], floats[i * 8 + 1], floats[i * 8 + 2]],
+            boxCoreSupport: [floats[i * 8 + 4], floats[i * 8 + 5], floats[i * 8 + 6]],
+          }));
+          readback.unmap();
+          return { outputs, coordinateSpace: "GJK_RELATIVE_SUPPORT_SPACE (test input frame)", capsuleRadiusApplied: false,
+            dispatchWorkgroups: workgroups, synchronized: true };
+        });
+        if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+        return result;
+      } finally {
+        directionBuffer.destroy(); shapeBuffer.destroy(); resultBuffer.destroy(); paramsBuffer.destroy(); readback.destroy();
+      }
+    },
+    async runCapsuleBoxGjkDiagnostic({ capsuleSegment, boxHalfExtents, initialSearchDirection, capsuleRadius = 0, contactDistance = 0, maxIterations = 32, trace = false, fixtureId = null }) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const validVec3 = (value, label, positive = false) => {
+        if (!Array.isArray(value) || value.length !== 3 || value.some((x) => !Number.isFinite(Math.fround(x)))) {
+          throw new TypeError(`${label} must be a finite float32 vec3`);
+        }
+        if (positive && value.some((x) => Math.fround(x) <= 0)) throw new RangeError(`${label} components must be positive`);
+        return value.map(Math.fround);
+      };
+      if (!Array.isArray(capsuleSegment) || capsuleSegment.length !== 2) throw new TypeError("capsuleSegment must contain p0 and p1");
+      const p0 = validVec3(capsuleSegment[0], "capsuleSegment.p0");
+      const p1 = validVec3(capsuleSegment[1], "capsuleSegment.p1");
+      const extents = validVec3(boxHalfExtents, "boxHalfExtents", true);
+      const seed = validVec3(initialSearchDirection, "initialSearchDirection");
+      if (!Number.isFinite(Math.fround(capsuleRadius)) || Math.fround(capsuleRadius) < 0) throw new RangeError("capsuleRadius must be a non-negative float32");
+      if (!Number.isFinite(Math.fround(contactDistance)) || Math.fround(contactDistance) < 0) throw new RangeError("contactDistance must be a non-negative float32");
+      if (!Number.isInteger(maxIterations) || maxIterations < 1 || maxIterations > 32) throw new RangeError("maxIterations must be from 1 to 32");
+      const usage = globalThis.GPUBufferUsage, mapMode = globalThis.GPUMapMode;
+      // Test-only trace storage: 14 header records plus 16 vec4 records for
+      // each bounded GJK iteration. It is not part of any production layout.
+      const traceStride = 16, traceBase = 14, witnessBase = 526, shapeBytes = 80, resultBytes = (witnessBase + 4) * 16, paramsBytes = 16;
+      if ([shapeBytes, resultBytes].some((size) => size > summary.limits.maxStorageBufferBindingSize || size > summary.limits.maxBufferSize)) {
+        throw new RangeError("GJK diagnostic buffers exceed adapter limits");
+      }
+      const packedShape = new Float32Array([...p0, 0, ...p1, 0, ...extents, 0, ...seed, 0, Math.fround(capsuleRadius), Math.fround(contactDistance), 0, 0]);
+      const shapeBuffer = device.createBuffer({ size: shapeBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const resultBuffer = device.createBuffer({ size: resultBytes, usage: usage.STORAGE | usage.COPY_SRC });
+      const paramsBuffer = device.createBuffer({ size: paramsBytes, usage: usage.UNIFORM | usage.COPY_DST });
+      const readback = device.createBuffer({ size: resultBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      try {
+        const result = await withErrorScopes(device, async () => {
+          device.queue.writeBuffer(shapeBuffer, 0, packedShape);
+          device.queue.writeBuffer(paramsBuffer, 0, new Uint32Array([maxIterations, 0, trace ? 1 : 0, 0]));
+          if (!m19CapsuleBoxGjkPipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m19-capsule-box-gjk-diagnostic", code: M19_CAPSULE_BOX_GJK_WGSL });
+            const compilation = await shader.getCompilationInfo();
+            const errors = compilation.messages.filter((message) => message.type === "error");
+            if (errors.length) throw new Error(`GJK WGSL compilation failed: ${errors.map((message) => `${message.lineNum}:${message.linePos} ${message.message}`).join("; ")}`);
+            m19CapsuleBoxGjkPipelinePromise = device.createComputePipelineAsync({
+              label: "physx-web-m19-capsule-box-gjk-diagnostic", layout: "auto", compute: { module: shader, entryPoint: "main" },
+            });
+          }
+          const pipeline = await m19CapsuleBoxGjkPipelinePromise;
+          const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: shapeBuffer } }, { binding: 1, resource: { buffer: resultBuffer } },
+            { binding: 2, resource: { buffer: paramsBuffer } },
+          ] });
+          const encoder = device.createCommandEncoder({ label: "physx-web-m19-capsule-box-gjk-diagnostic" });
+          const pass = encoder.beginComputePass(); pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.dispatchWorkgroups(1); pass.end();
+          encoder.copyBufferToBuffer(resultBuffer, 0, readback, 0, resultBytes);
+          device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
+          await readback.mapAsync(mapMode.READ);
+          const floats = new Float32Array(readback.getMappedRange().slice(0));
+          readback.unmap();
+          const statusNames = ["SEPARATED", "CONTACT_NEAR", "OVERLAP_REQUIRES_EPA", "FAILED"];
+          const status = floats[0] >>> 0;
+          if (status >= statusNames.length) throw new Error(`GJK diagnostic returned invalid status ${status}`);
+          const simplexSize = floats[2] >>> 0;
+          const simplexVertices = Array.from({ length: simplexSize }, (_, i) => ({
+            minkowski: [floats[(2 + i) * 4], floats[(2 + i) * 4 + 1], floats[(2 + i) * 4 + 2]],
+            supportA: [floats[(6 + i) * 4], floats[(6 + i) * 4 + 1], floats[(6 + i) * 4 + 2]],
+            supportB: [floats[(10 + i) * 4], floats[(10 + i) * 4 + 1], floats[(10 + i) * 4 + 2]],
+            coordinateSpace: "GJK_RELATIVE_SUPPORT_SPACE (live fixture: BOX_LOCAL)",
+          }));
+          const decisionNames = { 0: "NONE", 1: "LINE_AB", 2: "LINE_A", 3: "TRIANGLE_AC", 5: "TRIANGLE_ABC_POSITIVE", 6: "TRIANGLE_ABC_NEGATIVE", 11: "TRIANGLE_AC_LINE_AB", 12: "TRIANGLE_AC_LINE_A", 21: "TRIANGLE_AB_LINE_AB", 22: "TRIANGLE_AB_LINE_A", 30: "POINT_A", 100: "TETRAHEDRON_CONTAINS_ORIGIN" };
+          const terminationNames = ["CONTINUE", "DOT_SEPARATED", "TETRAHEDRON_OVERLAP", "NONFINITE", "CONTACT_NEAR_ZERO_DIRECTION", "MAX_ITERATIONS"];
+          const traceRecords = trace ? Array.from({ length: floats[1] >>> 0 }, (_, iteration) => {
+            const base = traceBase + iteration * traceStride;
+            const simplex = (offset, count) => Array.from({ length: count }, (_, i) => [floats[(base + offset + i) * 4], floats[(base + offset + i) * 4 + 1], floats[(base + offset + i) * 4 + 2]]);
+            const beforeCount = floats[(base + 13) * 4] >>> 0, afterCount = floats[(base + 13) * 4 + 1] >>> 0;
+            const decisionCode = floats[(base + 13) * 4 + 2] >>> 0, terminationCode = floats[(base + 13) * 4 + 3] >>> 0;
+            return { fixtureId, iteration: iteration + 1,
+              coordinateSpace: "GJK_RELATIVE_SUPPORT_SPACE (fixture endpoints transformed to BOX_LOCAL)",
+              searchDirection: [floats[base * 4], floats[base * 4 + 1], floats[base * 4 + 2]], dotMinkowskiDirection: floats[base * 4 + 3],
+              supportA: [floats[(base + 1) * 4], floats[(base + 1) * 4 + 1], floats[(base + 1) * 4 + 2]], supportB: [floats[(base + 2) * 4], floats[(base + 2) * 4 + 1], floats[(base + 2) * 4 + 2]], minkowski: [floats[(base + 3) * 4], floats[(base + 3) * 4 + 1], floats[(base + 3) * 4 + 2]],
+              simplexSizeBeforeUpdate: beforeCount, simplexBeforeUpdate: simplex(4, beforeCount), simplexSizeAfterUpdate: afterCount, simplexAfterUpdate: simplex(8, afterCount),
+              nextSearchDirection: [floats[(base + 12) * 4], floats[(base + 12) * 4 + 1], floats[(base + 12) * 4 + 2]], simplexDecisionCode: decisionCode, simplexDecision: decisionNames[decisionCode] || `TETRAHEDRON_FACE_OR_SUBREGION_${decisionCode}`,
+              terminationCode, termination: terminationNames[terminationCode] || "UNKNOWN" };
+          }) : [];
+          const witnessValid = floats[(witnessBase + 3) * 4 + 2] === 1;
+          const witnessA = witnessValid ? [floats[witnessBase * 4], floats[witnessBase * 4 + 1], floats[witnessBase * 4 + 2]] : null;
+          const witnessB = witnessValid ? [floats[(witnessBase + 1) * 4], floats[(witnessBase + 1) * 4 + 1], floats[(witnessBase + 1) * 4 + 2]] : null;
+          const witnessNormal = witnessValid ? [floats[(witnessBase + 2) * 4], floats[(witnessBase + 2) * 4 + 1], floats[(witnessBase + 2) * 4 + 2]] : null;
+          return { status: statusNames[status], statusId: status, iterations: floats[1] >>> 0, simplexSize: floats[2] >>> 0,
+            epaRequired: floats[3] === 1, finalDirection: [floats[4], floats[5], floats[6]],
+            directionSpace: "GJK_RELATIVE_SUPPORT_SPACE", seedSource: "PhysX mixed-frame source components, consumed by GJK as support direction",
+            supportConvention: "CapsuleV core segment; separate radius + contactDistance classification margin", capsuleRadius: Math.fround(capsuleRadius), contactDistance: Math.fround(contactDistance),
+            coordinateSpace: "BOX_LOCAL for live identity-rotation fixture", simplexVertices, traceRecords,
+            witnessValid, witnessSource: !witnessValid ? "none" : (floats[(witnessBase + 3) * 4 + 3] === 1 ? "segment_box_closest_fallback" : "simplex"),
+            witnessA, witnessB, normal: witnessNormal, signedPenetrationOrDistance: witnessValid ? floats[(witnessBase + 3) * 4] : null,
+            witnessCoordinateSpace: "BOX_LOCAL", boundedIterations: maxIterations, synchronized: true };
+        });
+        if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+        return result;
+      } finally {
+        shapeBuffer.destroy(); resultBuffer.destroy(); paramsBuffer.destroy(); readback.destroy();
+      }
+    },
+    async runCapsuleBoxEpaDiagnostic({ capsuleSegment, boxHalfExtents, gjk, maxIterations = 48, trace = false, fixtureId = null }) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      if (!gjk || gjk.status !== "OVERLAP_REQUIRES_EPA" || ![3, 4].includes(gjk.simplexSize) || !Array.isArray(gjk.simplexVertices) || gjk.simplexVertices.length !== gjk.simplexSize) {
+        throw new TypeError("EPA requires a preserved three- or four-vertex terminal GJK simplex");
+      }
+      if (!Number.isInteger(maxIterations) || maxIterations < 1 || maxIterations > 48) throw new RangeError("EPA iterations must be from 1 to 48");
+      const validVec3 = (v, label, positive = false) => {
+        if (!Array.isArray(v) || v.length !== 3 || v.some((x) => !Number.isFinite(Math.fround(x)))) throw new TypeError(`${label} must be a finite float32 vec3`);
+        if (positive && v.some((x) => Math.fround(x) <= 0)) throw new RangeError(`${label} components must be positive`);
+        return v.map(Math.fround);
+      };
+      if (!Array.isArray(capsuleSegment) || capsuleSegment.length !== 2) throw new TypeError("capsuleSegment must contain p0 and p1");
+      const p0 = validVec3(capsuleSegment[0], "capsuleSegment.p0"), p1 = validVec3(capsuleSegment[1], "capsuleSegment.p1");
+      const extents = validVec3(boxHalfExtents, "boxHalfExtents", true);
+      const packedSimplex = new Float32Array(12 * 4);
+      gjk.simplexVertices.forEach((vertex, i) => {
+        for (const [base, key] of [[0, "minkowski"], [4, "supportA"], [8, "supportB"]]) packedSimplex.set([...validVec3(vertex[key], `simplex[${i}].${key}`), 0], (base + i) * 4);
+      });
+      const usage = globalThis.GPUBufferUsage, mapMode = globalThis.GPUMapMode;
+      // Test-only EPA trace is eight vec4 records per bounded iteration; record
+      // 391 carries resource telemetry. This buffer is not a production ABI.
+      const epaTraceStride = 8, epaTraceBase = 7, epaTelemetryIndex = 391;
+      const shapeBytes = 64, simplexBytes = packedSimplex.byteLength, resultBytes = 404 * 16;
+      if ([shapeBytes, simplexBytes, resultBytes].some((size) => size > summary.limits.maxStorageBufferBindingSize || size > summary.limits.maxBufferSize)) throw new RangeError("EPA diagnostic buffers exceed adapter limits");
+      const shapeBuffer = device.createBuffer({ size: shapeBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const simplexBuffer = device.createBuffer({ size: simplexBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const resultBuffer = device.createBuffer({ size: resultBytes, usage: usage.STORAGE | usage.COPY_SRC });
+      const paramsBuffer = device.createBuffer({ size: 16, usage: usage.UNIFORM | usage.COPY_DST });
+      const readback = device.createBuffer({ size: resultBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      try {
+        const result = await withErrorScopes(device, async () => {
+          device.queue.writeBuffer(shapeBuffer, 0, new Float32Array([...p0, 0, ...p1, 0, ...extents, 0, 0, 0, 0, 0]));
+          device.queue.writeBuffer(simplexBuffer, 0, packedSimplex);
+          device.queue.writeBuffer(paramsBuffer, 0, new Uint32Array([maxIterations, gjk.simplexSize, trace ? 1 : 0, 0]));
+          if (!m19CapsuleBoxEpaPipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m19-capsule-box-epa-diagnostic", code: M19_CAPSULE_BOX_EPA_WGSL });
+            const compilation = await shader.getCompilationInfo();
+            const errors = compilation.messages.filter((message) => message.type === "error");
+            if (errors.length) throw new Error(`EPA WGSL compilation failed: ${errors.map((message) => `${message.lineNum}:${message.linePos} ${message.message}`).join("; ")}`);
+            m19CapsuleBoxEpaPipelinePromise = device.createComputePipelineAsync({ label: "physx-web-m19-capsule-box-epa-diagnostic", layout: "auto", compute: { module: shader, entryPoint: "main" } });
+          }
+          const pipeline = await m19CapsuleBoxEpaPipelinePromise;
+          const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: shapeBuffer } }, { binding: 1, resource: { buffer: simplexBuffer } },
+            { binding: 2, resource: { buffer: resultBuffer } }, { binding: 3, resource: { buffer: paramsBuffer } },
+          ] });
+          const encoder = device.createCommandEncoder({ label: "physx-web-m19-capsule-box-epa-diagnostic" });
+          const pass = encoder.beginComputePass(); pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.dispatchWorkgroups(1); pass.end();
+          encoder.copyBufferToBuffer(resultBuffer, 0, readback, 0, resultBytes); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
+          await readback.mapAsync(mapMode.READ); const floats = new Float32Array(readback.getMappedRange().slice(0)); readback.unmap();
+          const statusNames = ["EPA_SUCCESS", "EPA_INIT_DEGENERATE", "EPA_NO_VALID_FACE", "EPA_MAX_ITERATIONS", "EPA_VERTEX_CAPACITY", "EPA_FACE_CAPACITY", "EPA_EDGE_CAPACITY", "EPA_NUMERIC_FAILURE", "EPA_BOOTSTRAP_DEGENERATE_TRIANGLE", "EPA_BOOTSTRAP_DUPLICATE_ONLY", "EPA_BOOTSTRAP_COPLANAR_ONLY"];
+          const statusId = floats[0] >>> 0; if (statusId >= statusNames.length) throw new Error(`EPA diagnostic returned invalid status ${statusId}`);
+          const iterations = floats[1] >>> 0;
+          const iterationLog = trace ? Array.from({ length: iterations }, (_, i) => {
+            const base = epaTraceBase + i * epaTraceStride;
+            return { fixtureId, iteration: i + 1, coordinateSpace: "GJK_RELATIVE_SUPPORT_SPACE (fixture endpoints transformed to BOX_LOCAL)",
+              closestFaceDistance: floats[base * 4], supportDistance: floats[base * 4 + 1], delta: floats[base * 4 + 2], faceIndex: floats[base * 4 + 3] >>> 0,
+              supportA: [floats[(base + 1) * 4], floats[(base + 1) * 4 + 1], floats[(base + 1) * 4 + 2]], supportB: [floats[(base + 2) * 4], floats[(base + 2) * 4 + 1], floats[(base + 2) * 4 + 2]], minkowski: [floats[(base + 3) * 4], floats[(base + 3) * 4 + 1], floats[(base + 3) * 4 + 2]],
+              closestFaceNormal: [floats[(base + 4) * 4], floats[(base + 4) * 4 + 1], floats[(base + 4) * 4 + 2]],
+              closestFaceIndices: [floats[(base + 5) * 4] >>> 0, floats[(base + 5) * 4 + 1] >>> 0, floats[(base + 5) * 4 + 2] >>> 0],
+              visibleFaceCount: floats[(base + 6) * 4] >>> 0, horizonEdgesAfterCancellation: floats[(base + 6) * 4 + 1] >>> 0, vertexCount: floats[(base + 6) * 4 + 2] >>> 0, faceCountBeforeReplacement: floats[(base + 6) * 4 + 3] >>> 0,
+              duplicateSupport: floats[(base + 7) * 4] === 1, newFaceCount: floats[(base + 7) * 4 + 1] >>> 0, vertexCountAfterInsertion: floats[(base + 7) * 4 + 2] >>> 0, statusAtIteration: floats[(base + 7) * 4 + 3] >>> 0 };
+          }) : Array.from({ length: iterations }, (_, i) => ({ iteration: i + 1, closestFaceDistance: NaN, supportDistance: NaN, delta: NaN, faceIndex: 0xffffffff }));
+          return { status: statusNames[statusId], statusId, iterations, finalVertexCount: floats[2] >>> 0, finalFaceCount: floats[3] >>> 0,
+            closestFace: { indices: [floats[4] >>> 0, floats[5] >>> 0, floats[6] >>> 0], distance: floats[7], minkowskiOutwardNormal: [floats[8], floats[9], floats[10]] },
+            normal: [-floats[8], -floats[9], -floats[10]],
+            barycentrics: [floats[12], floats[13], floats[14]], barycentricSum: floats[15],
+            witnessA: [floats[16], floats[17], floats[18]], witnessB: [floats[20], floats[21], floats[22]],
+            minkowskiWitness: [floats[24], floats[25], floats[26]], coordinateSpace: "GJK_RELATIVE_SUPPORT_SPACE (live fixture: BOX_LOCAL)",
+            internalDepth: floats[7], signedPenetration: -floats[7], epsilon: 1e-5, limits: { vertices: 64, faces: 128, edges: 192, iterations: 48 }, iterationLog,
+            maxHorizonEdges: floats[epaTelemetryIndex * 4] >>> 0, duplicateSupportEncountered: floats[epaTelemetryIndex * 4 + 1] === 1,
+            postConvergenceFailure: ["none", "barycentric-invalid", "witness-nonfinite"][floats[epaTelemetryIndex * 4 + 2] >>> 0] || "unknown",
+            bootstrap: { status: ["EPA_BOOTSTRAP_NOT_NEEDED", "EPA_BOOTSTRAP_SUCCESS"][floats[390 * 4] >>> 0] || statusNames[floats[390 * 4] >>> 0] || "EPA_BOOTSTRAP_UNKNOWN", candidateIndex: floats[390 * 4 + 1] >>> 0, signedVolume6: floats[390 * 4 + 2], triangleNormalLengthSquared: floats[390 * 4 + 3] },
+            rawBarycentrics: [floats[392 * 4], floats[392 * 4 + 1], floats[392 * 4 + 2]], rawBarycentricSum: floats[392 * 4 + 3],
+            projectedMinkowskiPoint: [floats[393 * 4], floats[393 * 4 + 1], floats[393 * 4 + 2]], rawBarycentricDenominator: floats[393 * 4 + 3],
+            finalEdgeAB: [floats[394 * 4], floats[394 * 4 + 1], floats[394 * 4 + 2]], finalTriangleDoubleArea: floats[394 * 4 + 3],
+            finalTriangle: { minkowski: [395, 396, 397].map((slot) => [floats[slot * 4], floats[slot * 4 + 1], floats[slot * 4 + 2]]),
+              supportA: [398, 399, 400].map((slot) => [floats[slot * 4], floats[slot * 4 + 1], floats[slot * 4 + 2]]),
+              supportB: [401, 402, 403].map((slot) => [floats[slot * 4], floats[slot * 4 + 1], floats[slot * 4 + 2]]) },
+            duplicateSupportHandling: "duplicate within 1e-6 before convergence -> EPA_NUMERIC_FAILURE", synchronized: true };
+        });
+        if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+        return result;
+      } finally { shapeBuffer.destroy(); simplexBuffer.destroy(); resultBuffer.destroy(); paramsBuffer.destroy(); readback.destroy(); }
+    },
+    async runCapsuleBoxSatDiagnostic({ capsuleSegment, boxHalfExtents, capsuleRadius, contactDistance = 0 }) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const vec3 = (value, label, positive = false) => {
+        if (!Array.isArray(value) || value.length !== 3 || value.some((x) => !Number.isFinite(Math.fround(x)))) throw new TypeError(`${label} must be a finite float32 vec3`);
+        if (positive && value.some((x) => Math.fround(x) <= 0)) throw new RangeError(`${label} components must be positive`);
+        return value.map(Math.fround);
+      };
+      if (!Array.isArray(capsuleSegment) || capsuleSegment.length !== 2) throw new TypeError("capsuleSegment must contain two endpoints");
+      const p0 = vec3(capsuleSegment[0], "capsuleSegment[0]"), p1 = vec3(capsuleSegment[1], "capsuleSegment[1]");
+      const extents = vec3(boxHalfExtents, "boxHalfExtents", true);
+      capsuleRadius = Math.fround(capsuleRadius); contactDistance = Math.fround(contactDistance);
+      if (!Number.isFinite(capsuleRadius) || capsuleRadius < 0 || !Number.isFinite(contactDistance) || contactDistance < 0) throw new RangeError("capsuleRadius and contactDistance must be finite and nonnegative");
+      const inputData = new Float32Array([...p0, 0, ...p1, 0, ...extents, 0, capsuleRadius, contactDistance, 0, 0]);
+      const usage = globalThis.GPUBufferUsage, mapMode = globalThis.GPUMapMode;
+      const inputBytes = inputData.byteLength, resultBytes = 2 * 16;
+      if ([inputBytes, resultBytes].some((size) => size > summary.limits.maxStorageBufferBindingSize || size > summary.limits.maxBufferSize)) throw new RangeError("capsule/box SAT diagnostic buffers exceed adapter limits");
+      const inputBuffer = device.createBuffer({ size: inputBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const resultBuffer = device.createBuffer({ size: resultBytes, usage: usage.STORAGE | usage.COPY_SRC });
+      const readback = device.createBuffer({ size: resultBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      try {
+        const result = await withErrorScopes(device, async () => {
+          device.queue.writeBuffer(inputBuffer, 0, inputData);
+          if (!m19CapsuleBoxSatPipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m19-capsule-box-sat-diagnostic", code: M19_CAPSULE_BOX_SAT_WGSL });
+            const compilation = await shader.getCompilationInfo();
+            const errors = compilation.messages.filter((message) => message.type === "error");
+            if (errors.length) throw new Error(`capsule/box SAT WGSL compilation failed: ${errors.map((message) => `${message.lineNum}:${message.linePos} ${message.message}`).join("; ")}`);
+            m19CapsuleBoxSatPipelinePromise = device.createComputePipelineAsync({ label: "physx-web-m19-capsule-box-sat-diagnostic", layout: "auto", compute: { module: shader, entryPoint: "main" } });
+          }
+          const pipeline = await m19CapsuleBoxSatPipelinePromise;
+          const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: inputBuffer } }, { binding: 1, resource: { buffer: resultBuffer } },
+          ] });
+          const encoder = device.createCommandEncoder({ label: "physx-web-m19-capsule-box-sat-diagnostic" });
+          const pass = encoder.beginComputePass(); pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.dispatchWorkgroups(1); pass.end();
+          encoder.copyBufferToBuffer(resultBuffer, 0, readback, 0, resultBytes); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
+          await readback.mapAsync(mapMode.READ); const floats = new Float32Array(readback.getMappedRange().slice(0)); readback.unmap();
+          const selectedFace = Math.round(floats[2]);
+          if (!Number.isInteger(selectedFace) || selectedFace < 0 || selectedFace >= 6) throw new Error(`SAT diagnostic returned invalid face ${floats[2]}`);
+          return { overlap: floats[0] === 1, minimumOverlap: floats[1], selectedFace, faceProjection: floats[3],
+            separatingAxis: [floats[4], floats[5], floats[6]], faceOrder: ["negative-Z", "positive-X", "positive-Z", "negative-X", "positive-Y", "negative-Y"],
+            coordinateSpace: "BOX_LOCAL", algorithm: "PhysX testSATCapsulePoly: ordered face axes then directed hull-edge cross capsule-axis candidates", synchronized: true };
+        });
+        if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+        return result;
+      } finally { inputBuffer.destroy(); resultBuffer.destroy(); readback.destroy(); }
+    },
+    async runCapsuleBoxReferenceFeatureDiagnostic({ boxHalfExtents, witnessBox, penetrationNormal, tolerance }) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const validVec3 = (value, label, positive = false) => {
+        if (!Array.isArray(value) || value.length !== 3 || value.some((x) => !Number.isFinite(Math.fround(x)))) throw new TypeError(`${label} must be a finite float32 vec3`);
+        if (positive && value.some((x) => Math.fround(x) <= 0)) throw new RangeError(`${label} components must be positive`);
+        return value.map(Math.fround);
+      };
+      const extents = validVec3(boxHalfExtents, "boxHalfExtents", true);
+      const closest = validVec3(witnessBox, "witnessBox");
+      const normal = validVec3(penetrationNormal, "penetrationNormal");
+      tolerance = Math.fround(tolerance);
+      if (!Number.isFinite(tolerance) || tolerance < 0) throw new RangeError("tolerance must be finite and nonnegative");
+      const inputData = new Float32Array([...extents, 0, ...closest, 0, ...normal, 0, tolerance, 0, 0, 0]);
+      const usage = globalThis.GPUBufferUsage, mapMode = globalThis.GPUMapMode;
+      const inputBytes = inputData.byteLength, resultBytes = 5 * 16;
+      if ([inputBytes, resultBytes].some((size) => size > summary.limits.maxStorageBufferBindingSize || size > summary.limits.maxBufferSize)) {
+        throw new RangeError("reference-feature diagnostic buffers exceed adapter limits");
+      }
+      const inputBuffer = device.createBuffer({ size: inputBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const resultBuffer = device.createBuffer({ size: resultBytes, usage: usage.STORAGE | usage.COPY_SRC });
+      const readback = device.createBuffer({ size: resultBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      try {
+        const result = await withErrorScopes(device, async () => {
+          device.queue.writeBuffer(inputBuffer, 0, inputData);
+          if (!m19CapsuleBoxFeaturePipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m19-capsule-box-reference-feature-diagnostic", code: M19_CAPSULE_BOX_FEATURE_WGSL });
+            const compilation = await shader.getCompilationInfo();
+            const errors = compilation.messages.filter((message) => message.type === "error");
+            if (errors.length) throw new Error(`reference-feature WGSL compilation failed: ${errors.map((message) => `${message.lineNum}:${message.linePos} ${message.message}`).join("; ")}`);
+            m19CapsuleBoxFeaturePipelinePromise = device.createComputePipelineAsync({
+              label: "physx-web-m19-capsule-box-reference-feature-diagnostic", layout: "auto", compute: { module: shader, entryPoint: "main" },
+            });
+          }
+          const pipeline = await m19CapsuleBoxFeaturePipelinePromise;
+          const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: inputBuffer } }, { binding: 1, resource: { buffer: resultBuffer } },
+          ] });
+          const encoder = device.createCommandEncoder({ label: "physx-web-m19-capsule-box-reference-feature-diagnostic" });
+          const pass = encoder.beginComputePass(); pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.dispatchWorkgroups(1); pass.end();
+          encoder.copyBufferToBuffer(resultBuffer, 0, readback, 0, resultBytes); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
+          await readback.mapAsync(mapMode.READ); const floats = new Float32Array(readback.getMappedRange().slice(0)); readback.unmap();
+          const featureIndex = Math.round(floats[0]);
+          if (!Number.isInteger(featureIndex) || featureIndex < 0 || featureIndex >= 6) throw new Error(`reference-feature diagnostic returned invalid face ${floats[0]}`);
+          return { featureIndex, firstPassFace: Math.round(floats[1]), fallbackMaxDistanceFace: Math.round(floats[2]),
+            minimumEligiblePlaneDistance: floats[3], normalProjectionScore: floats[4], tolerance: floats[5], maximumSignedPlaneDistance: floats[6],
+            selectedBoxLocalNormal: [floats[8], floats[9], floats[10]], planeDistanceByNativeFace: [floats[12], floats[13], floats[14], floats[15], floats[16], floats[17]],
+            faceOrder: ["negative-Z", "positive-X", "positive-Z", "negative-X", "positive-Y", "negative-Y"],
+            coordinateSpace: "BOX_LOCAL", algorithm: "Gu::getWitnessPolygonIndex two-pass plane-distance then normal-projection selection", synchronized: true };
+        });
+        if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+        return result;
+      } finally { inputBuffer.destroy(); resultBuffer.destroy(); readback.destroy(); }
+    },
+    async runCapsuleBoxFaceContactDiagnostic({ capsuleSegment, boxHalfExtents, contactNormal, faceIndex, capsuleRadius, contactDistance }) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const vec3 = (value, label, positive = false) => {
+        if (!Array.isArray(value) || value.length !== 3 || value.some((x) => !Number.isFinite(Math.fround(x)))) throw new TypeError(`${label} must be a finite float32 vec3`);
+        if (positive && value.some((x) => Math.fround(x) <= 0)) throw new RangeError(`${label} components must be positive`);
+        return value.map(Math.fround);
+      };
+      if (!Array.isArray(capsuleSegment) || capsuleSegment.length !== 2) throw new TypeError("capsuleSegment must contain two endpoints");
+      const p0 = vec3(capsuleSegment[0], "capsuleSegment[0]"), p1 = vec3(capsuleSegment[1], "capsuleSegment[1]");
+      const extents = vec3(boxHalfExtents, "boxHalfExtents", true), normal = vec3(contactNormal, "contactNormal");
+      if (!Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex >= 6) throw new RangeError("faceIndex must be a PhysX box face index from 0 through 5");
+      capsuleRadius = Math.fround(capsuleRadius); contactDistance = Math.fround(contactDistance);
+      if (!Number.isFinite(capsuleRadius) || capsuleRadius < 0 || !Number.isFinite(contactDistance) || contactDistance < 0) throw new RangeError("capsuleRadius and contactDistance must be finite and nonnegative");
+      if (Math.hypot(...normal) < 1e-20) throw new RangeError("contactNormal must be nonzero");
+      const inputData = new Float32Array([...p0, 0, ...p1, 0, ...extents, 0, ...normal, 0, capsuleRadius, faceIndex, contactDistance, 0]);
+      const usage = globalThis.GPUBufferUsage, mapMode = globalThis.GPUMapMode;
+      const inputBytes = inputData.byteLength, resultBytes = 9 * 16;
+      if ([inputBytes, resultBytes].some((size) => size > summary.limits.maxStorageBufferBindingSize || size > summary.limits.maxBufferSize)) throw new RangeError("capsule/box face diagnostic buffers exceed adapter limits");
+      const inputBuffer = device.createBuffer({ size: inputBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const resultBuffer = device.createBuffer({ size: resultBytes, usage: usage.STORAGE | usage.COPY_SRC });
+      const readback = device.createBuffer({ size: resultBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      try {
+        const result = await withErrorScopes(device, async () => {
+          device.queue.writeBuffer(inputBuffer, 0, inputData);
+          if (!m19CapsuleBoxVfPipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m19-capsule-box-vf-diagnostic", code: M19_CAPSULE_BOX_VF_WGSL });
+            const compilation = await shader.getCompilationInfo();
+            const errors = compilation.messages.filter((message) => message.type === "error");
+            if (errors.length) throw new Error(`capsule-box VF WGSL compilation failed: ${errors.map((message) => `${message.lineNum}:${message.linePos} ${message.message}`).join("; ")}`);
+            m19CapsuleBoxVfPipelinePromise = device.createComputePipelineAsync({ label: "physx-web-m19-capsule-box-vf-diagnostic", layout: "auto", compute: { module: shader, entryPoint: "main" } });
+          }
+          const pipeline = await m19CapsuleBoxVfPipelinePromise;
+          const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: inputBuffer } }, { binding: 1, resource: { buffer: resultBuffer } },
+          ] });
+          const encoder = device.createCommandEncoder({ label: "physx-web-m19-capsule-box-vf-diagnostic" });
+          const pass = encoder.beginComputePass(); pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.dispatchWorkgroups(1); pass.end();
+          encoder.copyBufferToBuffer(resultBuffer, 0, readback, 0, resultBytes); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
+          await readback.mapAsync(mapMode.READ); const floats = new Float32Array(readback.getMappedRange().slice(0)); readback.unmap();
+          const count = Math.round(floats[0]);
+          if (!Number.isInteger(count) || count < 0 || count > 2) throw new Error(`capsule-box VF diagnostic returned invalid candidate count ${floats[0]}`);
+          const contacts = Array.from({ length: count }, (_, index) => {
+            const base = (1 + index * 4) * 4;
+            return { pointABoxLocal: [floats[base], floats[base + 1], floats[base + 2]], pointBBoxLocal: [floats[base + 4], floats[base + 5], floats[base + 6]],
+              normalBoxLocal: [floats[base + 8], floats[base + 9], floats[base + 10]], penetration: floats[base + 12], endpointIndex: Math.round(floats[base + 13]) };
+          });
+          return { count, contacts, coordinateSpace: "BOX_LOCAL", algorithm: "PhysX generatedCapsuleBoxFaceContacts axis-aligned-box specialization", synchronized: true };
+        });
+        if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+        return result;
+      } finally { inputBuffer.destroy(); resultBuffer.destroy(); readback.destroy(); }
+    },
+    async runCapsuleBoxEdgeContactDiagnostic({ capsuleSegment, boxHalfExtents, contactNormal, faceIndex, capsuleRadius, contactDistance }) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const vec3 = (value, label, positive = false) => {
+        if (!Array.isArray(value) || value.length !== 3 || value.some((x) => !Number.isFinite(Math.fround(x)))) throw new TypeError(`${label} must be a finite float32 vec3`);
+        if (positive && value.some((x) => Math.fround(x) <= 0)) throw new RangeError(`${label} components must be positive`);
+        return value.map(Math.fround);
+      };
+      if (!Array.isArray(capsuleSegment) || capsuleSegment.length !== 2) throw new TypeError("capsuleSegment must contain two endpoints");
+      const p0 = vec3(capsuleSegment[0], "capsuleSegment[0]"), p1 = vec3(capsuleSegment[1], "capsuleSegment[1]");
+      const extents = vec3(boxHalfExtents, "boxHalfExtents", true), normal = vec3(contactNormal, "contactNormal");
+      if (!Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex >= 6) throw new RangeError("faceIndex must be a PhysX box face index from 0 through 5");
+      capsuleRadius = Math.fround(capsuleRadius); contactDistance = Math.fround(contactDistance);
+      if (!Number.isFinite(capsuleRadius) || capsuleRadius < 0 || !Number.isFinite(contactDistance) || contactDistance < 0) throw new RangeError("capsuleRadius and contactDistance must be finite and nonnegative");
+      if (Math.hypot(...normal) < 1e-20) throw new RangeError("contactNormal must be nonzero");
+      const inputData = new Float32Array([...p0, 0, ...p1, 0, ...extents, 0, ...normal, 0, capsuleRadius, faceIndex, contactDistance, 0]);
+      const usage = globalThis.GPUBufferUsage, mapMode = globalThis.GPUMapMode;
+      const inputBytes = inputData.byteLength, resultBytes = 17 * 16;
+      if ([inputBytes, resultBytes].some((size) => size > summary.limits.maxStorageBufferBindingSize || size > summary.limits.maxBufferSize)) throw new RangeError("capsule/box EE diagnostic buffers exceed adapter limits");
+      const inputBuffer = device.createBuffer({ size: inputBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const resultBuffer = device.createBuffer({ size: resultBytes, usage: usage.STORAGE | usage.COPY_SRC });
+      const readback = device.createBuffer({ size: resultBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      try {
+        const result = await withErrorScopes(device, async () => {
+          device.queue.writeBuffer(inputBuffer, 0, inputData);
+          if (!m19CapsuleBoxEePipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m19-capsule-box-ee-diagnostic", code: M19_CAPSULE_BOX_EE_WGSL });
+            const compilation = await shader.getCompilationInfo();
+            const errors = compilation.messages.filter((message) => message.type === "error");
+            if (errors.length) throw new Error(`capsule-box EE WGSL compilation failed: ${errors.map((message) => `${message.lineNum}:${message.linePos} ${message.message}`).join("; ")}`);
+            m19CapsuleBoxEePipelinePromise = device.createComputePipelineAsync({ label: "physx-web-m19-capsule-box-ee-diagnostic", layout: "auto", compute: { module: shader, entryPoint: "main" } });
+          }
+          const pipeline = await m19CapsuleBoxEePipelinePromise;
+          const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: inputBuffer } }, { binding: 1, resource: { buffer: resultBuffer } },
+          ] });
+          const encoder = device.createCommandEncoder({ label: "physx-web-m19-capsule-box-ee-diagnostic" });
+          const pass = encoder.beginComputePass(); pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.dispatchWorkgroups(1); pass.end();
+          encoder.copyBufferToBuffer(resultBuffer, 0, readback, 0, resultBytes); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
+          await readback.mapAsync(mapMode.READ); const floats = new Float32Array(readback.getMappedRange().slice(0)); readback.unmap();
+          const count = Math.round(floats[0]);
+          if (!Number.isInteger(count) || count < 0 || count > 4) throw new Error(`capsule-box EE diagnostic returned invalid candidate count ${floats[0]}`);
+          const contacts = Array.from({ length: count }, (_, index) => {
+            const base = (1 + index * 4) * 4;
+            return { pointABoxLocal: [floats[base], floats[base + 1], floats[base + 2]], pointBBoxLocal: [floats[base + 4], floats[base + 5], floats[base + 6]],
+              normalBoxLocal: [floats[base + 8], floats[base + 9], floats[base + 10]], penetration: floats[base + 12], edgeOrdinal: Math.round(floats[base + 13]),
+              hullVertexStart: Math.round(floats[base + 14]), hullVertexEnd: Math.round(floats[base + 15]) };
+          });
+          return { count, contacts, coordinateSpace: "BOX_LOCAL", algorithm: "PhysX generateEE box-face edge loop specialization", synchronized: true };
+        });
+        if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+        return result;
+      } finally { inputBuffer.destroy(); resultBuffer.destroy(); readback.destroy(); }
+    },
+    async runCapsuleBoxReducerDiagnostic({ contacts }) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      if (!Array.isArray(contacts) || contacts.length > 8) throw new RangeError("reducer diagnostic accepts an array of zero through eight contacts");
+      const values = [];
+      for (const [index, contact] of contacts.entries()) {
+        const vec3 = (value, label) => {
+          if (!Array.isArray(value) || value.length !== 3 || value.some((x) => !Number.isFinite(Math.fround(x)))) throw new TypeError(`${label} must be a finite float32 vec3`);
+          return value.map(Math.fround);
+        };
+        const pointA = vec3(contact.pointA, `contacts[${index}].pointA`), pointB = vec3(contact.pointB, `contacts[${index}].pointB`), normal = vec3(contact.normal, `contacts[${index}].normal`);
+        const penetration = Math.fround(contact.penetration);
+        if (!Number.isFinite(penetration) || Math.hypot(...normal) < 1e-20) throw new RangeError(`contacts[${index}] has invalid penetration or zero normal`);
+        values.push(...pointA, 0, ...pointB, 0, ...normal, penetration);
+      }
+      const inputData = new Float32Array([contacts.length, 0, 0, 0, ...values]);
+      const usage = globalThis.GPUBufferUsage, mapMode = globalThis.GPUMapMode;
+      const inputBytes = inputData.byteLength, resultBytes = 7 * 16;
+      if ([inputBytes, resultBytes].some((size) => size > summary.limits.maxStorageBufferBindingSize || size > summary.limits.maxBufferSize)) throw new RangeError("capsule/box reducer diagnostic buffers exceed adapter limits");
+      const inputBuffer = device.createBuffer({ size: inputBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const resultBuffer = device.createBuffer({ size: resultBytes, usage: usage.STORAGE | usage.COPY_SRC });
+      const readback = device.createBuffer({ size: resultBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      try {
+        const result = await withErrorScopes(device, async () => {
+          device.queue.writeBuffer(inputBuffer, 0, inputData);
+          if (!m19CapsuleBoxReducerPipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m19-capsule-box-reducer-diagnostic", code: M19_CAPSULE_BOX_REDUCER_WGSL });
+            const compilation = await shader.getCompilationInfo();
+            const errors = compilation.messages.filter((message) => message.type === "error");
+            if (errors.length) throw new Error(`capsule-box reducer WGSL compilation failed: ${errors.map((message) => `${message.lineNum}:${message.linePos} ${message.message}`).join("; ")}`);
+            m19CapsuleBoxReducerPipelinePromise = device.createComputePipelineAsync({ label: "physx-web-m19-capsule-box-reducer-diagnostic", layout: "auto", compute: { module: shader, entryPoint: "main" } });
+          }
+          const pipeline = await m19CapsuleBoxReducerPipelinePromise;
+          const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: inputBuffer } }, { binding: 1, resource: { buffer: resultBuffer } },
+          ] });
+          const encoder = device.createCommandEncoder({ label: "physx-web-m19-capsule-box-reducer-diagnostic" });
+          const pass = encoder.beginComputePass(); pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.dispatchWorkgroups(1); pass.end();
+          encoder.copyBufferToBuffer(resultBuffer, 0, readback, 0, resultBytes); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
+          await readback.mapAsync(mapMode.READ); const floats = new Float32Array(readback.getMappedRange().slice(0)); readback.unmap();
+          const count = Math.round(floats[0]), firstIndex = Math.round(floats[1]), secondIndex = Math.round(floats[2]);
+          if (count !== contacts.length || (count > 0 && (firstIndex < 0 || firstIndex >= count)) || (count > 1 && (secondIndex < 0 || secondIndex >= count))) throw new Error(`capsule-box reducer returned invalid selection: ${JSON.stringify({ count, firstIndex, secondIndex, inputCount: contacts.length })}`);
+          const retained = Array.from({ length: Math.min(count, 2) }, (_, index) => {
+            const base = 1 + index * 3;
+            return { pointA: [floats[base * 4], floats[base * 4 + 1], floats[base * 4 + 2]], pointB: [floats[(base + 1) * 4], floats[(base + 1) * 4 + 1], floats[(base + 1) * 4 + 2]],
+              normal: [floats[(base + 2) * 4], floats[(base + 2) * 4 + 1], floats[(base + 2) * 4 + 2]], penetration: floats[(base + 2) * 4 + 3] };
+          });
+          return { inputCount: count, selectedIndices: count === 0 ? [] : count === 1 ? [firstIndex] : [firstIndex, secondIndex], retained,
+            algorithm: "PersistentContactManifold::reduceBatchContacts2 deterministic deepest/furthest/secondary replacement", synchronized: true };
+        });
+        if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+        return result;
+      } finally { inputBuffer.destroy(); resultBuffer.destroy(); readback.destroy(); }
+    },
+    async runBroadphase(inputBounds, { pairCapacity } = {}) {
+      const totalStart = performance.now();
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      inputBounds = validateBounds(inputBounds);
+      const count = inputBounds.length;
+      const maximumPairs = count * (count - 1) / 2;
+      if (!Number.isSafeInteger(maximumPairs) || maximumPairs > 0xffffffff || count * count > 0xffffffff) {
+        throw new RangeError("broadphase input exceeds the pairwise kernel's uint32 indexing limit");
+      }
+      const capacity = pairCapacity ?? maximumPairs;
+      if (!Number.isInteger(capacity) || capacity < 0 || capacity > maximumPairs) {
+        throw new RangeError(`pairCapacity must be an integer from 0 to ${maximumPairs}`);
+      }
+      const usage = globalThis.GPUBufferUsage;
+      const mapMode = globalThis.GPUMapMode;
+      const inputBytes = Math.max(32, count * 32);
+      const outputBytes = Math.max(8, capacity * 8);
+      const storageMax = summary.limits.maxStorageBufferBindingSize;
+      if (inputBytes > storageMax || outputBytes > storageMax || inputBytes > summary.limits.maxBufferSize || outputBytes > summary.limits.maxBufferSize) {
+        throw new RangeError("broadphase buffers exceed this WebGPU adapter's storage/buffer limits");
+      }
+      const workgroups = Math.max(1, Math.ceil(count * count / 64));
+      if (workgroups > summary.limits.maxComputeWorkgroupsPerDimension) {
+        throw new RangeError("broadphase dispatch exceeds maxComputeWorkgroupsPerDimension");
+      }
+      const packStart = performance.now();
+      const packed = new ArrayBuffer(inputBytes);
+      const view = new DataView(packed);
+      for (let index = 0; index < count; ++index) {
+        const item = inputBounds[index];
+        const offset = index * 32;
+        view.setUint32(offset, item.id >>> 0, true);
+        view.setUint32(offset + 4, item.flags >>> 0 || 0, true);
+        for (const [slot, key] of ["minX", "minY", "minZ", "maxX", "maxY", "maxZ"].entries()) {
+          const value = Math.fround(item[key]);
+          if (!Number.isFinite(value)) throw new TypeError(`bounds[${index}].${key} must be finite float32`);
+          view.setFloat32(offset + 8 + slot * 4, value, true);
+        }
+      }
+      const packBoundsMs = performance.now() - packStart;
+      const allocateStart = performance.now();
+      const boundsBuffer = device.createBuffer({ size: inputBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const pairBuffer = device.createBuffer({ size: outputBytes, usage: usage.STORAGE | usage.COPY_SRC });
+      const stateBuffer = device.createBuffer({ size: 8, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const paramsBuffer = device.createBuffer({ size: 16, usage: usage.UNIFORM | usage.COPY_DST });
+      const pairReadback = device.createBuffer({ size: outputBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      const stateReadback = device.createBuffer({ size: 8, usage: usage.MAP_READ | usage.COPY_DST });
+      const timestampQuerySet = timestampQueries ? device.createQuerySet({ type: "timestamp", count: 2 }) : null;
+      const timestampResolve = timestampQueries ? device.createBuffer({ size: 16, usage: usage.QUERY_RESOLVE | usage.COPY_SRC }) : null;
+      const timestampReadback = timestampQueries ? device.createBuffer({ size: 16, usage: usage.MAP_READ | usage.COPY_DST }) : null;
+      const bufferAllocationMs = performance.now() - allocateStart;
+      try {
+        const result = await withErrorScopes(device, async () => {
+          const uploadStart = performance.now();
+          device.queue.writeBuffer(boundsBuffer, 0, packed);
+          device.queue.writeBuffer(stateBuffer, 0, new Uint32Array([0, 0]));
+          device.queue.writeBuffer(paramsBuffer, 0, new Uint32Array([count, capacity, 0, 0]));
+          const uploadMs = performance.now() - uploadStart;
+          const pipelineStart = performance.now();
+          if (!broadphasePipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m18-aabb-pairwise", code: BROADPHASE_WGSL });
+            broadphasePipelinePromise = device.createComputePipelineAsync({
+              label: "physx-web-m18-aabb-pairwise", layout: "auto", compute: { module: shader, entryPoint: "main" },
+            });
+          }
+          const pipeline = await broadphasePipelinePromise;
+          const pipelineWaitMs = performance.now() - pipelineStart;
+          const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: boundsBuffer } },
+            { binding: 1, resource: { buffer: pairBuffer } },
+            { binding: 2, resource: { buffer: stateBuffer } },
+            { binding: 3, resource: { buffer: paramsBuffer } },
+          ] });
+          const encoder = device.createCommandEncoder({ label: "physx-web-m18-broadphase" });
+          const pass = encoder.beginComputePass(timestampQuerySet ? { timestampWrites: {
+            querySet: timestampQuerySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1,
+          } } : undefined);
+          pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.dispatchWorkgroups(workgroups); pass.end();
+          encoder.copyBufferToBuffer(pairBuffer, 0, pairReadback, 0, outputBytes);
+          encoder.copyBufferToBuffer(stateBuffer, 0, stateReadback, 0, 8);
+          if (timestampQuerySet) {
+            encoder.resolveQuerySet(timestampQuerySet, 0, 2, timestampResolve, 0);
+            encoder.copyBufferToBuffer(timestampResolve, 0, timestampReadback, 0, 16);
+          }
+          const submitStart = performance.now();
+          device.queue.submit([encoder.finish()]);
+          const dispatchSubmitMs = performance.now() - submitStart;
+          const readbackStart = performance.now();
+          await device.queue.onSubmittedWorkDone();
+          const maps = [pairReadback.mapAsync(mapMode.READ), stateReadback.mapAsync(mapMode.READ)];
+          if (timestampReadback) maps.push(timestampReadback.mapAsync(mapMode.READ));
+          await Promise.all(maps);
+          const state = new Uint32Array(stateReadback.getMappedRange().slice(0));
+          const countWritten = Math.min(state[0], capacity);
+          const rawPairs = new Uint32Array(pairReadback.getMappedRange().slice(0, countWritten * 8));
+          const output = [];
+          for (let index = 0; index < countWritten; ++index) output.push([rawPairs[index * 2], rawPairs[index * 2 + 1]]);
+          pairReadback.unmap(); stateReadback.unmap();
+          let gpuDispatchMs = null;
+          if (timestampReadback) {
+            const timestamps = new BigUint64Array(timestampReadback.getMappedRange().slice(0));
+            gpuDispatchMs = Number(timestamps[1] - timestamps[0]) / 1e6;
+            timestampReadback.unmap();
+          }
+          return { pairs: output, pairCount: state[0], overflow: state[1] !== 0, capacity, objects: count,
+            dispatchWorkgroups: workgroups, synchronized: true, timings: {
+              packBoundsMs, bufferAllocationMs, uploadMs, pipelineWaitMs, dispatchSubmitMs,
+              gpuDispatchMs,
+              syncAndReadbackMs: performance.now() - readbackStart,
+              totalMs: performance.now() - totalStart,
+            } };
+        });
+        if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+        return result;
+      } finally {
+        boundsBuffer.destroy(); pairBuffer.destroy(); stateBuffer.destroy(); paramsBuffer.destroy();
+        pairReadback.destroy(); stateReadback.destroy();
+        timestampResolve?.destroy(); timestampReadback?.destroy(); timestampQuerySet?.destroy();
+      }
+    },
+    async runSphereNarrowphase(inputShapes, candidatePairs) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      if (!Array.isArray(inputShapes) || !Array.isArray(candidatePairs)) throw new TypeError("shape and candidate-pair arrays are required");
+      const shapeIndex = new Map();
+      for (let i = 0; i < inputShapes.length; ++i) {
+        const shape = inputShapes[i];
+        if (!Number.isInteger(shape.body) || shape.body <= 0 || shapeIndex.has(shape.body)) throw new TypeError(`invalid or duplicate shape body ID at ${i}`);
+        if (![shape.geometry, shape.flags].every(Number.isInteger)) throw new TypeError(`invalid geometry metadata at ${i}`);
+        for (const values of [shape.actorPosition, shape.actorRotation, shape.localPosition, shape.localRotation]) {
+          if (!Array.isArray(values) || values.some((value) => !Number.isFinite(value))) throw new TypeError(`non-finite or missing pose at ${i}`);
+        }
+        if (!Array.isArray(shape.geometryData) || shape.geometryData.some((value) => !Number.isFinite(value))) throw new TypeError(`invalid geometry payload at ${i}`);
+        shapeIndex.set(shape.body, i);
+      }
+      const indices = [];
+      for (const [i, pair] of candidatePairs.entries()) {
+        if (!Array.isArray(pair) || pair.length !== 2 || pair[0] === pair[1] || !shapeIndex.has(pair[0]) || !shapeIndex.has(pair[1])) {
+          throw new TypeError(`invalid candidate pair at ${i}`);
+        }
+        indices.push(shapeIndex.get(pair[0]), shapeIndex.get(pair[1]));
+      }
+      const shapeCount = inputShapes.length;
+      const pairCount = candidatePairs.length;
+      const maximumWorkgroups = Math.max(1, Math.ceil(pairCount / 64));
+      if (maximumWorkgroups > summary.limits.maxComputeWorkgroupsPerDimension) throw new RangeError("narrowphase dispatch exceeds adapter workgroup limit");
+      const usage = globalThis.GPUBufferUsage;
+      const mapMode = globalThis.GPUMapMode;
+      const shapeBytes = Math.max(80, shapeCount * 80);
+      const pairBytes = Math.max(8, pairCount * 8);
+      const contactBytes = Math.max(32, pairCount * 32);
+      const storageMax = summary.limits.maxStorageBufferBindingSize;
+      if ([shapeBytes, pairBytes, contactBytes].some((size) => size > storageMax || size > summary.limits.maxBufferSize)) {
+        throw new RangeError("narrowphase buffers exceed adapter storage/buffer limits");
+      }
+      const packedShapes = new ArrayBuffer(shapeBytes);
+      const shapeWords = new Uint32Array(packedShapes);
+      const shapeFloats = new Float32Array(packedShapes);
+      for (let i = 0; i < shapeCount; ++i) {
+        const row = inputShapes[i], base = i * 20;
+        shapeWords[base] = row.body >>> 0;
+        shapeWords[base + 1] = row.geometry >>> 0;
+        shapeWords[base + 2] = row.flags >>> 0;
+        shapeFloats[base + 3] = Math.fround(row.geometryData[0]);
+        shapeFloats.set(row.actorPosition, base + 4);
+        shapeFloats.set(row.actorRotation, base + 8);
+        shapeFloats.set(row.localPosition, base + 12);
+        shapeFloats.set(row.localRotation, base + 16);
+        for (let word = 3; word < 20; ++word) if (!Number.isFinite(shapeFloats[base + word])) throw new TypeError(`shape ${i} contains non-finite float32 data`);
+      }
+      const packedPairs = new Uint32Array(pairBytes / 4);
+      packedPairs.set(indices);
+      const shapeBuffer = device.createBuffer({ size: shapeBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const pairBuffer = device.createBuffer({ size: pairBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const contactBuffer = device.createBuffer({ size: contactBytes, usage: usage.STORAGE | usage.COPY_SRC });
+      const paramsBuffer = device.createBuffer({ size: 16, usage: usage.UNIFORM | usage.COPY_DST });
+      const readback = device.createBuffer({ size: contactBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      try {
+        const result = await withErrorScopes(device, async () => {
+          device.queue.writeBuffer(shapeBuffer, 0, packedShapes);
+          device.queue.writeBuffer(pairBuffer, 0, packedPairs);
+          device.queue.writeBuffer(paramsBuffer, 0, new Uint32Array([shapeCount, pairCount, 0, 0]));
+          if (!sphereNarrowphasePipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m19-sphere-narrowphase", code: SPHERE_NARROWPHASE_WGSL });
+            sphereNarrowphasePipelinePromise = device.createComputePipelineAsync({
+              label: "physx-web-m19-sphere-narrowphase", layout: "auto", compute: { module: shader, entryPoint: "main" },
+            });
+          }
+          const pipeline = await sphereNarrowphasePipelinePromise;
+          const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: shapeBuffer } }, { binding: 1, resource: { buffer: pairBuffer } },
+            { binding: 2, resource: { buffer: contactBuffer } }, { binding: 3, resource: { buffer: paramsBuffer } },
+          ] });
+          const encoder = device.createCommandEncoder({ label: "physx-web-m19-sphere-narrowphase" });
+          const pass = encoder.beginComputePass();
+          pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.dispatchWorkgroups(maximumWorkgroups); pass.end();
+          encoder.copyBufferToBuffer(contactBuffer, 0, readback, 0, contactBytes);
+          device.queue.submit([encoder.finish()]);
+          await device.queue.onSubmittedWorkDone();
+          await readback.mapAsync(mapMode.READ);
+          const words = new Uint32Array(readback.getMappedRange().slice(0));
+          const floats = new Float32Array(words.buffer);
+          const contacts = Array.from({ length: pairCount }, (_, i) => ({
+            bodyA: words[i * 8], bodyB: words[i * 8 + 1], supported: (words[i * 8 + 2] & 1) !== 0,
+            overlap: (words[i * 8 + 2] & 2) !== 0,
+            depenetration: [floats[i * 8 + 4], floats[i * 8 + 5], floats[i * 8 + 6]], penetrationDepth: floats[i * 8 + 7],
+          }));
+          readback.unmap();
+          return { contacts, synchronized: true, pairCount, dispatchWorkgroups: maximumWorkgroups };
+        });
+        if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+        return result;
+      } finally {
+        shapeBuffer.destroy(); pairBuffer.destroy(); contactBuffer.destroy(); paramsBuffer.destroy(); readback.destroy();
+      }
+    },
+    async runDefaultFilter(inputShapes, filterState, candidatePairs) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      if (!Array.isArray(inputShapes) || !Array.isArray(candidatePairs) || !filterState) throw new TypeError("shape, filter-state, and candidate-pair inputs are required");
+      if (filterState.schemaVersion !== 1 || filterState.filterShaderKind !== 1 ||
+          !Array.isArray(filterState.collisionGroupRows) || filterState.collisionGroupRows.length !== 32 ||
+          !Array.isArray(filterState.filterOps) || filterState.filterOps.length !== 3 ||
+          !Array.isArray(filterState.filterConstants) || filterState.filterConstants.length !== 2 ||
+          filterState.filterConstants.some((row) => !Array.isArray(row) || row.length !== 4)) {
+        throw new TypeError("unsupported or malformed PxDefaultSimulationFilterShader state v1");
+      }
+      const shapeIndex = new Map();
+      for (let i = 0; i < inputShapes.length; ++i) {
+        const shape = inputShapes[i];
+        if (!Number.isInteger(shape.body) || shape.body <= 0 || shapeIndex.has(shape.body) ||
+            !Number.isInteger(shape.flags) || ![1, 2].includes(shape.actorType) ||
+            !Array.isArray(shape.simulationFilter) || shape.simulationFilter.length !== 4 ||
+            shape.simulationFilter.some((word) => !Number.isInteger(word) || word < 0 || word > 0xffffffff) ||
+            shape.simulationFilter[0] >= 32) throw new TypeError(`invalid v2 filter-shape row at ${i}`);
+        shapeIndex.set(shape.body, i);
+      }
+      const indices = [];
+      for (const [i, pair] of candidatePairs.entries()) {
+        if (!Array.isArray(pair) || pair.length !== 2 || pair[0] === pair[1] || !shapeIndex.has(pair[0]) || !shapeIndex.has(pair[1])) {
+          throw new TypeError(`invalid filter candidate pair at ${i}`);
+        }
+        indices.push(shapeIndex.get(pair[0]), shapeIndex.get(pair[1]));
+      }
+      if (filterState.filterOps.some((op) => !Number.isInteger(op) || op < 0 || op > 6) ||
+          ![0, 1].includes(filterState.filterBool) ||
+          filterState.collisionGroupRows.some((row) => !Number.isInteger(row) || row < 0 || row > 0xffffffff) ||
+          filterState.filterConstants.flat().some((value) => !Number.isInteger(value) || value < 0 || value > 0xffff) ||
+          ![0, 1, 2].includes(filterState.kinematicKinematicMode) || ![0, 1, 2].includes(filterState.staticKinematicMode)) {
+        throw new TypeError("invalid PhysX default-filter state values");
+      }
+      const shapeCount = inputShapes.length, pairCount = candidatePairs.length;
+      const maximumWorkgroups = Math.max(1, Math.ceil(pairCount / 64));
+      if (maximumWorkgroups > summary.limits.maxComputeWorkgroupsPerDimension) throw new RangeError("filter dispatch exceeds adapter workgroup limit");
+      const shapeBytes = Math.max(32, shapeCount * 32), pairBytes = Math.max(8, pairCount * 8);
+      const resultBytes = Math.max(16, pairCount * 16), policyBytes = 48 * 4;
+      if ([shapeBytes, pairBytes, resultBytes, policyBytes].some((size) => size > summary.limits.maxStorageBufferBindingSize || size > summary.limits.maxBufferSize)) {
+        throw new RangeError("filter buffers exceed adapter storage/buffer limits");
+      }
+      const shapeWords = new Uint32Array(shapeBytes / 4);
+      for (let i = 0; i < shapeCount; ++i) {
+        const shape = inputShapes[i], at = i * 8;
+        shapeWords[at] = shape.body >>> 0; shapeWords[at + 1] = shape.flags >>> 0; shapeWords[at + 2] = shape.actorType >>> 0;
+        shapeWords.set(shape.simulationFilter, at + 3);
+      }
+      const pairWords = new Uint32Array(pairBytes / 4); pairWords.set(indices);
+      const policyWords = new Uint32Array(48);
+      policyWords.set(filterState.collisionGroupRows, 0); policyWords.set(filterState.filterOps, 32);
+      policyWords[35] = filterState.filterBool;
+      policyWords.set(filterState.filterConstants[0], 36); policyWords.set(filterState.filterConstants[1], 40);
+      policyWords[44] = filterState.kinematicKinematicMode; policyWords[45] = filterState.staticKinematicMode;
+      policyWords[46] = filterState.filterShaderKind;
+      const usage = globalThis.GPUBufferUsage, mapMode = globalThis.GPUMapMode;
+      const shapeBuffer = device.createBuffer({ size: shapeBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const pairBuffer = device.createBuffer({ size: pairBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const policyBuffer = device.createBuffer({ size: policyBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const resultBuffer = device.createBuffer({ size: resultBytes, usage: usage.STORAGE | usage.COPY_SRC });
+      const paramsBuffer = device.createBuffer({ size: 16, usage: usage.UNIFORM | usage.COPY_DST });
+      const readback = device.createBuffer({ size: resultBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      try {
+        const result = await withErrorScopes(device, async () => {
+          device.queue.writeBuffer(shapeBuffer, 0, shapeWords); device.queue.writeBuffer(pairBuffer, 0, pairWords);
+          device.queue.writeBuffer(policyBuffer, 0, policyWords);
+          device.queue.writeBuffer(paramsBuffer, 0, new Uint32Array([shapeCount, pairCount, 0, 0]));
+          if (!defaultFilterPipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m19-default-filter", code: DEFAULT_FILTER_WGSL });
+            defaultFilterPipelinePromise = device.createComputePipelineAsync({
+              label: "physx-web-m19-default-filter", layout: "auto", compute: { module: shader, entryPoint: "main" },
+            });
+          }
+          const pipeline = await defaultFilterPipelinePromise;
+          const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: shapeBuffer } }, { binding: 1, resource: { buffer: pairBuffer } },
+            { binding: 2, resource: { buffer: policyBuffer } }, { binding: 3, resource: { buffer: resultBuffer } },
+            { binding: 4, resource: { buffer: paramsBuffer } },
+          ] });
+          const encoder = device.createCommandEncoder({ label: "physx-web-m19-default-filter" });
+          const pass = encoder.beginComputePass(); pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup);
+          pass.dispatchWorkgroups(maximumWorkgroups); pass.end(); encoder.copyBufferToBuffer(resultBuffer, 0, readback, 0, resultBytes);
+          device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone(); await readback.mapAsync(mapMode.READ);
+          const words = new Uint32Array(readback.getMappedRange().slice(0)); readback.unmap();
+          return { classifications: Array.from({ length: pairCount }, (_, i) => ({
+            bodyA: words[i * 4], bodyB: words[i * 4 + 1], classification: words[i * 4 + 2],
+          })), synchronized: true, pairCount, dispatchWorkgroups: maximumWorkgroups };
+        });
+        if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+        return result;
+      } finally {
+        shapeBuffer.destroy(); pairBuffer.destroy(); policyBuffer.destroy(); resultBuffer.destroy(); paramsBuffer.destroy(); readback.destroy();
+      }
+    },
+    async runSceneSphereNarrowphase(inputBounds, inputShapes, filterState, { pairCapacity, contactCapacity } = {}) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      inputBounds = validateBounds(inputBounds);
+      if (!Array.isArray(inputShapes) || !filterState || filterState.schemaVersion !== 1 || filterState.filterShaderKind !== 1) {
+        throw new TypeError("scene shapes and PxDefaultSimulationFilterShader state v1 are required");
+      }
+      const maximumPairs = inputBounds.length * (inputBounds.length - 1) / 2;
+      if (!Number.isSafeInteger(maximumPairs) || maximumPairs > 0xffffffff || inputBounds.length * inputBounds.length > 0xffffffff) {
+        throw new RangeError("scene broadphase exceeds uint32 pair indexing");
+      }
+      const capacity = pairCapacity ?? maximumPairs;
+      if (!Number.isInteger(capacity) || capacity < 0 || capacity > maximumPairs) throw new RangeError("invalid scene pair capacity");
+      const maximumContactRecords = capacity * 4;
+      if (!Number.isSafeInteger(maximumContactRecords) || maximumContactRecords > 0xffffffff) throw new RangeError("scene contact capacity exceeds uint32 indexing");
+      const contactsLimit = contactCapacity ?? maximumContactRecords;
+      if (!Number.isInteger(contactsLimit) || contactsLimit < 0 || contactsLimit > maximumContactRecords) throw new RangeError("invalid scene contact capacity");
+      if (!Array.isArray(filterState.collisionGroupRows) || filterState.collisionGroupRows.length !== 32 ||
+          !Array.isArray(filterState.filterOps) || filterState.filterOps.length !== 3 ||
+          !Array.isArray(filterState.filterConstants) || filterState.filterConstants.length !== 2 ||
+          filterState.filterConstants.some((lanes) => !Array.isArray(lanes) || lanes.length !== 4)) {
+        throw new TypeError("malformed default PhysX filter state");
+      }
+      const shapes = [...inputShapes].sort((a, b) => (a.body >>> 0) - (b.body >>> 0));
+      const shapeIds = new Set();
+      for (const [index, row] of shapes.entries()) {
+        if (!Number.isInteger(row.body) || row.body <= 0 || row.body > 0xffffffff || shapeIds.has(row.body) ||
+            ![row.geometry, row.flags, row.actorType].every(Number.isInteger) || ![1, 2].includes(row.actorType) ||
+            !Array.isArray(row.simFilter) || row.simFilter.length !== 4 || row.simFilter.some((word) => !Number.isInteger(word) || word < 0 || word > 0xffffffff) ||
+            ![row.actorPosition, row.actorRotation, row.localPosition, row.localRotation, row.geometryData].every((values) =>
+              Array.isArray(values) && values.every((value) => Number.isFinite(Math.fround(value))))) {
+          throw new TypeError(`invalid scene shape snapshot row ${index}`);
+        }
+        if (!Number.isFinite(Math.fround(row.contactOffset)) || row.contactOffset < 0 ||
+            !Number.isFinite(Math.fround(row.restOffset)) || row.restOffset > row.contactOffset) {
+          throw new TypeError(`invalid contact/rest offsets in scene shape snapshot row ${index}`);
+        }
+        if (row.simFilter[0] >= 32) throw new TypeError(`invalid PhysX collision group in shape row ${index}`);
+        shapeIds.add(row.body);
+      }
+      for (const bound of inputBounds) if (!shapeIds.has(bound.id)) throw new TypeError(`broadphase body ${bound.id} has no matching shape record`);
+      if (filterState.filterOps.some((op) => !Number.isInteger(op) || op < 0 || op > 6) ||
+          ![0, 1].includes(filterState.filterBool) ||
+          filterState.collisionGroupRows.some((word) => !Number.isInteger(word) || word < 0 || word > 0xffffffff) ||
+          filterState.filterConstants.flat().some((word) => !Number.isInteger(word) || word < 0 || word > 0xffff) ||
+          ![0, 1, 2].includes(filterState.kinematicKinematicMode) || ![0, 1, 2].includes(filterState.staticKinematicMode)) {
+        throw new TypeError("invalid PhysX default filter state values");
+      }
+      const limits = summary.limits, workgroupsBroadphase = Math.max(1, Math.ceil(inputBounds.length ** 2 / 64));
+      const workgroupsNarrowphase = Math.max(1, Math.ceil(capacity / 64));
+      if (workgroupsBroadphase > limits.maxComputeWorkgroupsPerDimension || workgroupsNarrowphase > limits.maxComputeWorkgroupsPerDimension) {
+        throw new RangeError("scene broadphase/narrowphase dispatch exceeds adapter workgroup limit");
+      }
+      const boundBytes = Math.max(32, inputBounds.length * 32), shapeBytes = Math.max(124, shapes.length * 124);
+      const pairBytes = Math.max(8, capacity * 8), stateBytes = 16, policyBytes = 48 * 4;
+      const pairOutputBytes = Math.max(32, capacity * 32), contactBytes = Math.max(40, contactsLimit * 40);
+      if ([boundBytes, shapeBytes, pairBytes, stateBytes, policyBytes, pairOutputBytes, contactBytes].some((size) =>
+        size > limits.maxStorageBufferBindingSize || size > limits.maxBufferSize)) {
+        throw new RangeError("scene M18/M19 pair/contact buffers exceed adapter storage/buffer limits");
+      }
+      const packedBounds = new ArrayBuffer(boundBytes), boundView = new DataView(packedBounds);
+      const contactOffsets = new Map(shapes.map((row) => [row.body >>> 0, Math.fround(row.contactOffset)]));
+      inputBounds.forEach((item, i) => {
+        const offset = i * 32, margin = contactOffsets.get(item.id) ?? 0;
+        boundView.setUint32(offset, item.id, true); boundView.setUint32(offset + 4, item.flags, true);
+        for (const [axis, key] of ["minX", "minY", "minZ"].entries()) {
+          const value = Math.fround(item[key] - margin);
+          if (!Number.isFinite(value)) throw new TypeError(`M19 contact-offset AABB underflow for body ${item.id}`);
+          boundView.setFloat32(offset + 8 + axis * 4, value, true);
+        }
+        for (const [axis, key] of ["maxX", "maxY", "maxZ"].entries()) {
+          const value = Math.fround(item[key] + margin);
+          if (!Number.isFinite(value)) throw new TypeError(`M19 contact-offset AABB overflow for body ${item.id}`);
+          boundView.setFloat32(offset + 20 + axis * 4, value, true);
+        }
+      });
+      const packedShapes = new ArrayBuffer(shapeBytes), shapeWords = new Uint32Array(packedShapes), shapeFloats = new Float32Array(packedShapes);
+      shapes.forEach((row, i) => {
+        const at = i * 31;
+        shapeWords[at] = row.body >>> 0; shapeWords[at + 1] = row.geometry >>> 0; shapeWords[at + 2] = row.flags >>> 0;
+        shapeFloats[at + 3] = Math.fround(row.geometryData[0]); shapeFloats.set(row.actorPosition, at + 4);
+        shapeFloats.set(row.actorRotation, at + 8); shapeFloats.set(row.localPosition, at + 12); shapeFloats.set(row.localRotation, at + 16);
+        shapeWords[at + 20] = row.actorType >>> 0; shapeWords.set(row.simFilter, at + 21);
+        if (row.geometry === 3) shapeFloats.set(row.geometryData.slice(1, 3), at + 25);
+        else shapeFloats.set(row.geometryData.slice(1, 4), at + 25);
+        if (!Number.isFinite(Math.fround(row.contactOffset)) || row.contactOffset < 0 ||
+            !Number.isFinite(Math.fround(row.restOffset)) || row.restOffset > row.contactOffset) {
+          throw new TypeError(`shape row ${i} contains invalid PhysX contact/rest offsets`);
+        }
+        shapeFloats[at + 28] = Math.fround(row.contactOffset);
+        shapeFloats[at + 29] = Math.fround(row.restOffset);
+        const materialIndex = row.materialIndex ?? row.material ?? 0;
+        if (!Number.isInteger(materialIndex) || materialIndex < 0 || materialIndex > 0xffffffff) throw new TypeError(`shape row ${i} has invalid materialIndex`);
+        shapeWords[at + 30] = materialIndex >>> 0;
+        for (let word = 3; word < 20; ++word) if (!Number.isFinite(shapeFloats[at + word])) throw new TypeError(`shape row ${i} contains non-finite float32`);
+      });
+      const policyWords = new Uint32Array(48); policyWords.set(filterState.collisionGroupRows, 0);
+      policyWords.set(filterState.filterOps, 32); policyWords[35] = filterState.filterBool;
+      policyWords.set(filterState.filterConstants[0], 36); policyWords.set(filterState.filterConstants[1], 40);
+      policyWords[44] = filterState.kinematicKinematicMode; policyWords[45] = filterState.staticKinematicMode;
+      policyWords[46] = filterState.filterShaderKind;
+      const usage = globalThis.GPUBufferUsage, mapMode = globalThis.GPUMapMode;
+      const boundsBuffer = device.createBuffer({ size: boundBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const shapeBuffer = device.createBuffer({ size: shapeBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const pairBuffer = device.createBuffer({ size: pairBytes, usage: usage.STORAGE | usage.COPY_SRC });
+      const stateBuffer = device.createBuffer({ size: stateBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const policyBuffer = device.createBuffer({ size: policyBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const pairOutputBuffer = device.createBuffer({ size: pairOutputBytes, usage: usage.STORAGE | usage.COPY_SRC });
+      const contactBuffer = device.createBuffer({ size: contactBytes, usage: usage.STORAGE | usage.COPY_SRC });
+      const broadphaseParams = device.createBuffer({ size: 16, usage: usage.UNIFORM | usage.COPY_DST });
+      const narrowphaseParams = device.createBuffer({ size: 16, usage: usage.UNIFORM | usage.COPY_DST });
+      const pairReadback = device.createBuffer({ size: pairOutputBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      const contactReadback = device.createBuffer({ size: contactBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      const stateReadback = device.createBuffer({ size: stateBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      try {
+        const result = await withErrorScopes(device, async () => {
+          device.queue.writeBuffer(boundsBuffer, 0, packedBounds); device.queue.writeBuffer(shapeBuffer, 0, packedShapes);
+          device.queue.writeBuffer(stateBuffer, 0, new Uint32Array([0, 0, 0, 0])); device.queue.writeBuffer(policyBuffer, 0, policyWords);
+          device.queue.writeBuffer(broadphaseParams, 0, new Uint32Array([inputBounds.length, capacity, 0, 0]));
+          device.queue.writeBuffer(narrowphaseParams, 0, new Uint32Array([shapes.length, capacity, contactsLimit, 0]));
+          if (!broadphasePipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m18-aabb-pairwise", code: BROADPHASE_WGSL });
+            broadphasePipelinePromise = device.createComputePipelineAsync({ label: "physx-web-m18-aabb-pairwise", layout: "auto", compute: { module: shader, entryPoint: "main" } });
+          }
+          if (!sceneSphereContactPipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m19-pair-contact-records", code: SCENE_SPHERE_CONTACT_WGSL });
+            sceneSphereContactPipelinePromise = device.createComputePipelineAsync({ label: "physx-web-m19-pair-contact-records", layout: "auto", compute: { module: shader, entryPoint: "main" } });
+          }
+          const [bp, m19] = await Promise.all([broadphasePipelinePromise, sceneSphereContactPipelinePromise]);
+          const bpBind = device.createBindGroup({ layout: bp.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: boundsBuffer } }, { binding: 1, resource: { buffer: pairBuffer } },
+            { binding: 2, resource: { buffer: stateBuffer } }, { binding: 3, resource: { buffer: broadphaseParams } },
+          ] });
+          const m19Bind = device.createBindGroup({ layout: m19.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: shapeBuffer } }, { binding: 1, resource: { buffer: pairBuffer } },
+            { binding: 2, resource: { buffer: policyBuffer } }, { binding: 3, resource: { buffer: stateBuffer } },
+            { binding: 4, resource: { buffer: pairOutputBuffer } }, { binding: 5, resource: { buffer: narrowphaseParams } },
+            { binding: 6, resource: { buffer: contactBuffer } },
+          ] });
+          const encoder = device.createCommandEncoder({ label: "physx-web-m18-m19-scene-pipeline" });
+          let pass = encoder.beginComputePass(); pass.setPipeline(bp); pass.setBindGroup(0, bpBind); pass.dispatchWorkgroups(workgroupsBroadphase); pass.end();
+          pass = encoder.beginComputePass(); pass.setPipeline(m19); pass.setBindGroup(0, m19Bind); pass.dispatchWorkgroups(workgroupsNarrowphase); pass.end();
+          encoder.copyBufferToBuffer(pairOutputBuffer, 0, pairReadback, 0, pairOutputBytes);
+          encoder.copyBufferToBuffer(contactBuffer, 0, contactReadback, 0, contactBytes);
+          encoder.copyBufferToBuffer(stateBuffer, 0, stateReadback, 0, stateBytes);
+          device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
+          await Promise.all([pairReadback.mapAsync(mapMode.READ), contactReadback.mapAsync(mapMode.READ), stateReadback.mapAsync(mapMode.READ)]);
+          const state = new Uint32Array(stateReadback.getMappedRange().slice(0));
+          const count = Math.min(state[0], capacity), pairWords = new Uint32Array(pairReadback.getMappedRange().slice(0, count * 32));
+          const pairRecords = Array.from({ length: count }, (_, i) => ({
+            bodyA: pairWords[i * 8], bodyB: pairWords[i * 8 + 1], classification: pairWords[i * 8 + 2],
+            flags: pairWords[i * 8 + 3], supported: (pairWords[i * 8 + 3] & 1) !== 0, overlap: (pairWords[i * 8 + 3] & 2) !== 0,
+            contactStart: pairWords[i * 8 + 4], contactCount: pairWords[i * 8 + 5], materialA: pairWords[i * 8 + 6], materialB: pairWords[i * 8 + 7],
+          }));
+          const contactWords = new Uint32Array(contactReadback.getMappedRange().slice(0, contactsLimit * 40));
+          const contactFloats = new Float32Array(contactWords.buffer);
+          const contacts = Array.from({ length: contactsLimit }, (_, i) => ({
+            position: [contactFloats[i * 10], contactFloats[i * 10 + 1], contactFloats[i * 10 + 2]],
+            normal: [contactFloats[i * 10 + 3], contactFloats[i * 10 + 4], contactFloats[i * 10 + 5]],
+            geometricSeparation: contactFloats[i * 10 + 6], targetSeparation: contactFloats[i * 10 + 7],
+            flags: contactWords[i * 10 + 8], positionValid: (contactWords[i * 10 + 8] & 1) !== 0,
+          }));
+          pairReadback.unmap(); contactReadback.unmap(); stateReadback.unmap();
+          if (pairRecords.some((row) => row.classification === 3)) throw new Error("M18 pair ID did not resolve in the v2 shape snapshot");
+          return { pairRecords, contacts, recordSchemaVersion: 2, pairRecordBytes: 32, contactRecordBytes: 40,
+            candidatePairCount: state[0], pairOverflow: state[1] !== 0, contactOverflow: state[2] !== 0,
+            overflow: state[1] !== 0 || state[2] !== 0, capacity, contactCapacity: contactsLimit, synchronized: true,
+            broadphaseWorkgroups: workgroupsBroadphase, m19Workgroups: workgroupsNarrowphase,
+            pairResidency: "M18 GPU pair buffer consumed directly by M19; readback only after final records" };
+        });
+        if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+        return result;
+      } finally {
+        boundsBuffer.destroy(); shapeBuffer.destroy(); pairBuffer.destroy(); stateBuffer.destroy(); policyBuffer.destroy(); pairOutputBuffer.destroy(); contactBuffer.destroy();
+        broadphaseParams.destroy(); narrowphaseParams.destroy(); pairReadback.destroy(); contactReadback.destroy(); stateReadback.destroy();
+      }
+    },
+    async destroy() {
+      device.destroy();
+      return await loss;
+    },
+  };
+}

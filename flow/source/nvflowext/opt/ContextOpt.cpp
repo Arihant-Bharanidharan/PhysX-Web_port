@@ -30,6 +30,12 @@
 #include "NvFlowArray.h"
 #include "NvFlowString.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 //#define DEBUG_LOG_PRINT
 
 #ifdef DEBUG_LOG_PRINT
@@ -62,6 +68,69 @@ void debugLogPrint(NvFlowLogLevel level, const char* format, ...)
 
 namespace
 {
+    static bool flowOracleDiagnosticsEnabled()
+    {
+#if defined(_WIN32)
+        size_t valueLength = 0u;
+        char value[8] = {};
+        return getenv_s(&valueLength, value, sizeof(value), "FLOW_ORACLE_DIAGNOSTICS") == 0 && value[0] == '1';
+#else
+        const char* value = getenv("FLOW_ORACLE_DIAGNOSTICS");
+        return value && value[0] == '1';
+#endif
+    }
+
+    static void flowOraclePipelineMark(const char* step, NvFlowUint commandIdx, const NvFlowComputePipelineDesc* desc)
+    {
+        if (!flowOracleDiagnosticsEnabled()) return;
+        fprintf(stderr, "[CONTEXT_OPT_PIPELINE] step=%s command=%u bytecode_bytes=%llu bindings=%u bytecode=%p\n",
+            step, commandIdx, (unsigned long long)(desc ? desc->bytecode.sizeInBytes : 0u), desc ? desc->numBindingDescs : 0u,
+            desc ? desc->bytecode.data : nullptr);
+        fflush(stderr);
+    }
+
+    static void flowOraclePipelineScheduleMark(NvFlowUint commandIdx, const NvFlowComputePipelineDesc* desc, const void* caller)
+    {
+        if (!flowOracleDiagnosticsEnabled()) return;
+        NvFlowUint64 instructionCount = 0u;
+        NvFlowUint64 badWordOffset = ~0llu;
+        NvFlowBool32 validSpirv = NV_FLOW_FALSE;
+        NvFlowUint magic = 0u;
+        NvFlowUint version = 0u;
+        NvFlowUint bound = 0u;
+        NvFlowUint schema = 0u;
+        if (desc && desc->bytecode.data && desc->bytecode.sizeInBytes >= 20u && (desc->bytecode.sizeInBytes % 4u) == 0u)
+        {
+            const auto words = (const NvFlowUint*)desc->bytecode.data;
+            const NvFlowUint64 wordCount = desc->bytecode.sizeInBytes / sizeof(NvFlowUint);
+            magic = words[0];
+            version = words[1];
+            bound = words[3];
+            schema = words[4];
+            if (magic == 0x07230203u)
+            {
+                NvFlowUint64 wordIdx = 5u;
+                validSpirv = NV_FLOW_TRUE;
+                while (wordIdx < wordCount)
+                {
+                    const NvFlowUint instructionWordCount = words[wordIdx] >> 16u;
+                    if (instructionWordCount == 0u || instructionWordCount > (wordCount - wordIdx))
+                    {
+                        validSpirv = NV_FLOW_FALSE;
+                        badWordOffset = wordIdx;
+                        break;
+                    }
+                    instructionCount++;
+                    wordIdx += instructionWordCount;
+                }
+            }
+        }
+        fprintf(stderr, "[PIPELINE_SCHEDULE] command=%u bytecode_bytes=%llu bindings=%u caller=%p spirv_valid=%u magic=0x%08x version=0x%08x bound=%u schema=%u instructions=%llu bad_word=%llu\n",
+            commandIdx, (unsigned long long)(desc ? desc->bytecode.sizeInBytes : 0u), desc ? desc->numBindingDescs : 0u, caller,
+            validSpirv, magic, version, bound, schema, (unsigned long long)instructionCount, (unsigned long long)badWordOffset);
+        fflush(stderr);
+    }
+
     struct BufferBackend
     {
         NvFlowBool32 isActive = NV_FLOW_FALSE;
@@ -1629,6 +1698,13 @@ namespace
     NvFlowComputePipeline* createComputePipeline(NvFlowContext* context, const NvFlowComputePipelineDesc* desc)
     {
         auto ctx = context_cast(context);
+#if defined(_MSC_VER)
+        const void* flowOracleCallerAddress = _ReturnAddress();
+#elif defined(__GNUC__)
+        const void* flowOracleCallerAddress = __builtin_return_address(0);
+#else
+        const void* flowOracleCallerAddress = nullptr;
+#endif
 
         struct CreateComputePipelineParams
         {
@@ -1649,8 +1725,11 @@ namespace
         auto execute = [](ContextOpt* ctx, NvFlowUint commandIdx, void* cmdIn)
         {
             auto cmd = (CreateComputePipelineParams*)cmdIn;
+            flowOraclePipelineMark("backend_create_begin", commandIdx, &cmd->desc);
             cmd->computePipeline->backend = getComputePipelineBackend(ctx, &cmd->desc);
+            flowOraclePipelineMark("backend_create_end", commandIdx, &cmd->desc);
         };
+        flowOraclePipelineScheduleMark((NvFlowUint)ctx->commands.size, &cmd->desc, flowOracleCallerAddress);
         ctx->commands.pushBack(Command{"createComputePipeline", cmd, execute });
 
         return cast(cmd->computePipeline);

@@ -13,6 +13,9 @@
 #include "GuGJKUtil.h"
 #include "foundation/PxUtilities.h"
 #include "GuGJKType.h"
+#if defined(PXW_M19_PCM_TRACE)
+#include <cstdio>
+#endif
 
 #define	GJK_VALIDATE 0
 
@@ -152,6 +155,17 @@ namespace Gu
 
 			//run simplex solver to determine whether the point is closest enough so that gjk can terminate
 			closest = GJKCPairDoSimplex(Q, A, B, aInd, bInd, support, size);
+		#if defined(PXW_M19_PCM_TRACE)
+			if(size >= 3)
+			{
+				std::printf("M19GJK|simplex|size=%u\n", unsigned(size));
+				for(PxU32 qi = 0; qi < size; ++qi)
+				{
+					PxReal mx=0.0f,my=0.0f,mz=0.0f; FStore(V3GetX(Q[qi]), &mx); FStore(V3GetY(Q[qi]), &my); FStore(V3GetZ(Q[qi]), &mz);
+					std::printf("M19GJK|m%u=(%.9g,%.9g,%.9g)\n", unsigned(qi), double(mx), double(my), double(mz));
+				}
+			}
+		#endif
 			dist = V3Length(closest);
 			//sDist = V3Dot(closest, closest);
 			v = V3ScaleInv(closest, dist);

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PhysX-Web M18 Broadphase Validation</title>
+    <style>
+      body { margin: 0; padding: 2rem; background: #111820; color: #e7edf2; font: 15px/1.55 ui-monospace, monospace; }
+      h1 { font: 600 1.25rem system-ui, sans-serif; }
+      pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 1.25rem; border: 1px solid #354351; border-radius: 8px; background: #0a1016; }
+      .note { max-width: 80ch; color: #a9bac8; font: 14px/1.6 system-ui, sans-serif; }
+    </style>
+  </head>
+  <body>
+    <h1>PhysX-Web M18 — WebGPU broadphase differential validation</h1>
+    <p class="note">This diagnostic extracts actor world AABBs from a real PhysX WASM scene, compares WebGPU pair output with an inclusive-overlap CPU reference, and runs canonical, overflow, adversarial, and seeded random scenes.</p>
+    <pre id="output">M18_STARTING</pre>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

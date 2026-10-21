@@ -70,7 +70,14 @@ int init(App* ptr)
     // initialize graphics
     {
         NvFlowSwapchainDesc swapchainDesc = {};
-        editorGlfw_getSwapchainDesc(ptr, &swapchainDesc);
+        // A headless device has no GLFW window or loaded function table.
+        // Leave the swapchain descriptor empty and let the CPU/Vulkan device
+        // create only its context; querying the GLFW window here dereferences
+        // a null loader callback.
+        if (!ptr->headless)
+        {
+            editorGlfw_getSwapchainDesc(ptr, &swapchainDesc);
+        }
 
         editorCompute_init(&ptr->compute, &swapchainDesc, ptr->headless);
 
@@ -397,6 +404,11 @@ int main(int argc, char** argv)
     {
         if (strcmp(argv[argIdx], "--headless") == 0)
         {
+            // Keep the application and compute backends in sync.  The
+            // previous code only set compute.headless, while init/update
+            // gate GLFW and rendering on App::headless; release builds then
+            // attempted GLFW initialization even for a headless smoke.
+            app.headless = NV_FLOW_TRUE;
             app.compute.headless = NV_FLOW_TRUE;
         }
         else if (strcmp(argv[argIdx], "--vulkan") == 0)

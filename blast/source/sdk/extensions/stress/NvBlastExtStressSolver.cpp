@@ -26,6 +26,7 @@
 
 
 #include "NvBlastExtStressSolver.h"
+#include <limits>
 #include "NvBlast.h"
 #include "NvBlastGlobals.h"
 #include "NvBlastArray.h"

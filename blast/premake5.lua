@@ -157,7 +157,12 @@ workspace (workspace_name)
     exceptionhandling "On"
     rtti "Off"
     staticruntime "Off"
-    flags { "FatalCompileWarnings", "MultiProcessorCompile", "NoPCH", "UndefinedIdentifiers", "NoIncrementalLink" }
+    local compileFlags = { "MultiProcessorCompile", "NoPCH", "UndefinedIdentifiers", "NoIncrementalLink" }
+    -- Host-only compatibility escape hatch for legacy GCC diagnostics. Keep fatal warnings as the default.
+    if os.getenv("BLAST_NO_FATAL_WARNINGS") ~= "1" then
+        table.insert(compileFlags, 1, "FatalCompileWarnings")
+    end
+    flags (compileFlags)
     cppdialect "C++14"
     includedirs { "include" }
 

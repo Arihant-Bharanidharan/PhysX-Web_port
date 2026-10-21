@@ -1,0 +1,104 @@
+MSBuild version 17.14.60+43b635718 for .NET Framework
+
+  NvFlowPreprocessor.cpp
+  NvFlowString.cpp
+  NvFlowShaderCompiler.cpp
+  ShaderPreprocessor.cpp
+  ShaderPreprocessorHeaderGen.cpp
+  SlangCompiler.cpp
+  Generating Code...
+  nvflowshadercompiler.vcxproj -> D:\physx-web\flow\_build\windows-x86_64\release\nvflowshadercompiler.exe
+  NvFlowPreprocessor.cpp
+  NvFlowString.cpp
+  NvFlowProcess.cpp
+  NvFlowShaderTool.cpp
+  Generating Code...
+  nvflowshadertool.vcxproj -> D:\physx-web\flow\_build\windows-x86_64\release\nvflowshadertool.exe
+  NvFlowPreprocessor.cpp
+  NvFlowString.cpp
+  Advection.cpp
+  NvFlow.cpp
+  OpGraph.cpp
+  OpRuntime.cpp
+  Pressure.cpp
+  Sparse.cpp
+  SparseNanoVdbExport.cpp
+  Summary.cpp
+  Vorticity.cpp
+  Generating Code...
+     Creating library ..\..\..\_build\windows-x86_64\release\nvflow.lib and object ..\..\..\_build\windows-x86_64\release\nvflow.exp
+  nvflow.vcxproj -> D:\physx-web\flow\_build\windows-x86_64\release\nvflow.dll
+  NvFlowPreprocessor.cpp
+  NvFlowString.cpp
+  Advection.cpp
+  NvFlow.cpp
+  OpGraph.cpp
+  OpRuntime.cpp
+  Pressure.cpp
+  Sparse.cpp
+  SparseNanoVdbExport.cpp
+  Summary.cpp
+  Vorticity.cpp
+  Generating Code...
+     Creating library ..\..\..\_build\windows-x86_64\release\nvflow_rtx.lib and object ..\..\..\_build\windows-x86_64\release\nvflow_rtx.exp
+  nvflow_rtx.vcxproj -> D:\physx-web\flow\_build\windows-x86_64\release\nvflow_rtx.dll
+  nvflowext.vcxproj -> D:\physx-web\flow\_build\windows-x86_64\release\nvflowext.dll
+  imgui.cpp
+  imgui_demo.cpp
+  imgui_draw.cpp
+  imgui_widgets.cpp
+  NvFlowPreprocessor.cpp
+  NvFlowString.cpp
+  Camera.cpp
+  EditorCompute.cpp
+  EditorFlow.cpp
+  EditorFlowStages.cpp
+  EditorGlfw.cpp
+  EditorImgui.cpp
+  FrameCapture.cpp
+  ImguiRenderer.cpp
+  NvFlowEditor.cpp
+  ShapeRenderer.cpp
+  StandaloneTest.cpp
+  Test.cpp
+  Generating Code...
+  TestC.c
+     Creating library ..\..\..\_build\windows-x86_64\release\nvfloweditor.lib and object ..\..\..\_build\windows-x86_64\release\nvfloweditor.exp
+  nvfloweditor.vcxproj -> D:\physx-web\flow\_build\windows-x86_64\release\nvfloweditor.exe
+  NvFlowPreprocessor.cpp
+  NvFlowString.cpp
+  DebugVolume.cpp
+  EllipsoidRaster.cpp
+  EmitterBox.cpp
+  EmitterMesh.cpp
+  EmitterNanoVdb.cpp
+  EmitterPoint.cpp
+  EmitterSphere.cpp
+  EmitterTexture.cpp
+  Grid.cpp
+  GridOpt.cpp
+  GridParams.cpp
+  NvFlowExt.cpp
+  RadixSort.cpp
+  RayMarch.cpp
+  Shadow.cpp
+  ThreadPool.cpp
+  BufferCPU.cpp
+  ComputePipelineCPU.cpp
+  Generating Code...
+  Compiling...
+  ContextCPU.cpp
+  DeviceCPU.cpp
+  NvFlowDeviceCPU.cpp
+  TextureCPU.cpp
+  ContextOpt.cpp
+  BufferVulkan.cpp
+  ComputePipelineVulkan.cpp
+  ContextVulkan.cpp
+  DeviceUtilsVulkan.cpp
+  DeviceVulkan.cpp
+  NvFlowDeviceVulkan.cpp
+  TextureVulkan.cpp
+  Generating Code...
+     Creating library ..\..\..\_build\windows-x86_64\release\nvflowext_rtx.lib and object ..\..\..\_build\windows-x86_64\release\nvflowext_rtx.exp
+  nvflowext_rtx.vcxproj -> D:\physx-web\flow\_build\windows-x86_64\release\nvflowext_rtx.dll
