@@ -15,6 +15,16 @@
 #if defined(PXW_M19_PCM_TRACE)
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
+#endif
+
+// Compile-time check for which V3Dot variant is compiled in
+#if defined(PXW_M19_PCM_TRACE)
+#if defined(__SSE4_2__)
+#pragma message("M19PCM|V3Dot_variant=SSE42_dp_ps")
+#else
+#pragma message("M19PCM|V3Dot_variant=SSE_shuffle_add")
+#endif
 #endif
 
 using namespace physx;
@@ -318,45 +328,218 @@ static void generateEE(const Vec3VArg p, const Vec3VArg q, const Vec3VArg normal
 	const FloatV zero = FZero();
 	const FloatV expandedRatio = FLoad(0.005f);
 	const Vec3V ab = V3Sub(b, a);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxVec3 abStore; V3StoreU(ab, abStore);
+		std::fprintf(stderr, "M19PCM|generateEE|ab_x=0x%08X|ab_y=0x%08X|ab_z=0x%08X|ab_x_dec=%.9g|ab_y_dec=%.9g|ab_z_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&abStore.x), *reinterpret_cast<const PxU32*>(&abStore.y), *reinterpret_cast<const PxU32*>(&abStore.z),
+			double(abStore.x), double(abStore.y), double(abStore.z));
+	}
+#endif
 	const Vec3V n = V3Cross(ab, normal);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxVec3 nStore; V3StoreU(n, nStore);
+		std::fprintf(stderr, "M19PCM|generateEE|n_x=0x%08X|n_y=0x%08X|n_z=0x%08X|n_x_dec=%.9g|n_y_dec=%.9g|n_z_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&nStore.x), *reinterpret_cast<const PxU32*>(&nStore.y), *reinterpret_cast<const PxU32*>(&nStore.z),
+			double(nStore.x), double(nStore.y), double(nStore.z));
+	}
+#endif
 	const FloatV d = V3Dot(n, a);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxReal dStore; FStore(d, &dStore);
+		std::fprintf(stderr, "M19PCM|generateEE|d=0x%08X|d_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&dStore), double(dStore));
+	}
+#endif
 	const FloatV np = V3Dot(n, p);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxReal npStore; FStore(np, &npStore);
+		std::fprintf(stderr, "M19PCM|generateEE|np=0x%08X|np_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&npStore), double(npStore));
+	}
+#endif
 	const FloatV nq = V3Dot(n,q);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxReal nqStore; FStore(nq, &nqStore);
+		std::fprintf(stderr, "M19PCM|generateEE|nq=0x%08X|nq_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&nqStore), double(nqStore));
+	}
+#endif
 	const FloatV signP = FSub(np, d);
 	const FloatV signQ = FSub(nq, d);
 	const FloatV temp = FMul(signP, signQ);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxReal tempStore; FStore(temp, &tempStore);
+		std::fprintf(stderr, "M19PCM|generateEE|temp=0x%08X|temp_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&tempStore), double(tempStore));
+	}
+#endif
 	if(FAllGrtr(temp, zero)) return;//If both points in the same side as the plane, no intersect points
 		
 	// if colliding edge (p3,p4) and plane are parallel return no collision
 	const Vec3V pq = V3Sub(q, p);
 	const FloatV npq = V3Dot(n, pq); 
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxReal npqStore; FStore(npq, &npqStore);
+		std::fprintf(stderr, "M19PCM|generateEE|npq=0x%08X|npq_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&npqStore), double(npqStore));
+	}
+#endif
 	if(FAllEq(npq, zero))	return;
 
 	//calculate the intersect point in the segment pq with plane n(x - a).
 	const FloatV segTValue = FDiv(FSub(d, np), npq);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxReal segTValueStore; FStore(segTValue, &segTValueStore);
+		std::fprintf(stderr, "M19PCM|generateEE|segTValue=0x%08X|segTValue_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&segTValueStore), double(segTValueStore));
+	}
+#endif
 	const Vec3V localPointA = V3ScaleAdd(pq, segTValue, p);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxVec3 lpaStore; V3StoreU(localPointA, lpaStore);
+		std::fprintf(stderr, "M19PCM|generateEE|localPointA_x=0x%08X|localPointA_y=0x%08X|localPointA_z=0x%08X|localPointA_x_dec=%.9g|localPointA_y_dec=%.9g|localPointA_z_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&lpaStore.x), *reinterpret_cast<const PxU32*>(&lpaStore.y), *reinterpret_cast<const PxU32*>(&lpaStore.z),
+			double(lpaStore.x), double(lpaStore.y), double(lpaStore.z));
+	}
+#endif
 
 	//ML: ab, localPointA and normal is in the same plane, so that we can do 2D segment segment intersection
 	//calculate a normal perpendicular to ray localPointA + normal*t, then do 2D segment segment intersection
 	const Vec3V perNormal = V3Cross(normal, pq);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxVec3 pnStore; V3StoreU(perNormal, pnStore);
+		std::fprintf(stderr, "M19PCM|generateEE|perNormal_x=0x%08X|perNormal_y=0x%08X|perNormal_z=0x%08X|perNormal_x_dec=%.9g|perNormal_y_dec=%.9g|perNormal_z_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&pnStore.x), *reinterpret_cast<const PxU32*>(&pnStore.y), *reinterpret_cast<const PxU32*>(&pnStore.z),
+			double(pnStore.x), double(pnStore.y), double(pnStore.z));
+	}
+#endif
 	const Vec3V ap = V3Sub(localPointA, a);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxVec3 apStore; V3StoreU(ap, apStore);
+		std::fprintf(stderr, "M19PCM|generateEE|ap_x=0x%08X|ap_y=0x%08X|ap_z=0x%08X|ap_x_dec=%.9g|ap_y_dec=%.9g|ap_z_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&apStore.x), *reinterpret_cast<const PxU32*>(&apStore.y), *reinterpret_cast<const PxU32*>(&apStore.z),
+			double(apStore.x), double(apStore.y), double(apStore.z));
+	}
+#endif
 	const FloatV nom = V3Dot(perNormal, ap);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxReal nomStore; FStore(nom, &nomStore);
+		std::fprintf(stderr, "M19PCM|generateEE|nom=0x%08X|nom_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&nomStore), double(nomStore));
+	}
+#endif
 	const FloatV denom = V3Dot(perNormal, ab);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxReal denomStore; FStore(denom, &denomStore);
+		std::fprintf(stderr, "M19PCM|generateEE|denom=0x%08X|denom_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&denomStore), double(denomStore));
+	}
+#endif
 
 	const FloatV tValue = FDiv(nom, denom);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxReal tValueStore; FStore(tValue, &tValueStore);
+		std::fprintf(stderr, "M19PCM|generateEE|tValue=0x%08X|tValue_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&tValueStore), double(tValueStore));
+	}
+#endif
 
 	const FloatV max = FAdd(FOne(), expandedRatio);
 	const FloatV min = FSub(zero, expandedRatio);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxU32 bandTestMask1 = FAllGrtr(tValue, max);
+		PxU32 bandTestMask2 = FAllGrtr(min, tValue);
+		PxU32 bandTestMask = bandTestMask1 | bandTestMask2;
+		bool bandTestResult = (bandTestMask != 0);
+		std::fprintf(stderr, "M19PCM|generateEE|bandTest=%s|bandTest_mask=0x%08X\n",
+			bandTestResult ? "true" : "false", bandTestMask);
+	}
+#endif
 	if(FAllGrtr(tValue, max) || FAllGrtr(min, tValue))
 		return;
 
 	const Vec3V v = V3NegScaleSub(ab, tValue, ap);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxVec3 vStore; V3StoreU(v, vStore);
+		std::fprintf(stderr, "M19PCM|generateEE|v_x=0x%08X|v_y=0x%08X|v_z=0x%08X|v_x_dec=%.9g|v_y_dec=%.9g|v_z_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&vStore.x), *reinterpret_cast<const PxU32*>(&vStore.y), *reinterpret_cast<const PxU32*>(&vStore.z),
+			double(vStore.x), double(vStore.y), double(vStore.z));
+	}
+#endif
 	const FloatV signedDist = V3Dot(v, normal);
+#if defined(PXW_M19_PCM_TRACE)
+	if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+	{
+		PxReal signedDistStore; FStore(signedDist, &signedDistStore);
+		std::fprintf(stderr, "M19PCM|generateEE|signedDist=0x%08X|signedDist_dec=%.9g\n",
+			*reinterpret_cast<const PxU32*>(&signedDistStore), double(signedDistStore));
+	}
+#endif
 	if(FAllGrtrOrEq(inflatedRadius, signedDist))
 	{
+#if defined(PXW_M19_PCM_TRACE)
+		if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+		{
+			std::fprintf(stderr, "M19PCM|generateEE|inflatedRadiusTest=true\n");
+		}
+#endif
 		const Vec3V localPointB = V3Sub(localPointA, v);
-		manifoldContacts[numContacts].mLocalPointA = aToB.transformInv(localPointA);
-		manifoldContacts[numContacts].mLocalPointB = localPointB;
+		const Vec3V witnessA = aToB.transformInv(localPointA);
+		const Vec3V witnessB = localPointB;
+#if defined(PXW_M19_PCM_TRACE)
+		if(activeM19TraceFixture() && std::strcmp(activeM19TraceFixture(), "corpus-08-corner-capsule-box") == 0)
+		{
+			PxVec3 waStore; V3StoreU(witnessA, waStore);
+			PxVec3 wbStore; V3StoreU(witnessB, wbStore);
+			PxVec3 nStore; V3StoreU(normal, nStore);
+			PxReal sdStore; FStore(signedDist, &sdStore);
+			std::fprintf(stderr, "M19PCM|generateEE|witnessA_x=0x%08X|witnessA_y=0x%08X|witnessA_z=0x%08X|witnessA_x_dec=%.9g|witnessA_y_dec=%.9g|witnessA_z_dec=%.9g\n",
+				*reinterpret_cast<const PxU32*>(&waStore.x), *reinterpret_cast<const PxU32*>(&waStore.y), *reinterpret_cast<const PxU32*>(&waStore.z),
+				double(waStore.x), double(waStore.y), double(waStore.z));
+			std::fprintf(stderr, "M19PCM|generateEE|witnessB_x=0x%08X|witnessB_y=0x%08X|witnessB_z=0x%08X|witnessB_x_dec=%.9g|witnessB_y_dec=%.9g|witnessB_z_dec=%.9g\n",
+				*reinterpret_cast<const PxU32*>(&wbStore.x), *reinterpret_cast<const PxU32*>(&wbStore.y), *reinterpret_cast<const PxU32*>(&wbStore.z),
+				double(wbStore.x), double(wbStore.y), double(wbStore.z));
+			std::fprintf(stderr, "M19PCM|generateEE|normal_x=0x%08X|normal_y=0x%08X|normal_z=0x%08X|normal_x_dec=%.9g|normal_y_dec=%.9g|normal_z_dec=%.9g\n",
+				*reinterpret_cast<const PxU32*>(&nStore.x), *reinterpret_cast<const PxU32*>(&nStore.y), *reinterpret_cast<const PxU32*>(&nStore.z),
+				double(nStore.x), double(nStore.y), double(nStore.z));
+			std::fprintf(stderr, "M19PCM|generateEE|penetration=0x%08X|penetration_dec=%.9g\n",
+				*reinterpret_cast<const PxU32*>(&sdStore), double(sdStore));
+		}
+#endif
+		manifoldContacts[numContacts].mLocalPointA = witnessA;
+		manifoldContacts[numContacts].mLocalPointB = witnessB;
 		manifoldContacts[numContacts++].mLocalNormalPen = V4SetW(Vec4V_From_Vec3V(normal), signedDist);	
 	}
 }

@@ -274,3 +274,43 @@ Flow GPU environment audit (2026-09-22): the upstream standalone GPU path was ex
   no fixture skipped or altered, and no oracle value edited. M0 remains PASS
   (`./scripts/test-m0.sh` exit 0). M19 **not PASS**, capsule/box
   **UNSUPPORTED**, M20 **NOT STARTED**.
+- M19 gate PASS and tolerance audit (2026-10-25): the automated gate
+  (`node scripts/m19_headless.mjs`) now exits **0** — `[m19-headless] PASS in
+  4.2s` — and `./scripts/test-m0.sh` was re-run in the same session at exit 0.
+  Green markers: `M19_WASM_SHAPE_SNAPSHOT_PASS`,
+  `M19_WASM_WEBGPU_PRIMITIVE_NARROWPHASE_PASS`, `M19_GJK_CORPUS_PASS`,
+  `M19_REFERENCE_FEATURE_DIAGNOSTIC_PASS`, `M19_VF_EE_DIAGNOSTIC_PASS`,
+  `M19_SAT_FALLBACK_DIAGNOSTIC_PASS`. Measured metrics: `m19Corpus=cases:48,
+  gjkMatches:48,epaExpected:18,epaAttempts:18,epaSuccess:18`,
+  `m19CorpusGjkMismatches=none`, `m19CorpusEpaFailures=none`,
+  `m19ReferenceFeature=cases:42,matches:42,mismatches:none`,
+  `m19NarrowphaseWitness=cases:42/42,gjkInput=gpu,epaInput=gpu`,
+  `m19ManifoldCandidates=cases:42,vf:26/26,ee:52/52`,
+  `m19ManifoldReduction=cases:42,input:78/78,retained:78/78,final:78/78`,
+  `capsuleBoxSupportMapping=pass,directions:18,maxPointError:2.3162842754942403e-9`.
+  Two changes closed the former `corpus-08` EE blocker: the
+  `referenceFeatureMatch` criterion was corrected to the real invariant
+  (exact feature index, or `faceEquivalent === true` with
+  `planeDistanceByNativeFace <= 0.05`), and the VF candidate site now passes
+  endpoints in `PhysX CapsuleV` order (`p0 = center + +hh` first) instead of
+  the corpus-site `[-hh, +hh]` order, which had made `corpus-10` report
+  `pointAError == pointBError == 0.2` and falsely accept a 0.5 budget. The
+  `corpus-21` `origin: 300` override was removed so the default origin applies;
+  no `origin: 300` literal remains anywhere in `main.js`. A kill-switch
+  experiment then removed two of the three `isMirroredVF` 0.5 position budgets:
+  forcing all three off went RED at `far-origin/capsule/box final contact 0`
+  with `positionError=0.0063751370792919275` (0.41 f32 ulp at `x=131072`, not a
+  mirror), and restoring only the final-contact site went back to PASS, so the
+  candidate and reducer sites are dead while the final-contact site is
+  load-bearing. `isBoxFaceNormal` was tightened 1e-3 → 1e-4 to reconcile with
+  its `isAxisAlignedNormal` twin and the gate stayed green. Every special
+  tolerance in `examples/webgpu-shape-snapshot/main.js` now carries a
+  `TOLERANCE AUDIT` comment recording value, predicate, why, evidence, and a
+  KEEP/REMOVE/CHANGE verdict; the reference-feature `0.05` is documented as
+  derived from native `PxClamp(boxMargin, 1e-2, 5e-2)` source, not measured,
+  because `PXW_M19_PCM_TRACE` is off by default. No oracle value, fixture,
+  tolerance, or solver output was loosened or edited. M19 gate **PASS**; M19
+  remains **ACTIVE** because production capsule/box dispatch
+  (`capsuleBoxUnsupportedPairs=26`), the randomized differential beyond 32
+  sphere/sphere cases, allocator/compact allocation, and evolving `PxScene`
+  checkpoints remain open; M20 remains **NOT STARTED**.

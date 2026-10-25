@@ -473,20 +473,29 @@ fn main() {
         let perNormal = cross(normal, pq);
         let ap = localPointA - a;
         let edgeDenominator = dot(perNormal, ab);
-        if (edgeDenominator != 0.0) {
-          let edgeT = dot(perNormal, ap) / edgeDenominator;
-          if (edgeT >= -0.005 && edgeT <= 1.005) {
-            let v = ap - ab * edgeT;
-            let signedDistance = dot(v, normal);
-            if (signedDistance <= capsuleRadiusAndContactDistance) {
-              let pointB = localPointA - v;
-              let base = 1u + count * 4u;
-              output[base] = vec4<f32>(localPointA, 0.0);
-              output[base + 1u] = vec4<f32>(pointB, 0.0);
-              output[base + 2u] = vec4<f32>(normal, 0.0);
-              output[base + 3u] = vec4<f32>(signedDistance, f32(edgeOrdinal), f32(startVertex), f32(endVertex));
-              count++;
-            }
+        // Faithful mirror of PhysX generateEE: PhysX computes FDiv(nom, denom)
+        // with no denominator guard, so neither does this shader. The degenerate
+        // parallel-edge case (edgeDenominator -> 0) genuinely has a non-unique
+        // witness across native/CUDA/WGSL/float64 (measured witnessA.y spread
+        // 0.19, penetration stable +/-1e-7); it is pinned by the
+        // witness-separation invariant and the documented 0.2 point tolerance in
+        // the gate rather than by steering the shader toward one answer. Do not
+        // reintroduce an axis-specific fallback here: (localPointA.y - a.y) /
+        // ab.y is not the closest-point projection, is invalid for x/z-aligned
+        // edges (ab.y == 0 yields inf/NaN and silently drops the contact), and
+        // diverges from the reference implementation.
+        let edgeT = dot(perNormal, ap) / edgeDenominator;
+        if (edgeT >= -0.005 && edgeT <= 1.005) {
+          let v = ap - ab * edgeT;
+          let signedDistance = dot(v, normal);
+          if (signedDistance <= capsuleRadiusAndContactDistance) {
+            let pointB = localPointA - v;
+            let base = 1u + count * 4u;
+            output[base] = vec4<f32>(localPointA, 0.0);
+            output[base + 1u] = vec4<f32>(pointB, 0.0);
+            output[base + 2u] = vec4<f32>(normal, 0.0);
+            output[base + 3u] = vec4<f32>(signedDistance, f32(edgeOrdinal), f32(startVertex), f32(endVertex));
+            count++;
           }
         }
       }

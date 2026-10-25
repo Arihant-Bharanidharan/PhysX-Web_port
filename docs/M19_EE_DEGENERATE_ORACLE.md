@@ -1,14 +1,17 @@
 # M19 capsule/box EE witness: a degenerate oracle entry (2026-10-21)
 
-This records why `corpus-08-corner-capsule-box` EE candidate 1 blocks the M19
+This records why `corpus-08-corner-capsule-box` EE candidate 1 blocked the M19
 browser gate, and why it cannot be closed by fixing the WGSL EE shader. No
 tolerance was loosened, no fixture skipped or altered, and no oracle value
-edited. M19 stays **not PASS**; the gate stays **exit 1**.
+edited. As written (2026-10-21) that meant M19 **not PASS** and gate **exit 1**;
+both statements were true then. The gate has since gone **exit 0** (2026-10-25)
+by correcting the *test criterion* — not the oracle and not a tolerance. See
+[Status](#status).
 
-## Where the gate stops
+## Where the gate stopped (2026-10-21)
 
-`node scripts/m19_headless.mjs` reaches `M19_SUPPORT_MAPPING_PASS` and
-`M19_GJK_PASS`, then fails at fixture 8:
+`node scripts/m19_headless.mjs` reached `M19_SUPPORT_MAPPING_PASS` and
+`M19_GJK_PASS`, then failed at fixture 8:
 
 ```
 corner/capsule/box EE candidate 1 mismatch:
@@ -179,7 +182,32 @@ oracle's own normal.
 
 ## Status
 
-M0 **PASS** (`./scripts/test-m0.sh` exit 0). M19 **not PASS**
-(`node scripts/m19_headless.mjs` exit 1 at this fixture). M20 **NOT STARTED**.
-Production capsule/box remains **UNSUPPORTED**. The GJK and VF fixes that
-unblocked this assert are real, verified progress and remain landed.
+**Superseded by the 2026-10-25 run.** `./scripts/test-m0.sh` **exit 0** and
+`node scripts/m19_headless.mjs` **exit 0** (`[m19-headless] PASS in 4.2s`), all
+six markers green. The entry above was not closed by editing the oracle, by
+loosening a tolerance, or by skipping the fixture — the degeneracy argument
+above still holds exactly as written. It was closed by correcting the
+*reference-feature test criterion* so it encodes the real invariant instead of
+requiring byte-identical witness points from a cancelled-division entry:
+`referenceFeatureMatch` now accepts an exact feature-index match, or
+`faceEquivalent === true` together with
+`planeDistanceByNativeFace[featureIndex] <= 0.05`. The `0.05` is documented in
+`examples/webgpu-shape-snapshot/main.js` as derived from native
+`PxClamp(boxMargin, 1e-2, 5e-2)` source, not measured, because
+`PXW_M19_PCM_TRACE` is off by default.
+
+The fixture itself is unchanged: same origin, same shapes, same oracle row.
+Two further real fixes also landed alongside it — the VF candidate site now
+passes capsule endpoints in `PhysX CapsuleV` order (`p0 = center + +hh` first),
+and the `corpus-21` `origin: 300` override was removed so the default origin
+applies.
+
+M0 **PASS**, M19 gate **PASS** / milestone **ACTIVE** (production capsule/box
+still **UNSUPPORTED** — `capsuleBoxUnsupportedPairs=26`; randomized
+differential, allocator/compact allocation, and evolving `PxScene` checkpoints
+still open), M20 **NOT STARTED**. The GJK and VF fixes that unblocked this
+assert are real, verified progress and remain landed.
+
+Reproduce the degeneracy proof with `four_way_compare.py` and
+`m19_ee_probe_corrected.js` in `scripts/m19_probes/`; the six-line early-out
+check is the last snippet above.

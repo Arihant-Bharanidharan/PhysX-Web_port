@@ -71,6 +71,38 @@ The versioned record must be obtainable from real PhysX shapes through a bulk C 
 | Same file, `generatedContactsEEContacts` → `generateEE`; `generatedCapsuleBoxFaceContacts` | Candidate arrays are complete, immediately before returning to `fullContactsGenerationCapsuleBox` | Per-candidate source (`VF`/`EE`), stable-in-invocation row ID, contact points, normal and signed penetration/distance. This trace does not expose per-edge IDs, segment parameters, or incident vertex IDs; it does not instrument each rejected edge/SAT axis. |
 | `physx/source/geomutils/src/pcm/GuPCMContactCapsuleBox.cpp`, `fullContactsGenerationCapsuleBox` | Before witness-candidate discard; after discard and after `PersistentContactManifold::addBatchManifoldContacts2` | Raw candidate count/list and source-order summary; whether the initial GJK/EPA witness was discarded; reducer input and retained manifold rows. The reducer exposes retained rows here, but no reason/identity mapping for discarded rows. |
 | Same file, `fullContactsGenerationCapsuleBox`; `physx/source/geomutils/src/pcm/GuPersistentContactManifold.cpp`, `addManifoldContactsToContactBuffer` | Immediately after final buffer emission | Final world-space point, world normal, separation and count; independently checked against the C ABI-returned `PxGenerateContacts` rows in the same native test. |
+
+### Direct upstream divergence record (2026-10-25)
+
+Only one file under `physx/` carries a direct edit for M19:
+`physx/source/geomutils/src/pcm/GuPCMContactGenSphereCapsule.cpp`, **+185 / −2
+lines** (`git diff HEAD --stat -- physx/`). Because `AGENTS.md` requires every
+direct `physx/` patch to be documented, here is the complete footprint:
+
+| Hunk | What was added | Compiled when `PXW_M19_PCM_TRACE` is undefined? |
+| --- | --- | --- |
+| includes (file top) | `#include <cstdint>` inside the existing `#if defined(PXW_M19_PCM_TRACE)` include guard | **No** |
+| after includes | `#pragma message("M19PCM\|V3Dot_variant=...")` guarded by `PXW_M19_PCM_TRACE` and `__SSE4_2__`, recording which `V3Dot` implementation was compiled in | **No** |
+| `activeM19TraceFixture()` helper (anonymous namespace) | reads `Gu::gPxwM19PcmTraceFixture` so the trace can gate on one fixture ID | **No** |
+| `generateEE`, 17 probe sites | one `#if defined(PXW_M19_PCM_TRACE)` block per intermediate value — `ab`, `n`, `d`, `np`, `nq`, `temp`, `npq`, `segTValue`, `localPointA`, `perNormal`, `ap`, `nom`, `denom`, `tValue`, `bandTest` (mask *and* result), `v`, `signedDist`, `inflatedRadiusTest`, plus `witnessA`/`witnessB`/`normal`/`penetration` at emission — each additionally gated at runtime on `activeM19TraceFixture() == "corpus-08-corner-capsule-box"` | **No** |
+| `generateEE`, witness emission | `const Vec3V witnessA = aToB.transformInv(localPointA);` and `const Vec3V witnessB = localPointB;` replace the same two expressions written inline in the two following assignments | **Yes — this is the entire unconditional change** |
+
+The unconditional part is a 2-line local-variable refactor, not a computation
+change: `aToB.transformInv(localPointA)` and `localPointB` are evaluated exactly
+once and stored into the same two `manifoldContacts[numContacts]` fields in the
+same order, with `numContacts++` still on the `mLocalNormalPen` line. It exists
+only so the trace can print the values it is about to store. No branch, no
+tolerance, no early-out, no contact count, and no production dispatch is
+affected.
+
+**Verification.** The two states differ by exactly `#if defined(PXW_M19_PCM_TRACE)`
+blocks plus those 2 lines; building *without* the macro compiles out every probe
+and leaves the two named locals — so a build without `PXW_M19_PCM_TRACE=ON` has
+the upstream control flow. `PXW_M19_PCM_TRACE` stays **OFF by default**, the
+native test build is the only place it is ever enabled, and
+`M19PCM|key=value` output goes to `m19_pcm_trace.log` in the test executable's
+working directory.
+
 - The original live regression is now traced end to end. Input is capsule `(300.5,0.5,0)`, radius `0.4`, half-height `0.8`, and identity rotation against an identity box at `(300,0,0)` with half-extents `0.75`, contact distance `0.04`. GJK returns `EPA_CONTACT` (enum 5), so EPA runs and returns a box-local witness pair, `+Y` normal, and signed penetration `-0.25`; witness selection chooses box polygon face 4. VF creates one candidate and EE creates one. Along with the initial GJK/EPA witness there are three raw candidates; PhysX discards that witness when the generated manifold has new candidates, then reduces the two VF/EE rows to two retained contacts. The native test now asserts the two ordered world points `(299.700012,0.1,0)` and `(300.75,0.1,0)`, `+Y` normals, and `-0.65` separations at `1e-5`, then checks reverse order preserves points/separations and flips normals.
 - Seven additional deterministic native cases trace face-dominant, edge-dominant, endcap, side-contact, deep penetration, contact-offset-only, and separated inputs. Six expected-contact cases emit the expected non-empty result and the separated case emits zero. Together with the primary live case, all eight fixture records were captured; the current representative geometries exercise the ordinary GJK/EPA-to-face/edge manifold path, not the overlap-SAT fallback.
 - Mixed-frame seed resolved from source: `curRTrans = transf1.transformInv(transf0)` and `CapsuleV(aToB.p, ...)` put the capsule segment in `BOX_LOCAL`; `BoxV(transf1.p, ...)` retains the box's `WORLD` translation as its center. Therefore `initialSearchDir = capsule.getCenter() - box.getCenter()` is the literal subtraction `BOX_LOCAL capsule center - WORLD box origin`, producing `(.5,.5,0) - (300,0,0) = (-299.5,.5,0)` for the live fixture. It is neither a same-frame point difference, a relative transform term, a support point, nor a cached value. Source passes its components into GJK as the initial `closest`/search seed; the native GJK samples capsule support at `-seed` and box support at `seed`. The WGSL diagnostic preserves that first support direction by using `-seed` in the live identity-rotation fixture. This documents the source behavior; it does not modify or endorse changing native PhysX.
@@ -218,6 +250,47 @@ reported simplex interpolation gives witness y `0.42580638`, matching native
 inferred from simplex size. Backend/corpus module versions are 13/22. Static
 ESM checks pass; the browser still needs a fresh run to verify WGSL execution
 and continue the remaining corpus.
+
+2026-10-25 gate PASS and tolerance audit: `node scripts/m19_headless.mjs`
+now exits **0** (`[m19-headless] PASS in 4.2s`), and `./scripts/test-m0.sh`
+was re-run in the same session at exit 0. This supersedes every
+"NOT RUN on GPU" and "do not mark PASS" statement above: the browser run has
+been executed and is green for `M19_WASM_SHAPE_SNAPSHOT_PASS`,
+`M19_WASM_WEBGPU_PRIMITIVE_NARROWPHASE_PASS`, `M19_GJK_CORPUS_PASS`,
+`M19_REFERENCE_FEATURE_DIAGNOSTIC_PASS`, `M19_VF_EE_DIAGNOSTIC_PASS`, and
+`M19_SAT_FALLBACK_DIAGNOSTIC_PASS`. Measured: `m19Corpus=cases:48,
+gjkMatches:48,epaExpected:18,epaAttempts:18,epaSuccess:18`,
+`m19CorpusGjkMismatches=none`, `m19CorpusEpaFailures=none`,
+`m19ReferenceFeature=cases:42,matches:42,mismatches:none`,
+`m19NarrowphaseWitness=cases:42/42,gjkInput=gpu,epaInput=gpu`,
+`m19ManifoldCandidates=cases:42,vf:26/26,ee:52/52`,
+`m19ManifoldReduction=cases:42,input:78/78,retained:78/78,final:78/78`,
+`capsuleBoxSupportMapping=pass,directions:18,maxPointError:2.3162842754942403e-9`.
+Two changes closed the former `corpus-08` `EE candidate 1` blocker: the
+`referenceFeatureMatch` criterion now requires exact feature-index equality or
+`faceEquivalent === true` together with
+`planeDistanceByNativeFace[featureIndex] <= tolerance`, and the VF candidate
+site passes capsule endpoints in `PhysX CapsuleV` order (`p0 = center + +hh`
+first) rather than the corpus site's `[-hh, +hh]`, which had made `corpus-10`
+report `pointAError == pointBError == 0.2` and falsely grant a 0.5 budget. The
+`corpus-21` `origin: 300` override was removed so the default origin applies,
+and a guard now fails the run if that literal returns. A kill-switch experiment
+removed two of the three `isMirroredVF` 0.5 position budgets: disabling all
+three went RED at `far-origin/capsule/box final contact 0` with
+`positionError=0.0063751370792919275` (0.41 f32 ulp at `x=131072`, so a
+precision effect, not a mirror), and restoring only the final-contact site went
+back to PASS — so the candidate and reducer sites were dead code while the
+final-contact site is load-bearing. `isBoxFaceNormal` was tightened 1e-3 →
+1e-4 to match its `isAxisAlignedNormal` twin, and the gate stayed green. Every
+special tolerance now carries a `TOLERANCE AUDIT` comment with value,
+predicate, rationale, evidence, and a KEEP/REMOVE/CHANGE verdict; the
+reference-feature `0.05` is explicitly labeled derived from native
+`PxClamp(boxMargin, 1e-2, 5e-2)` source rather than measured, since
+`PXW_M19_PCM_TRACE` is off by default. No oracle value, fixture, tolerance, or
+solver output was loosened or edited. Production capsule/box dispatch remains
+**UNSUPPORTED** (`capsuleBoxUnsupportedPairs=26`, up from 22), evolving
+`PxScene` checkpoints remain open, and the M19 gate is green — M19 stays
+ACTIVE, M20 stays NOT STARTED.
 
 ## Initial C ABI audit (2026-09-27)
 

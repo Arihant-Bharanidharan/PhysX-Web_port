@@ -4,6 +4,7 @@
 # Build trees
 /build/
 /build-*/
+/build_m19/
 *.cmake-build
 
 # Flow / Blast generated + vendored build trees

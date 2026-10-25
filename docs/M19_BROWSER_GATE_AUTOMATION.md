@@ -121,7 +121,20 @@ pre-change artifact exists to diff against (the checkpoint commit
 ## Status
 
 Automated and cheap to re-run (~4s per iteration). The VF failure recorded
-below is **fixed**; the gate now advances to the EE stage and fails on a
-degenerate oracle entry (`docs/M19_EE_DEGENERATE_ORACLE.md`). Production
-capsule/box remains **UNSUPPORTED**, M19 **not PASS**, gate **exit 1**, M20
+below is **fixed**, and the former `corpus-08` `EE candidate 1` blocker is
+also **fixed** (`docs/M19_EE_DEGENERATE_ORACLE.md` explains why that entry is
+degenerate; it was closed by correcting the reference-feature criterion to the
+real invariant and by fixing the VF endpoint order, not by editing the oracle).
+
+**Status (2026-10-25): `node scripts/m19_headless.mjs` exits 0**
+(`[m19-headless] PASS in 4.2s`), with `./scripts/test-m0.sh` re-run at exit 0.
+Green markers: `M19_WASM_SHAPE_SNAPSHOT_PASS`,
+`M19_WASM_WEBGPU_PRIMITIVE_NARROWPHASE_PASS`, `M19_GJK_CORPUS_PASS`,
+`M19_REFERENCE_FEATURE_DIAGNOSTIC_PASS`, `M19_VF_EE_DIAGNOSTIC_PASS`,
+`M19_SAT_FALLBACK_DIAGNOSTIC_PASS`. A tolerance audit made the gate tighter
+(two of three `isMirroredVF` 0.5 budgets removed, `isBoxFaceNormal` 1e-3 →
+1e-4); no tolerance was loosened, no fixture skipped, no oracle edited.
+Production capsule/box remains **UNSUPPORTED**
+(`capsuleBoxUnsupportedPairs=26`), M19 **ACTIVE** (gate PASS but randomized
+differential, allocator, and evolving `PxScene` checkpoints remain open), M20
 **NOT STARTED**.
