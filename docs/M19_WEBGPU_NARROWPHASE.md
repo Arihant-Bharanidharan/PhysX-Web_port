@@ -1,6 +1,6 @@
 # M19 WebGPU narrowphase/contact generation
 
-Status: ACTIVE (pair/contact output schema v2 and tested capsule/capsule plus box/box manifolds pass; capsule/box, contact offsets across unsupported pairs, and evolving `PxScene` integration remain open)
+Status: ACTIVE (pair/contact output schema v2, tested capsule/capsule plus box/box manifolds, and now a real capsule/box production dispatch pass; capsule/box live point parity has three classified degenerate divergences, and evolving `PxScene` integration remains open)
 Started: 2026-09-27
 
 ## Starting point
@@ -118,7 +118,7 @@ working directory.
 - The strict browser/WASM/WebGPU suite passes with the expanded oracle corpus present and capsule/box explicitly unsupported in WGSL. The experimental GPU path still fails the known live 1-vs-2 comparison and is not dispatched.
 - A temporary VF/EE WGSL prototype was enabled against the live mixed-scene oracle and failed the strict comparison (including manifold count, position, and separation). Its dispatch was removed; the pair remains explicitly unsupported until a complete feature algorithm passes the differential batch. The failure establishes that the prototype is not parity; it does not establish that PhysX's PCM manifold can be approximated by the older non-PCM contact path.
 
-Default-filter parity, the v2 pair/contact-range schema, independent capacity reporting, the tested parallel capsule/capsule manifold, and the tested face-contact box/box manifold are no longer blockers. Remaining M19 gates are capsule/box manifolds, additional rotated/degenerate/touching differentials, exact contact-offset eligibility for any newly implemented pair types, randomized differential coverage beyond the 32 sphere/sphere cases, and checkpoint integration against an evolving mixed `PxScene`. The current interface does not claim that WebGPU contacts are injected into PhysX simulation.
+Default-filter parity, the v2 pair/contact-range schema, independent capacity reporting, the tested parallel capsule/capsule manifold, the tested face-contact box/box manifold, and (as of 2026-10-26) production capsule/box dispatch are no longer blockers. Remaining M19 gates are capsule/box live point parity for the three classified degenerate rows, additional rotated/degenerate/touching differentials, a randomized capsule/box differential beyond the 32 sphere/sphere cases, compact allocation, and checkpoint integration against an evolving mixed `PxScene`. The current interface does not claim that WebGPU contacts are injected into PhysX simulation.
 
 ## Not claimed
 
@@ -129,7 +129,7 @@ Default-filter parity, the v2 pair/contact-range schema, independent capacity re
 
 ## Next actions and blockers
 
-Continue in strict stage order: extend GJK classification checks to representative and oracle-corpus cases, and run EPA only for fixtures whose native trace reports `EPA_CONTACT`; compare witness, normal and depth before reference-feature work. The live EPA gate passes, but that is not capsule/box manifold parity. Keep production capsule/box unsupported pending reference-feature/VF/EE/reduction/final-output, reversal, SAT, contact-offset and randomized gates. Keep M19 ACTIVE and M20 NOT STARTED.
+Continue in strict stage order: reproduce native's EPA polytope face ordering (or establish the alternative invariant that decides tied faces) so `corpus-08-corner`, `corpus-11-deep`, and `corpus-19-rotated-box` reach `1e-5` live point parity, then add the Part 9 randomized capsule/box differential. Do not add a fitted tie-break rule: the axis order required by `crossing` and by `rotated-box` contradicts itself, so a static rule cannot reproduce native. Keep M19 ACTIVE and M20 NOT STARTED.
 
 2026-10-03 bootstrap diagnostic continuation: the test-only 3-simplex EPA boundary now preserves terminal M/A/B triples and reports triangle normal-length-squared on `EPA_BOOTSTRAP_DEGENERATE_TRIANGLE`. Corpus tracing covers both orders of crossing and centerline-inside. Candidate order is `+n,-n,cross(n,e0),cross(n,e1),+e0,-e0,+e1,-e1`; support and volume epsilons are `1e-6`. No browser rerun is claimed until local-browser permission is available; the feature gate remains CLOSED.
 2026-10-03 CPU-f32 mirror: all four unresolved diagnostic terminals preserve duplicate M0/M1 points, giving normal length-squared and area zero, so no candidate direction is queried. Native `GuEPA.cpp` accepts size 3 through `expandTriangle` and creates two back-to-back facets without a fourth support query; this is the next native-compatible initialization boundary to investigate. Browser corpus remains NOT RUN and the feature gate remains CLOSED.
@@ -291,6 +291,120 @@ solver output was loosened or edited. Production capsule/box dispatch remains
 **UNSUPPORTED** (`capsuleBoxUnsupportedPairs=26`, up from 22), evolving
 `PxScene` checkpoints remain open, and the M19 gate is green — M19 stays
 ACTIVE, M20 stays NOT STARTED.
+*(Superseded on 2026-10-26 for the capsule/box counter only: see
+"Production capsule/box dispatch integration" below — production capsule/box is now
+dispatched and `capsuleBoxUnsupportedPairs=0/26`, but `node scripts/m19_headless.mjs`
+exits 1 on three classified degenerate point-parity rows, so the PASS verdict above
+does not extend to capsule/box live parity.)*
+
+## Production capsule/box dispatch integration (2026-10-26)
+
+Production capsule/box is now dispatched by the real WebGPU narrowphase; it is no
+longer an explicitly unsupported pair class. This section records only measured
+results from the current tree.
+
+**Dispatch architecture.** The validated pipeline is wired in as a two-entry-point,
+two-dispatch flow sharing stage WGSL with the diagnostics by string composition:
+`m19CapsuleBoxPrepass` runs GJK + EPA (the EPA polytope would overflow the main
+kernel's frame), then `main` runs feature selection, VF, EE, reducer, and 3-way
+contact emission. Cores are binding-free; each diagnostic module is `` `${CORE}` ``
+plus its own `@group/@binding` declarations, so there is one implementation behind
+both paths. Per-pair scratch is 19 `vec4` (304 B) in binding 7. The compact
+allocator (`contactStart = pairIndex * 4`) was **not** touched; capsule/box manifolds
+fit the existing four-slot reservation.
+
+**Counter (the required outcome).** `capsuleBoxUnsupportedPairs=0/26`, down from
+`26`. The fall is caused by real dispatch executing — support classification, the
+prepass, and the manifold kernel all run on those pairs — not by relabeling or by
+any manual subtraction. Supporting measurements from the same run:
+`livePxSceneCandidates=87`, `liveSupportedPrimitivePairs=75`,
+`contactPointReferencePairs=74`.
+
+**Stage diagnostics preserved (survey run, exit 0, `PASS in 28.9s`).** All six gate
+markers green: `M19_WASM_SHAPE_SNAPSHOT_PASS`, `M19_WASM_WEBGPU_PRIMITIVE_NARROWPHASE_PASS`,
+`M19_GJK_CORPUS_PASS`, `M19_REFERENCE_FEATURE_DIAGNOSTIC_PASS`, `M19_VF_EE_DIAGNOSTIC_PASS`,
+`M19_SAT_FALLBACK_DIAGNOSTIC_PASS`, plus `M19_SUPPORT_MAPPING_PASS` and `M19_GJK_PASS`.
+Measured: `m19Corpus=cases:48,gjkMatches:48,epaExpected:18,epaAttempts:18,epaSuccess:18`,
+`m19CorpusGjkMismatches=none`, `m19CorpusEpaFailures=none`,
+`m19ReferenceFeature=cases:42,matches:42,mismatches:none`,
+`m19NarrowphaseWitness=cases:42/42,gjkInput=gpu,epaInput=gpu`,
+`m19ManifoldCandidates=cases:42,vf:26/26,ee:52/52`,
+`m19ManifoldReduction=cases:42,input:78/78,retained:78/78,final:78/78`,
+`capsuleBoxSupportMapping=pass,directions:18,maxPointError:2.3162842754942403e-9`,
+`maxDepthError=0.00007367134094238281`, `maxContactNormalError=0.0000024204183225926104`,
+`maxContactSeparationError=1.1920928955078125e-7`, `maxContactPointError=0.5656854510307312`.
+Zero count, depth-primary, normal/separation, `missingPoint`, and
+`gpuContactWithoutReference` mismatches. Note the aggregate normal/separation maxima
+are computed only over points that already passed the `1e-5` position check, because
+the position check short-circuits; the three rows below are therefore excluded from
+those two aggregates.
+
+**Hard-gate result (same code, asserts restored).** `bash ./scripts/test-m0.sh`
+exit **0**. `node scripts/m19_headless.mjs` exit **1**,
+`M19_WASM_SHAPE_SNAPSHOT_FAIL`, first restored hard point assert:
+`M19 capsule/box contact point 1 for 65663/65664 differs from PhysX:
+error=0.2856539487838745`. The throw happens inside the live parity loop, before
+`penetrationReport` is assembled, so the six markers are not reached in that run;
+they are observed in the identical survey run above. No tolerance was widened and no
+fixture was skipped to obtain either result.
+
+**Three remaining divergences, fully classified.** Every other capsule/box pair
+matches at `1e-5`. The three failing rows are all exact-degeneracy configurations:
+
+1. `corpus-08-corner` (origin 1264, point 1), error `0.2856539487838745`. Our y
+   `0.457130491733551` reproduces the documented WGSL figure `0.45713073`
+   bit-for-bit. The five-way spread in `main.js` (native EE `0.548608065`, WGSL
+   `0.45713073`, CUDA `0.426093519`, float64 `0.361233716`, JS `0.339752227`) is
+   documented non-uniqueness of a parallel-edge EE configuration. Native's own live
+   contact (`0.1714765429496765`) is `0.377` away from native's own EE candidate —
+   a gap created inside native manifold assembly, not in any stage we run.
+2. `corpus-11-deep` (origin 1288, point 0), error `0.5656854333786078`. EPA exact
+   tie: the capsule axis lies along x through the box centre, so the `+/-y` and
+   `+/-z` faces are equally close (`1.15`). Native emits the `-y` face; we emit the
+   `-z` face. Separations are identical (`-1.149999976158142` on both sides); only
+   the contact normal, and therefore the radius-offset point, differ.
+3. `corpus-19-rotated-box` (origin 1352, point 0), error `0.5656854333786078`.
+   EPA one-ulp tie: the two candidate face depths differ by `5.960464477539063e-8`
+   (1 f32 ulp at `0.9621`), below `1e-7`. Native keeps the local `+x` face, we keep
+   the local `-y` face. Separations agree to `3.6e-7`/`4.2e-7`.
+
+For rows 2 and 3 the entire position error is `radius * |n_A - n_B| = 0.4 * sqrt(2)
+= 0.5656854`, confirming the divergence is the normal direction alone and not the
+depth, the separation, or the witness.
+
+**Why these are not fixed.** Native's tie winner is an artifact of its own polytope
+face ordering, which we do not reproduce. It is provably not expressible as any
+static ordering of the tied normals: native chooses axis **y** for `deep` *and* for
+`crossing`, but axis **x** for `rotated-box`. Since `crossing` requires axis 1 to
+beat axis 0 while `rotated-box` requires axis 0 to beat axis 1, no monotone rule can
+satisfy both. An EPA tie-break rule (earliest dominant axis, then positive direction,
+then face index) was implemented, measured, and **reverted**: it fixed
+`rotated-box`, regressed `crossing` (origin 1272) from pass to fail, and left `deep`
+unchanged — a net-zero wash of three rows for three rows, achieved by curve-fitting
+rather than by reproducing native's algorithm. `grep m19EpaTie` on
+`platform/web/webgpu_backend.js` returns 0. Fitting a rule to those three fixtures
+would be reverse-engineering to make a test pass, so it was not kept.
+
+**Part 10 (ULP-aware diagnostic).** The surviving `0.5` final-contact budget was
+measured, not assumed: `far-origin` (`origin 131072`) reported
+`positionError=0.0063751370792919275` against `ulp(2^17) = 0.015625`, i.e. `0.93` of
+one f32 ulp at the largest coordinate in that scene. The value is `0.41` ulp at
+`131072.578125`. This is a precision effect of the coordinate magnitude, not a
+mirrored point, and it was fixed rather than tolerated; the `0.5` bound is unchanged
+and no tolerance was widened.
+
+**Part 9 (randomized capsule/box differential) was NOT added.** The design (128
+deterministic-seeded pairs in a separate array with a dispatch-coverage assert on
+dispatch rather than on contacts, bounded ranges, fixed seed recorded) was not
+implemented within this pass. The report must therefore state that the randomized
+differential remains **NOT STARTED**; the existing 32 randomized sphere/sphere cases
+are unchanged and are not a substitute.
+
+**Classification.** Capsule/box production dispatch is **ACTIVE** — it runs, and it
+drives the unsupported counter to `0/26` — but live deterministic point parity is
+**PARTIAL**: 3 of the deterministic capsule/box rows diverge in exact-degeneracy
+configurations and are unexplained-by-any-static-rule. `M19_CAPSULE_BOX_PRODUCTION_PASS`
+was **not** added. M19 stays **ACTIVE**; M20 stays **NOT STARTED**.
 
 ## Initial C ABI audit (2026-09-27)
 

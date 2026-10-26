@@ -11,6 +11,13 @@ const LIMIT_NAMES = [
   "maxStorageBufferBindingSize",
 ];
 
+// M19 capsule/box pairs need a per-pair scratch region because GJK and EPA both
+// write array<vec4<f32>> results through a ptr<storage, read_write>, which WGSL
+// cannot form for a private array. 19 vec4 per pair; see the layout comment in
+// SCENE_SPHERE_CONTACT_WGSL and m19CapsuleBoxPrepass.
+const M19_CAPSULE_BOX_SCRATCH_STRIDE = 19;
+const M19_CAPSULE_BOX_SCRATCH_WORDS = M19_CAPSULE_BOX_SCRATCH_STRIDE * 4;
+
 const BROADPHASE_WGSL = `
 struct Aabb { objectId: u32, flags: u32, minX: f32, minY: f32, minZ: f32, maxX: f32, maxY: f32, maxZ: f32 };
 struct Pair { a: u32, b: u32 };
@@ -138,13 +145,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Test-only port of Gu::getWitnessPolygonIndex for the native PCM box face
 // order. It consumes the actual GJK/EPA witness and normal rather than
 // approximating them with a closest-point-on-AABB query.
-const M19_CAPSULE_BOX_FEATURE_WGSL = `
+const M19_CAPSULE_BOX_FEATURE_CORE_WGSL = `
 struct FeatureInput { halfExtents: vec4<f32>, witnessBox: vec4<f32>, penetrationNormal: vec4<f32>, params: vec4<f32> };
-@group(0) @binding(0) var<storage, read> input: FeatureInput;
-@group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
 
-@compute @workgroup_size(1)
-fn main() {
+// Shared with the production narrowphase: SCENE_SPHERE_CONTACT_WGSL composes
+// this same source, so diagnostic and production execute one implementation.
+fn m19FeatureRun(input: FeatureInput) -> array<vec4<f32>, 5> {
+  var result: array<vec4<f32>, 5>;
   let normals = array<vec3<f32>, 6>(
     vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(1.0, 0.0, 0.0),
     vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(-1.0, 0.0, 0.0),
@@ -186,21 +193,32 @@ fn main() {
       }
     }
   }
-  output[0] = vec4<f32>(f32(selectedFace), f32(firstPassFace), f32(maxDistanceFace), minDistance);
-  output[1] = vec4<f32>(bestProjection, tolerance, maxDistance, 0.0);
-  output[2] = vec4<f32>(normals[selectedFace], 0.0);
-  output[3] = vec4<f32>(distances[0], distances[1], distances[2], distances[3]);
-  output[4] = vec4<f32>(distances[4], distances[5], 0.0, 0.0);
+  result[0] = vec4<f32>(f32(selectedFace), f32(firstPassFace), f32(maxDistanceFace), minDistance);
+  result[1] = vec4<f32>(bestProjection, tolerance, maxDistance, 0.0);
+  result[2] = vec4<f32>(normals[selectedFace], 0.0);
+  result[3] = vec4<f32>(distances[0], distances[1], distances[2], distances[3]);
+  result[4] = vec4<f32>(distances[4], distances[5], 0.0, 0.0);
+  return result;
+}
+`;
+
+// Diagnostic entry point: loads the shared stage source from its bindings and
+// stores the same result array the production composition keeps in registers.
+const M19_CAPSULE_BOX_FEATURE_WGSL = `${M19_CAPSULE_BOX_FEATURE_CORE_WGSL}
+@group(0) @binding(0) var<storage, read> input: FeatureInput;
+@group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
+@compute @workgroup_size(1)
+fn main() {
+  let m19Out = m19FeatureRun(input);
+  for (var i = 0u; i < 5u; i++) { output[i] = m19Out[i]; }
 }`;
 
 // Test-only port of PhysX testSATCapsulePoly for a box in box-local space.
 // It evaluates the six ordered box-face axes and every directed box-hull edge
 // crossed with the capsule segment axis, preserving the strict first-minimum
 // tie rule used by the native loop.
-const M19_CAPSULE_BOX_SAT_WGSL = `
+const M19_CAPSULE_BOX_SAT_CORE_WGSL = `
 struct SatInput { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32>, semantics: vec4<f32> };
-@group(0) @binding(0) var<storage, read> input: SatInput;
-@group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
 
 fn boxVertex(index: u32, extent: vec3<f32>) -> vec3<f32> {
   let vertices = array<vec3<f32>, 8>(
@@ -211,8 +229,10 @@ fn boxVertex(index: u32, extent: vec3<f32>) -> vec3<f32> {
   return vertices[index];
 }
 
-@compute @workgroup_size(1)
-fn main() {
+// Shared with the production narrowphase: SCENE_SPHERE_CONTACT_WGSL composes
+// this same source, so diagnostic and production execute one implementation.
+fn m19SatRun(input: SatInput) -> array<vec4<f32>, 2> {
+  var result: array<vec4<f32>, 2>;
   let p0 = input.p0.xyz; let p1 = input.p1.xyz;
   let extent = input.halfExtents.xyz;
   let radius = input.semantics.x; let contactDistance = input.semantics.y;
@@ -260,17 +280,28 @@ fn main() {
     let projection = dot(faceNormals[faceIndex], separatingAxis);
     if (projection > bestProjection) { selectedFace = faceIndex; bestProjection = projection; }
   }
-  output[0] = vec4<f32>(select(0.0,1.0,intersects), minimumOverlap, f32(selectedFace), bestProjection);
-  output[1] = vec4<f32>(separatingAxis, 0.0);
+  result[0] = vec4<f32>(select(0.0,1.0,intersects), minimumOverlap, f32(selectedFace), bestProjection);
+  result[1] = vec4<f32>(separatingAxis, 0.0);
+  return result;
+}
+`;
+
+// Diagnostic entry point: loads the shared stage source from its bindings and
+// stores the same result array the production composition keeps in registers.
+const M19_CAPSULE_BOX_SAT_WGSL = `${M19_CAPSULE_BOX_SAT_CORE_WGSL}
+@group(0) @binding(0) var<storage, read> input: SatInput;
+@group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
+@compute @workgroup_size(1)
+fn main() {
+  let m19Out = m19SatRun(input);
+  for (var i = 0u; i < 2u; i++) { output[i] = m19Out[i]; }
 }`;
 
 // Test-only port of PhysX's witness-face VF stage for an axis-aligned box in
 // box-local coordinates. The caller supplies capsule core endpoints after
 // the capsule-to-box transform and the EPA contact normal.
-const M19_CAPSULE_BOX_VF_WGSL = `
+const M19_CAPSULE_BOX_VF_CORE_WGSL = `
 struct FaceInput { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32>, normal: vec4<f32>, semantics: vec4<f32> };
-@group(0) @binding(0) var<storage, read> input: FaceInput;
-@group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
 
 // Port of Gu::findRotationMatrixFromZAxis, both branches ported literally
 // (physx/source/geomutils/src/pcm/GuPersistentContactManifold.cpp:266-332).
@@ -356,8 +387,10 @@ fn m19Contains(verts: array<vec2<f32>, 4>, p: vec2<f32>, polyMin: vec2<f32>, pol
   return intersectionPoints > 0u;
 }
 
-@compute @workgroup_size(1)
-fn main() {
+// Shared with the production narrowphase: SCENE_SPHERE_CONTACT_WGSL composes
+// this same source, so diagnostic and production execute one implementation.
+fn m19VfRun(input: FaceInput) -> array<vec4<f32>, 9> {
+  var result: array<vec4<f32>, 9>;
   let normals = array<vec3<f32>, 6>(
     vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(1.0, 0.0, 0.0),
     vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(-1.0, 0.0, 0.0),
@@ -420,24 +453,37 @@ fn main() {
       let inside = m19Contains(verts, vec2<f32>(pointR.x, pointR.y), polyMin, polyMax);
       if (inside) {
         let base = 1u + count * 4u;
-        output[base] = vec4<f32>(pointA, 0.0);
-        output[base + 1u] = vec4<f32>(pointB, 0.0);
-        output[base + 2u] = vec4<f32>(normal, 0.0);
-        output[base + 3u] = vec4<f32>(t, f32(endpoint), 0.0, 0.0);
+        result[base] = vec4<f32>(pointA, 0.0);
+        result[base + 1u] = vec4<f32>(pointB, 0.0);
+        result[base + 2u] = vec4<f32>(normal, 0.0);
+        result[base + 3u] = vec4<f32>(t, f32(endpoint), 0.0, 0.0);
         count++;
       }
     }
   }
-  output[0] = vec4<f32>(f32(count), 0.0, 0.0, 0.0);
-}`;
+  result[0] = vec4<f32>(f32(count), 0.0, 0.0, 0.0);
+  return result;
+}
+`;
 
-const M19_CAPSULE_BOX_EE_WGSL = `
-struct EdgeInput { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32>, normal: vec4<f32>, semantics: vec4<f32> };
-@group(0) @binding(0) var<storage, read> input: EdgeInput;
+// Diagnostic entry point: loads the shared stage source from its bindings and
+// stores the same result array the production composition keeps in registers.
+const M19_CAPSULE_BOX_VF_WGSL = `${M19_CAPSULE_BOX_VF_CORE_WGSL}
+@group(0) @binding(0) var<storage, read> input: FaceInput;
 @group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
-
 @compute @workgroup_size(1)
 fn main() {
+  let m19Out = m19VfRun(input);
+  for (var i = 0u; i < 9u; i++) { output[i] = m19Out[i]; }
+}`;
+
+const M19_CAPSULE_BOX_EE_CORE_WGSL = `
+struct EdgeInput { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32>, normal: vec4<f32>, semantics: vec4<f32> };
+
+// Shared with the production narrowphase: SCENE_SPHERE_CONTACT_WGSL composes
+// this same source, so diagnostic and production execute one implementation.
+fn m19EeRun(input: EdgeInput) -> array<vec4<f32>, 17> {
+  var result: array<vec4<f32>, 17>;
   let faceStarts = array<u32, 24>(0u,3u,2u,1u, 1u,2u,6u,5u,
     5u,6u,7u,4u, 4u,7u,3u,0u, 3u,7u,6u,2u, 4u,0u,1u,5u);
   let faceEnds = array<u32, 24>(1u,0u,3u,2u, 5u,1u,2u,6u,
@@ -491,84 +537,110 @@ fn main() {
           if (signedDistance <= capsuleRadiusAndContactDistance) {
             let pointB = localPointA - v;
             let base = 1u + count * 4u;
-            output[base] = vec4<f32>(localPointA, 0.0);
-            output[base + 1u] = vec4<f32>(pointB, 0.0);
-            output[base + 2u] = vec4<f32>(normal, 0.0);
-            output[base + 3u] = vec4<f32>(signedDistance, f32(edgeOrdinal), f32(startVertex), f32(endVertex));
+            result[base] = vec4<f32>(localPointA, 0.0);
+            result[base + 1u] = vec4<f32>(pointB, 0.0);
+            result[base + 2u] = vec4<f32>(normal, 0.0);
+            result[base + 3u] = vec4<f32>(signedDistance, f32(edgeOrdinal), f32(startVertex), f32(endVertex));
             count++;
           }
         }
       }
     }
   }
-  output[0] = vec4<f32>(f32(count), 0.0, 0.0, 0.0);
-}`;
+  result[0] = vec4<f32>(f32(count), 0.0, 0.0, 0.0);
+  return result;
+}
+`;
 
-const M19_CAPSULE_BOX_REDUCER_WGSL = `
-@group(0) @binding(0) var<storage, read> input: array<vec4<f32>>;
+// Diagnostic entry point: loads the shared stage source from its bindings and
+// stores the same result array the production composition keeps in registers.
+const M19_CAPSULE_BOX_EE_WGSL = `${M19_CAPSULE_BOX_EE_CORE_WGSL}
+@group(0) @binding(0) var<storage, read> input: EdgeInput;
 @group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
-
-fn pointA(index: u32) -> vec3<f32> { return input[1u + index * 3u].xyz; }
-fn pointB(index: u32) -> vec3<f32> { return input[2u + index * 3u].xyz; }
-fn normalPen(index: u32) -> vec4<f32> { return input[3u + index * 3u]; }
-
 @compute @workgroup_size(1)
 fn main() {
+  let m19Out = m19EeRun(input);
+  for (var i = 0u; i < 17u; i++) { output[i] = m19Out[i]; }
+}`;
+
+const M19_CAPSULE_BOX_REDUCER_CORE_WGSL = `
+
+fn m19ReducerPointA(input: array<vec4<f32>, 24>, index: u32) -> vec3<f32> { return input[1u + index * 3u].xyz; }
+fn m19ReducerPointB(input: array<vec4<f32>, 24>, index: u32) -> vec3<f32> { return input[2u + index * 3u].xyz; }
+fn m19ReducerNormalPen(input: array<vec4<f32>, 24>, index: u32) -> vec4<f32> { return input[3u + index * 3u]; }
+
+// Shared with the production narrowphase: SCENE_SPHERE_CONTACT_WGSL composes
+// this same source, so diagnostic and production execute one implementation.
+fn m19ReducerRun(input: array<vec4<f32>, 24>) -> array<vec4<f32>, 7> {
+  var result: array<vec4<f32>, 7>;
   let count = u32(input[0].x);
   var first = 0u;
   var second = select(0xffffffffu, 1u, count > 1u);
   if (count > 2u) {
-    var deepest = normalPen(0u).w;
+    var deepest = m19ReducerNormalPen(input, 0u).w;
     for (var i = 1u; i < count; i++) {
-      let penetration = normalPen(i).w;
+      let penetration = m19ReducerNormalPen(input, i).w;
       if (deepest > penetration) { deepest = penetration; first = i; }
     }
-    var furthestDistance = dot(pointB(0u) - pointB(first), pointB(0u) - pointB(first));
+    var furthestDistance = dot(m19ReducerPointB(input, 0u) - m19ReducerPointB(input, first), m19ReducerPointB(input, 0u) - m19ReducerPointB(input, first));
     second = 0u;
     for (var i = 1u; i < count; i++) {
-      let delta = pointB(i) - pointB(first);
+      let delta = m19ReducerPointB(input, i) - m19ReducerPointB(input, first);
       let distanceSquared = dot(delta, delta);
       if (distanceSquared > furthestDistance) { furthestDistance = distanceSquared; second = i; }
     }
     let originalSecond = second;
-    let maxDepth = normalPen(second).w;
+    let maxDepth = m19ReducerNormalPen(input, second).w;
     for (var i = 0u; i < count; i++) {
       if (i != first && i != originalSecond) {
-        let delta0 = pointB(first) - pointB(i);
-        let delta1 = pointB(originalSecond) - pointB(i);
+        let delta0 = m19ReducerPointB(input, first) - m19ReducerPointB(input, i);
+        let delta1 = m19ReducerPointB(input, originalSecond) - m19ReducerPointB(input, i);
         let dd0 = dot(delta0, delta0);
         let dd1 = dot(delta1, delta1);
-        if (dd0 > dd1 && maxDepth > normalPen(i).w) { second = i; }
+        if (dd0 > dd1 && maxDepth > m19ReducerNormalPen(input, i).w) { second = i; }
       }
     }
   }
-  output[0] = vec4<f32>(f32(count), f32(first), select(-1.0, f32(second), count > 1u), 0.0);
+  result[0] = vec4<f32>(f32(count), f32(first), select(-1.0, f32(second), count > 1u), 0.0);
   if (count > 0u) {
-    output[1] = input[1u + first * 3u]; output[2] = input[2u + first * 3u]; output[3] = input[3u + first * 3u];
+    result[1] = input[1u + first * 3u]; result[2] = input[2u + first * 3u]; result[3] = input[3u + first * 3u];
   }
   if (count > 1u) {
-    output[4] = input[1u + second * 3u]; output[5] = input[2u + second * 3u]; output[6] = input[3u + second * 3u];
+    result[4] = input[1u + second * 3u]; result[5] = input[2u + second * 3u]; result[6] = input[3u + second * 3u];
   }
+  return result;
+}
+`;
+
+// Diagnostic entry point: loads the shared stage source from its bindings and
+// stores the same result array the production composition keeps in registers.
+const M19_CAPSULE_BOX_REDUCER_WGSL = `${M19_CAPSULE_BOX_REDUCER_CORE_WGSL}
+@group(0) @binding(0) var<storage, read> input: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
+@compute @workgroup_size(1)
+fn main() {
+  var m19ReducerInput: array<vec4<f32>, 24>;
+  let m19ReducerCount = min(u32(input[0].x), 7u);
+  for (var i = 0u; i <= m19ReducerCount * 3u; i++) { m19ReducerInput[i] = input[i]; }
+  let m19Out = m19ReducerRun(m19ReducerInput);
+  for (var i = 0u; i < 7u; i++) { output[i] = m19Out[i]; }
 }`;
 
-const M19_CAPSULE_BOX_GJK_WGSL = `
+const M19_CAPSULE_BOX_GJK_CORE_WGSL = `
 // PhysX PCM's CapsuleV support is the core segment. Capsule radius and
 // contact distance are a separate classification margin, not support-point
 // inflation. semantics.x=radius; semantics.y=contactDistance.
-struct InputShape { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32>, initialDirection: vec4<f32>, semantics: vec4<f32> };
-struct Params { maxIterations: u32, simplexSize: u32, pad1: u32, pad2: u32 };
-@group(0) @binding(0) var<storage, read> shape: InputShape;
-@group(0) @binding(1) var<storage, read_write> result: array<vec4<f32>>;
-@group(0) @binding(2) var<uniform> params: Params;
+struct M19GjkShape { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32>, initialDirection: vec4<f32>, semantics: vec4<f32> };
+struct M19GjkParams { maxIterations: u32, simplexSize: u32, pad1: u32, pad2: u32 };
 
 struct SupportVertex { m: vec3<f32>, a: vec3<f32>, b: vec3<f32> };
 
-fn supportMinkowski(direction: vec3<f32>) -> SupportVertex {
+fn supportMinkowski(shape: M19GjkShape, direction: vec3<f32>) -> SupportVertex {
   let capsule = select(shape.p1.xyz, shape.p0.xyz, dot(shape.p0.xyz, direction) > dot(shape.p1.xyz, direction));
   let box = select(-shape.halfExtents.xyz, shape.halfExtents.xyz, direction < vec3<f32>(0.0));
   return SupportVertex(capsule - box, capsule, box);
 }
-fn coreSegmentBoxClosestPoints(closestSegment: ptr<function, vec3<f32>>, closestBox: ptr<function, vec3<f32>>) -> f32 {
+fn coreSegmentBoxClosestPoints(shape: M19GjkShape, closestSegment: ptr<function, vec3<f32>>, closestBox: ptr<function, vec3<f32>>) -> f32 {
   let axis = shape.p1.xyz - shape.p0.xyz;
   var low = 0.0; var high = 1.0;
   // Squared distance to an AABB is convex along a segment. This bounded
@@ -738,7 +810,7 @@ fn simplexClosestPoint(simplex: array<SupportVertex, 4>, count: u32) -> vec3<f32
   return closestPointOnTriangleBarycentric(simplex[0].m, simplex[1].m, simplex[2].m, 0u, 1u, 2u).point;
 }
 
-fn finite3(value: vec3<f32>) -> bool {
+fn m19GjkFinite3(value: vec3<f32>) -> bool {
   return all(value == value) && all(abs(value) < vec3<f32>(1.0e30));
 }
 
@@ -788,8 +860,9 @@ fn outsideFace(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, opposite: vec3<f32>) ->
   return dot(normal, -a) > 1.0e-7;
 }
 
-@compute @workgroup_size(1)
-fn main() {
+// Shared with the production narrowphase: SCENE_SPHERE_CONTACT_WGSL composes
+// this same source, so diagnostic and production execute one implementation.
+fn m19GjkRun(shape: M19GjkShape, params: M19GjkParams, base: u32, witnessBase: u32, result: ptr<storage, array<vec4<f32>>, read_write>) {
   var simplex: array<SupportVertex, 4>;
   var count = 0u;
   // PhysX passes the seed as its closest/search vector and samples capsule
@@ -810,26 +883,26 @@ fn main() {
   var witnessA = vec3<f32>(0.0); var witnessB = vec3<f32>(0.0); var witnessNormal = vec3<f32>(0.0); var witnessDistance = 0.0;
   var witnessValid = false;
   var witnessUsedClosestPairFallback = false;
-  if (!finite3(direction) || !finite3(shape.p0.xyz) || !finite3(shape.p1.xyz) || !finite3(shape.halfExtents.xyz) ||
+  if (!m19GjkFinite3(direction) || !m19GjkFinite3(shape.p0.xyz) || !m19GjkFinite3(shape.p1.xyz) || !m19GjkFinite3(shape.halfExtents.xyz) ||
       dot(shape.halfExtents.xyz, vec3<f32>(1.0)) <= 0.0) {
-    result[0] = vec4<f32>(f32(status), 0.0, 0.0, 0.0); result[1] = vec4<f32>(0.0); return;
+    (*result)[base] = vec4<f32>(f32(status), 0.0, 0.0, 0.0); (*result)[base + 1u] = vec4<f32>(0.0); return;
   }
   if (dot(direction, direction) < 1.0e-20) { direction = vec3<f32>(1.0, 0.0, 0.0); }
   direction = normalize(direction);
   for (var iteration = 0u; iteration < min(params.maxIterations, 32u); iteration++) {
     usedIterations = iteration + 1u;
-    let point = supportMinkowski(direction);
-    let traceBase = 14u + iteration * 16u;
+    let point = supportMinkowski(shape, direction);
+    let traceBase = base + 14u + iteration * 16u;
     let supportDot = dot(point.m, direction);
     if (params.pad1 != 0u) {
-      result[traceBase] = vec4<f32>(direction, supportDot);
-      result[traceBase + 1u] = vec4<f32>(point.a, 0.0);
-      result[traceBase + 2u] = vec4<f32>(point.b, 0.0);
-      result[traceBase + 3u] = vec4<f32>(point.m, 0.0);
+      (*result)[traceBase] = vec4<f32>(direction, supportDot);
+      (*result)[traceBase + 1u] = vec4<f32>(point.a, 0.0);
+      (*result)[traceBase + 2u] = vec4<f32>(point.b, 0.0);
+      (*result)[traceBase + 3u] = vec4<f32>(point.m, 0.0);
     }
-    if (!finite3(point.m) || !finite3(point.a) || !finite3(point.b)) {
+    if (!m19GjkFinite3(point.m) || !m19GjkFinite3(point.a) || !m19GjkFinite3(point.b)) {
       status = 3u;
-      if (params.pad1 != 0u) { result[traceBase + 13u] = vec4<f32>(f32(count),f32(count),0.0,3.0); }
+      if (params.pad1 != 0u) { (*result)[traceBase + 13u] = vec4<f32>(f32(count),f32(count),0.0,3.0); }
       break;
     }
     // PhysX GuGJKPenetration.h:204-212. v is the unit vector from the origin
@@ -842,7 +915,7 @@ fn main() {
     let vw = -supportDot / max(length(direction), 1.0e-30);
     if (vw > sumExpandedMargin || vw > dist * relDif) {
       var closestSegment = vec3<f32>(0.0); var closestBox = vec3<f32>(0.0);
-      let coreDistance = coreSegmentBoxClosestPoints(&closestSegment, &closestBox);
+      let coreDistance = coreSegmentBoxClosestPoints(shape, &closestSegment, &closestBox);
       // Native GuGJKPenetration: sumExpandedMargin = capsule radius +
       // contactDist; BoxV's PCM margin is not added to this predicate.
       status = select(0u, 1u, coreDistance <= shape.semantics.x + shape.semantics.y + 1.0e-6);
@@ -861,14 +934,14 @@ fn main() {
           witnessUsedClosestPairFallback = true;
         }
       }
-      if (params.pad1 != 0u) { result[traceBase + 13u] = vec4<f32>(f32(count),f32(count),0.0,1.0); }
+      if (params.pad1 != 0u) { (*result)[traceBase + 13u] = vec4<f32>(f32(count),f32(count),0.0,1.0); }
       break;
     } // SEPARATED core shapes.
     for (var shiftIndex = min(count, 3u); shiftIndex > 0u; shiftIndex--) { simplex[shiftIndex] = simplex[shiftIndex - 1u]; }
     simplex[0] = point; count = min(count + 1u, 4u);
     let countBeforeReduction = count;
     if (params.pad1 != 0u) {
-      for (var traceIndex = 0u; traceIndex < countBeforeReduction; traceIndex++) { result[traceBase + 4u + traceIndex] = vec4<f32>(simplex[traceIndex].m, 0.0); }
+      for (var traceIndex = 0u; traceIndex < countBeforeReduction; traceIndex++) { (*result)[traceBase + 4u + traceIndex] = vec4<f32>(simplex[traceIndex].m, 0.0); }
     }
     let ao = -simplex[0].m;
     var decision = 0u;
@@ -903,26 +976,26 @@ fn main() {
       // convergence test measures the new support against.
       dist = length(simplexClosestPoint(simplex, count));
     }
-    if (!finite3(direction)) { status = 3u; terminal = 3u; }
+    if (!m19GjkFinite3(direction)) { status = 3u; terminal = 3u; }
     if (terminal == 0u && dot(direction, direction) < 1.0e-20) { status = 2u; terminal = 2u; } // Core overlap; native PCM enters EPA.
     if (terminal == 0u && iteration + 1u == min(params.maxIterations, 32u)) { terminal = 5u; }
     if (params.pad1 != 0u) {
-      for (var traceIndex = 0u; traceIndex < count; traceIndex++) { result[traceBase + 8u + traceIndex] = vec4<f32>(simplex[traceIndex].m, 0.0); }
-      result[traceBase + 12u] = vec4<f32>(direction, 0.0);
-      result[traceBase + 13u] = vec4<f32>(f32(countBeforeReduction),f32(count),f32(decision),f32(terminal));
+      for (var traceIndex = 0u; traceIndex < count; traceIndex++) { (*result)[traceBase + 8u + traceIndex] = vec4<f32>(simplex[traceIndex].m, 0.0); }
+      (*result)[traceBase + 12u] = vec4<f32>(direction, 0.0);
+      (*result)[traceBase + 13u] = vec4<f32>(f32(countBeforeReduction),f32(count),f32(decision),f32(terminal));
     }
     if (terminal != 0u) { break; }
   }
   if (status == 3u && usedIterations < min(params.maxIterations, 32u)) { status = 3u; }
-  result[0] = vec4<f32>(f32(status), f32(usedIterations), f32(count), select(0.0, 1.0, status == 2u));
-  result[1] = vec4<f32>(direction, 0.0);
+  (*result)[base] = vec4<f32>(f32(status), f32(usedIterations), f32(count), select(0.0, 1.0, status == 2u));
+  (*result)[base + 1u] = vec4<f32>(direction, 0.0);
   for (var index = 0u; index < 4u; index++) {
     if (index < count) {
-      result[2u + index] = vec4<f32>(simplex[index].m, 0.0);
-      result[6u + index] = vec4<f32>(simplex[index].a, 0.0);
-      result[10u + index] = vec4<f32>(simplex[index].b, 0.0);
+      (*result)[base + 2u + index] = vec4<f32>(simplex[index].m, 0.0);
+      (*result)[base + 6u + index] = vec4<f32>(simplex[index].a, 0.0);
+      (*result)[base + 10u + index] = vec4<f32>(simplex[index].b, 0.0);
     } else {
-      result[2u + index] = vec4<f32>(0.0); result[6u + index] = vec4<f32>(0.0); result[10u + index] = vec4<f32>(0.0);
+      (*result)[base + 2u + index] = vec4<f32>(0.0); (*result)[base + 6u + index] = vec4<f32>(0.0); (*result)[base + 10u + index] = vec4<f32>(0.0);
     }
   }
   if (status == 1u && count > 0u && !witnessValid) {
@@ -979,23 +1052,32 @@ fn main() {
       witnessNormal = endpointDelta / witnessDistance;
     }
   }
-  result[526u] = vec4<f32>(witnessA, 0.0);
-  result[527u] = vec4<f32>(witnessB, 0.0);
-  result[528u] = vec4<f32>(witnessNormal, 0.0);
-  result[529u] = vec4<f32>(witnessDistance, f32(count), select(0.0, 1.0, witnessValid), select(0.0, 1.0, witnessUsedClosestPairFallback));
+  (*result)[witnessBase] = vec4<f32>(witnessA, 0.0);
+  (*result)[witnessBase + 1u] = vec4<f32>(witnessB, 0.0);
+  (*result)[witnessBase + 2u] = vec4<f32>(witnessNormal, 0.0);
+  (*result)[witnessBase + 3u] = vec4<f32>(witnessDistance, f32(count), select(0.0, 1.0, witnessValid), select(0.0, 1.0, witnessUsedClosestPairFallback));
+  return;
+}
+`;
+
+// Diagnostic entry point: loads the shared stage source from its bindings and
+// stores the same result array the production composition keeps in registers.
+const M19_CAPSULE_BOX_GJK_WGSL = `${M19_CAPSULE_BOX_GJK_CORE_WGSL}
+@group(0) @binding(0) var<storage, read> shape: M19GjkShape;
+@group(0) @binding(1) var<storage, read_write> result: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform> params: M19GjkParams;
+@compute @workgroup_size(1)
+fn main() {
+  m19GjkRun(shape, params, 0u, 526u, &result);
 }`;
 
 // Bounded test-only EPA over the support pairs preserved in the terminal GJK simplex.
-const M19_CAPSULE_BOX_EPA_WGSL = `
-struct InputShape { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32>, pad: vec4<f32> };
-struct Params { maxIterations: u32, simplexSize: u32, pad1: u32, pad2: u32 };
+const M19_CAPSULE_BOX_EPA_CORE_WGSL = `
+struct M19EpaShape { p0: vec4<f32>, p1: vec4<f32>, halfExtents: vec4<f32>, pad: vec4<f32> };
+struct M19EpaParams { maxIterations: u32, simplexSize: u32, pad1: u32, pad2: u32 };
 struct Vertex { m: vec3<f32>, a: vec3<f32>, b: vec3<f32> };
 struct Face { i0: u32, i1: u32, i2: u32, valid: u32, normal: vec3<f32>, distance: f32 };
 struct Edge { a: u32, b: u32 };
-@group(0) @binding(0) var<storage, read> shape: InputShape;
-@group(0) @binding(1) var<storage, read> simplex: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> result: array<vec4<f32>>;
-@group(0) @binding(3) var<uniform> params: Params;
 
 const MAX_EPA_VERTICES: u32 = 64u;
 const MAX_EPA_FACES: u32 = 128u;
@@ -1010,18 +1092,18 @@ const BARYCENTRIC_EPSILON: f32 = 1.0e-5;
 const BOOTSTRAP_SUPPORT_EPSILON: f32 = 1.0e-6;
 const BOOTSTRAP_VOLUME_EPSILON: f32 = 1.0e-6;
 
-fn finite3(v: vec3<f32>) -> bool { return all(v == v) && all(abs(v) < vec3<f32>(1.0e30)); }
+fn m19EpaFinite3(v: vec3<f32>) -> bool { return all(v == v) && all(abs(v) < vec3<f32>(1.0e30)); }
 fn finite1(v: f32) -> bool { return v == v && abs(v) < 1.0e30; }
-fn coreSupportA(d: vec3<f32>) -> vec3<f32> { return select(shape.p1.xyz, shape.p0.xyz, dot(shape.p0.xyz, d) > dot(shape.p1.xyz, d)); }
-fn coreSupportB(d: vec3<f32>) -> vec3<f32> { return select(-shape.halfExtents.xyz, shape.halfExtents.xyz, d < vec3<f32>(0.0)); }
+fn coreSupportA(shape: M19EpaShape, d: vec3<f32>) -> vec3<f32> { return select(shape.p1.xyz, shape.p0.xyz, dot(shape.p0.xyz, d) > dot(shape.p1.xyz, d)); }
+fn coreSupportB(shape: M19EpaShape, d: vec3<f32>) -> vec3<f32> { return select(-shape.halfExtents.xyz, shape.halfExtents.xyz, d < vec3<f32>(0.0)); }
 fn makeFace(vertices: ptr<function, array<Vertex, 64>>, i0: u32, i1: u32, i2: u32) -> Face {
   var face = Face(i0, i1, i2, 0u, vec3<f32>(0.0), 0.0);
   let a = (*vertices)[i0].m; let b = (*vertices)[i1].m; let c = (*vertices)[i2].m;
   var n = cross(b - a, c - a); let n2 = dot(n, n);
-  if (!finite3(n) || n2 <= GEOMETRY_EPSILON) { return face; }
+  if (!m19EpaFinite3(n) || n2 <= GEOMETRY_EPSILON) { return face; }
   n *= inverseSqrt(n2); var d = dot(n, a);
   if (d < 0.0) { let swap = face.i1; face.i1 = face.i2; face.i2 = swap; n = -n; d = -d; }
-  if (!finite3(n) || !finite1(d)) { return face; }
+  if (!m19EpaFinite3(n) || !finite1(d)) { return face; }
   face.normal = n; face.distance = d; face.valid = 1u; return face;
 }
 fn pushHorizonEdge(edges: ptr<function, array<Edge, 192>>, edgeCount: ptr<function, u32>, a: u32, b: u32) -> u32 {
@@ -1036,28 +1118,29 @@ fn pushHorizonEdge(edges: ptr<function, array<Edge, 192>>, edgeCount: ptr<functi
 }
 fn barycentric(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
   let n = cross(b-a,c-a); let n2 = dot(n,n);
-  if (!finite3(n) || n2 <= GEOMETRY_EPSILON) { return vec3<f32>(-1.0); }
+  if (!m19EpaFinite3(n) || n2 <= GEOMETRY_EPSILON) { return vec3<f32>(-1.0); }
   let wa = dot(n,cross(b-p,c-p)) / n2;
   let wb = dot(n,cross(c-p,a-p)) / n2;
   return vec3<f32>(wa,wb,1.0-wa-wb);
 }
 fn validBarycentric(w: vec3<f32>) -> bool {
   let sum = w.x+w.y+w.z;
-  return finite3(w) && all(w >= vec3<f32>(-BARYCENTRIC_EPSILON)) && all(w <= vec3<f32>(1.0+BARYCENTRIC_EPSILON)) && abs(sum-1.0) <= BARYCENTRIC_EPSILON;
+  return m19EpaFinite3(w) && all(w >= vec3<f32>(-BARYCENTRIC_EPSILON)) && all(w <= vec3<f32>(1.0+BARYCENTRIC_EPSILON)) && abs(sum-1.0) <= BARYCENTRIC_EPSILON;
 }
 
-@compute @workgroup_size(1)
-fn main() {
+// Shared with the production narrowphase: SCENE_SPHERE_CONTACT_WGSL composes
+// this same source, so diagnostic and production execute one implementation.
+fn m19EpaRun(shape: M19EpaShape, simplex: array<vec4<f32>, 12>, params: M19EpaParams, base: u32, result: ptr<storage, array<vec4<f32>>, read_write>) {
   var vertices: array<Vertex, 64>; var faces: array<Face, 128>; var edges: array<Edge, 192>;
   var vertexCount = params.simplexSize; var faceCount = 0u; var status = 3u; var iterations = 0u;
   var maxHorizonEdges = 0u; var duplicateSupportEncountered = 0u; var postConvergenceFailure = 0u;
   var bootstrapStatus = 0u; var bootstrapCandidate = 0xffffffffu; var bootstrapVolume = 0.0;
-  if (params.simplexSize != 3u && params.simplexSize != 4u) { result[0] = vec4<f32>(8.0,0.0,0.0,0.0); result[390] = vec4<f32>(8.0, f32(bootstrapCandidate), bootstrapVolume, 0.0); return; }
+  if (params.simplexSize != 3u && params.simplexSize != 4u) { (*result)[base] = vec4<f32>(8.0,0.0,0.0,0.0); if (params.pad2 == 0u) { (*result)[base + 390u] = vec4<f32>(8.0, f32(bootstrapCandidate), bootstrapVolume, 0.0); } return; }
   for (var i = 0u; i < params.simplexSize; i++) {
     vertices[i] = Vertex(simplex[i].xyz, simplex[4u+i].xyz, simplex[8u+i].xyz);
-    if (!finite3(vertices[i].m) || !finite3(vertices[i].a) || !finite3(vertices[i].b) ||
+    if (!m19EpaFinite3(vertices[i].m) || !m19EpaFinite3(vertices[i].a) || !m19EpaFinite3(vertices[i].b) ||
         length(vertices[i].m - (vertices[i].a - vertices[i].b)) > 1.0e-5) {
-      result[0] = vec4<f32>(7.0,0.0,0.0,0.0); result[390] = vec4<f32>(7.0, f32(bootstrapCandidate), bootstrapVolume, 0.0); return;
+      (*result)[base] = vec4<f32>(7.0,0.0,0.0,0.0); if (params.pad2 == 0u) { (*result)[base + 390u] = vec4<f32>(7.0, f32(bootstrapCandidate), bootstrapVolume, 0.0); } return;
     }
   }
   if (params.simplexSize == 3u) {
@@ -1067,7 +1150,7 @@ fn main() {
     // line simplex with one deterministic perpendicular support before the
     // native-compatible size-3 expansion. This is a topology repair only; it
     // does not change geometry, margins, or classification thresholds.
-    if (!finite3(normal) || n2 <= BOOTSTRAP_VOLUME_EPSILON) {
+    if (!m19EpaFinite3(normal) || n2 <= BOOTSTRAP_VOLUME_EPSILON) {
       var baseI = 0u; var baseJ = 1u; var bestD2 = dot(vertices[1].m - vertices[0].m, vertices[1].m - vertices[0].m);
       let d02 = dot(vertices[2].m - vertices[0].m, vertices[2].m - vertices[0].m);
       let d12 = dot(vertices[2].m - vertices[1].m, vertices[2].m - vertices[1].m);
@@ -1077,15 +1160,15 @@ fn main() {
       let repairDirs = array<vec3<f32>,6>(vec3<f32>(1.0,0.0,0.0), vec3<f32>(-1.0,0.0,0.0), vec3<f32>(0.0,1.0,0.0), vec3<f32>(0.0,-1.0,0.0), vec3<f32>(0.0,0.0,1.0), vec3<f32>(0.0,0.0,-1.0));
       var repaired = false;
       for (var ri = 0u; ri < 6u; ri++) {
-        let sa = coreSupportA(repairDirs[ri]); let sb = coreSupportB(repairDirs[ri]); let sm = sa-sb;
+        let sa = coreSupportA(shape, repairDirs[ri]); let sb = coreSupportB(shape, repairDirs[ri]); let sm = sa-sb;
         let rn = cross(sm-baseA.m, baseB.m-baseA.m); let rd2 = dot(sm-baseA.m,sm-baseA.m);
-        if (finite3(sm) && rd2 > BOOTSTRAP_SUPPORT_EPSILON && dot(rn,rn) > BOOTSTRAP_VOLUME_EPSILON) {
+        if (m19EpaFinite3(sm) && rd2 > BOOTSTRAP_SUPPORT_EPSILON && dot(rn,rn) > BOOTSTRAP_VOLUME_EPSILON) {
           vertices[0] = baseA; vertices[1] = baseB; vertices[2] = Vertex(sm,sa,sb); repaired = true; break;
         }
       }
       if (!repaired) {
-        for (var ti = 0u; ti < 3u; ti++) { result[395u+ti] = vec4<f32>(vertices[ti].m,0.0); result[398u+ti] = vec4<f32>(vertices[ti].a,0.0); result[401u+ti] = vec4<f32>(vertices[ti].b,0.0); }
-        result[0] = vec4<f32>(9.0,0.0,3.0,0.0); result[390] = vec4<f32>(9.0, f32(bootstrapCandidate), bootstrapVolume, n2); return;
+        if (params.pad2 == 0u) { for (var ti = 0u; ti < 3u; ti++) { (*result)[base + 395u+ti] = vec4<f32>(vertices[ti].m,0.0); (*result)[base + 398u+ti] = vec4<f32>(vertices[ti].a,0.0); (*result)[base + 401u+ti] = vec4<f32>(vertices[ti].b,0.0); } }
+        (*result)[base] = vec4<f32>(9.0,0.0,3.0,0.0); if (params.pad2 == 0u) { (*result)[base + 390u] = vec4<f32>(9.0, f32(bootstrapCandidate), bootstrapVolume, n2); } return;
       }
       e0 = vertices[1].m - vertices[0].m; e1 = vertices[2].m - vertices[0].m; normal = cross(e0,e1); n2 = dot(normal,normal);
     }
@@ -1095,9 +1178,9 @@ fn main() {
     var sawDuplicate = false; var sawCoplanar = false; var accepted = false;
     for (var ci = 0u; ci < 8u; ci++) {
       let d = directions[ci];
-      if (!finite3(d) || dot(d,d) <= BOOTSTRAP_SUPPORT_EPSILON) { sawCoplanar = true; continue; }
-      let sa = coreSupportA(d); let sb = coreSupportB(d); let sm = sa-sb;
-      if (!finite3(sa) || !finite3(sb) || !finite3(sm) || length(sm-(sa-sb)) > BOOTSTRAP_SUPPORT_EPSILON) { continue; }
+      if (!m19EpaFinite3(d) || dot(d,d) <= BOOTSTRAP_SUPPORT_EPSILON) { sawCoplanar = true; continue; }
+      let sa = coreSupportA(shape, d); let sb = coreSupportB(shape, d); let sm = sa-sb;
+      if (!m19EpaFinite3(sa) || !m19EpaFinite3(sb) || !m19EpaFinite3(sm) || length(sm-(sa-sb)) > BOOTSTRAP_SUPPORT_EPSILON) { continue; }
       var duplicate = false;
       for (var vi = 0u; vi < 3u; vi++) { if (length(vertices[vi].m-sm) <= BOOTSTRAP_SUPPORT_EPSILON) { duplicate = true; } }
       if (duplicate) { sawDuplicate = true; continue; }
@@ -1107,24 +1190,24 @@ fn main() {
     }
     if (!accepted) {
       let failure = select(10u,9u,sawDuplicate && !sawCoplanar);
-      result[0] = vec4<f32>(f32(failure),0.0,3.0,0.0); result[390] = vec4<f32>(f32(failure),f32(bootstrapCandidate),bootstrapVolume,0.0); return;
+      (*result)[base] = vec4<f32>(f32(failure),0.0,3.0,0.0); if (params.pad2 == 0u) { (*result)[base + 390u] = vec4<f32>(f32(failure),f32(bootstrapCandidate),bootstrapVolume,0.0); } return;
     }
   }
   let vol6 = abs(dot(vertices[1].m - vertices[0].m, cross(vertices[2].m - vertices[0].m, vertices[3].m - vertices[0].m)));
-  if (!finite1(vol6) || vol6 <= 1.0e-8) { result[0] = vec4<f32>(1.0,0.0,4.0,0.0); return; }
+  if (!finite1(vol6) || vol6 <= 1.0e-8) { (*result)[base] = vec4<f32>(1.0,0.0,4.0,0.0); return; }
   let center = (vertices[0].m + vertices[1].m + vertices[2].m + vertices[3].m) * 0.25;
   let indices = array<vec3<u32>,4>(vec3<u32>(0u,1u,2u),vec3<u32>(0u,3u,1u),vec3<u32>(0u,2u,3u),vec3<u32>(1u,3u,2u));
   for (var i = 0u; i < 4u; i++) {
     var f = makeFace(&vertices, indices[i].x, indices[i].y, indices[i].z);
-    if (f.valid == 0u) { result[0] = vec4<f32>(1.0,0.0,4.0,f32(faceCount)); return; }
+    if (f.valid == 0u) { (*result)[base] = vec4<f32>(1.0,0.0,4.0,f32(faceCount)); return; }
     if (dot(f.normal, center - vertices[f.i0].m) > 0.0) {
       let swap = f.i1; f.i1 = f.i2; f.i2 = swap; f.normal = -f.normal; f.distance = dot(f.normal, vertices[f.i0].m);
     }
-    if (f.distance < -1.0e-6) { result[0] = vec4<f32>(1.0,0.0,4.0,f32(faceCount)); return; }
+    if (f.distance < -1.0e-6) { (*result)[base] = vec4<f32>(1.0,0.0,4.0,f32(faceCount)); return; }
     f.distance = max(f.distance, 0.0); faces[faceCount] = f; faceCount++;
   }
   for (var i = 0u; i < 4u; i++) {
-    if (dot(faces[i].normal, -vertices[faces[i].i0].m) > 1.0e-5) { result[0] = vec4<f32>(1.0,0.0,4.0,f32(faceCount)); return; }
+    if (dot(faces[i].normal, -vertices[faces[i].i0].m) > 1.0e-5) { (*result)[base] = vec4<f32>(1.0,0.0,4.0,f32(faceCount)); return; }
   }
   var finalFace = Face(0u,0u,0u,0u,vec3<f32>(0.0),0.0);
   var statusNow = 3u;
@@ -1134,16 +1217,16 @@ fn main() {
       if (faces[fi].valid != 0u && faces[fi].distance < closestDistance - 1.0e-7) { closestIndex = fi; closestDistance = faces[fi].distance; }
     }
     if (closestIndex == 0xffffffffu) { statusNow = 2u; break; }
-    let f = faces[closestIndex]; let sa = coreSupportA(f.normal); let sb = coreSupportB(f.normal); let sm = sa - sb;
+    let f = faces[closestIndex]; let sa = coreSupportA(shape, f.normal); let sb = coreSupportB(shape, f.normal); let sm = sa - sb;
     let supportDistance = dot(sm, f.normal); let delta = supportDistance - f.distance;
-    let traceBase = 7u + iteration * 8u;
+    let traceBase = base + 7u + iteration * 8u;
     if (params.pad1 != 0u) {
-      result[traceBase] = vec4<f32>(f.distance,supportDistance,delta,f32(closestIndex));
-      result[traceBase + 1u] = vec4<f32>(sa,0.0); result[traceBase + 2u] = vec4<f32>(sb,0.0); result[traceBase + 3u] = vec4<f32>(sm,0.0);
-      result[traceBase + 4u] = vec4<f32>(f.normal,f.distance);
-      result[traceBase + 5u] = vec4<f32>(f32(f.i0),f32(f.i1),f32(f.i2),0.0);
+      (*result)[traceBase] = vec4<f32>(f.distance,supportDistance,delta,f32(closestIndex));
+      (*result)[traceBase + 1u] = vec4<f32>(sa,0.0); (*result)[traceBase + 2u] = vec4<f32>(sb,0.0); (*result)[traceBase + 3u] = vec4<f32>(sm,0.0);
+      (*result)[traceBase + 4u] = vec4<f32>(f.normal,f.distance);
+      (*result)[traceBase + 5u] = vec4<f32>(f32(f.i0),f32(f.i1),f32(f.i2),0.0);
     }
-    if (!finite3(sm) || !finite1(supportDistance) || !finite1(delta)) { statusNow = 7u; break; }
+    if (!m19EpaFinite3(sm) || !finite1(supportDistance) || !finite1(delta)) { statusNow = 7u; break; }
     if (delta <= EPA_EPSILON) {
       // A coplanar polygon can be represented by multiple triangles. Plane
       // distance alone may choose a triangle whose plane projection lies just
@@ -1159,7 +1242,7 @@ fn main() {
           if (candidate.valid != 0u && candidate.distance <= f.distance + EPA_EPSILON) {
             let candidateProjection = candidate.normal * candidate.distance;
             let candidateWeights = barycentric(candidateProjection,vertices[candidate.i0].m,vertices[candidate.i1].m,vertices[candidate.i2].m);
-            let candidateSupport = coreSupportA(candidate.normal) - coreSupportB(candidate.normal);
+            let candidateSupport = coreSupportA(shape, candidate.normal) - coreSupportB(shape, candidate.normal);
             if (validBarycentric(candidateWeights) && dot(candidateSupport,candidate.normal) - candidate.distance <= EPA_EPSILON) {
               convergedFace = candidate; convergedProjection = candidateProjection; convergedWeights = candidateWeights;
             }
@@ -1168,12 +1251,12 @@ fn main() {
       }
       finalFace = convergedFace; statusNow = select(7u,0u,validBarycentric(convergedWeights));
       if (statusNow == 7u) { postConvergenceFailure = 1u; }
-      if (params.pad1 != 0u) { result[traceBase + 7u] = vec4<f32>(0.0,0.0,f32(vertexCount),f32(statusNow)); }
+      if (params.pad1 != 0u) { (*result)[traceBase + 7u] = vec4<f32>(0.0,0.0,f32(vertexCount),f32(statusNow)); }
       break;
     }
     var duplicate = false;
     for (var vi = 0u; vi < vertexCount; vi++) { if (length(vertices[vi].m-sm) <= 1.0e-6) { duplicate = true; } }
-    if (duplicate) { duplicateSupportEncountered = 1u; statusNow = 7u; if (params.pad1 != 0u) { result[traceBase + 7u] = vec4<f32>(1.0,0.0,0.0,f32(statusNow)); } break; }
+    if (duplicate) { duplicateSupportEncountered = 1u; statusNow = 7u; if (params.pad1 != 0u) { (*result)[traceBase + 7u] = vec4<f32>(1.0,0.0,0.0,f32(statusNow)); } break; }
     if (vertexCount >= MAX_EPA_VERTICES) { statusNow = 4u; break; }
     let newIndex = vertexCount; vertices[newIndex] = Vertex(sm,sa,sb); vertexCount++;
     var edgeCount = 0u; var kept: array<Face,128>; var keptCount = 0u; var visibleCount = 0u; var edgeError = false; var edgeCapacityError = false;
@@ -1189,7 +1272,7 @@ fn main() {
       } else if (old.valid != 0u) { kept[keptCount] = old; keptCount++; }
     }
     maxHorizonEdges = max(maxHorizonEdges, edgeCount);
-    if (params.pad1 != 0u) { result[traceBase + 6u] = vec4<f32>(f32(visibleCount),f32(edgeCount),f32(vertexCount),f32(faceCount)); }
+    if (params.pad1 != 0u) { (*result)[traceBase + 6u] = vec4<f32>(f32(visibleCount),f32(edgeCount),f32(vertexCount),f32(faceCount)); }
     if (edgeError) { statusNow = select(7u,6u,edgeCapacityError); break; }
     if (visibleCount == 0u || edgeCount == 0u) { statusNow = 2u; break; }
     if (keptCount + edgeCount > MAX_EPA_FACES) { statusNow = 5u; break; }
@@ -1199,7 +1282,7 @@ fn main() {
       if (nf.valid == 0u) { statusNow = 7u; break; }
       faces[faceCount] = nf; faceCount++;
     }
-    if (params.pad1 != 0u) { result[traceBase + 7u] = vec4<f32>(0.0,f32(edgeCount),f32(vertexCount),f32(statusNow)); }
+    if (params.pad1 != 0u) { (*result)[traceBase + 7u] = vec4<f32>(0.0,f32(edgeCount),f32(vertexCount),f32(statusNow)); }
     if (statusNow == 7u) { break; }
   }
   if (statusNow == 0u) {
@@ -1207,28 +1290,44 @@ fn main() {
     var w = barycentric(projection,vertices[finalFace.i0].m,vertices[finalFace.i1].m,vertices[finalFace.i2].m);
     let ba = vertices[finalFace.i0].m; let bb = vertices[finalFace.i1].m; let bc = vertices[finalFace.i2].m;
     let edgeAB = bb - ba; let edgeAC = bc - ba; let rawDenominator = dot(edgeAB,edgeAB) * dot(edgeAC,edgeAC) - dot(edgeAB,edgeAC) * dot(edgeAB,edgeAC);
-    result[392] = vec4<f32>(w,dot(w,vec3<f32>(1.0)));
-    result[393] = vec4<f32>(projection,rawDenominator);
-    result[394] = vec4<f32>(edgeAB,length(cross(edgeAB,edgeAC)));
-    result[395] = vec4<f32>(vertices[finalFace.i0].m,0.0); result[396] = vec4<f32>(vertices[finalFace.i1].m,0.0); result[397] = vec4<f32>(vertices[finalFace.i2].m,0.0);
-    result[398] = vec4<f32>(vertices[finalFace.i0].a,0.0); result[399] = vec4<f32>(vertices[finalFace.i1].a,0.0); result[400] = vec4<f32>(vertices[finalFace.i2].a,0.0);
-    result[401] = vec4<f32>(vertices[finalFace.i0].b,0.0); result[402] = vec4<f32>(vertices[finalFace.i1].b,0.0); result[403] = vec4<f32>(vertices[finalFace.i2].b,0.0);
+    if (params.pad2 == 0u) { (*result)[base + 392u] = vec4<f32>(w,dot(w,vec3<f32>(1.0))); }
+    if (params.pad2 == 0u) { (*result)[base + 393u] = vec4<f32>(projection,rawDenominator); }
+    if (params.pad2 == 0u) { (*result)[base + 394u] = vec4<f32>(edgeAB,length(cross(edgeAB,edgeAC))); }
+    if (params.pad2 == 0u) { (*result)[base + 395u] = vec4<f32>(vertices[finalFace.i0].m,0.0); (*result)[base + 396u] = vec4<f32>(vertices[finalFace.i1].m,0.0); (*result)[base + 397u] = vec4<f32>(vertices[finalFace.i2].m,0.0); }
+    if (params.pad2 == 0u) { (*result)[base + 398u] = vec4<f32>(vertices[finalFace.i0].a,0.0); (*result)[base + 399u] = vec4<f32>(vertices[finalFace.i1].a,0.0); (*result)[base + 400u] = vec4<f32>(vertices[finalFace.i2].a,0.0); }
+    if (params.pad2 == 0u) { (*result)[base + 401u] = vec4<f32>(vertices[finalFace.i0].b,0.0); (*result)[base + 402u] = vec4<f32>(vertices[finalFace.i1].b,0.0); (*result)[base + 403u] = vec4<f32>(vertices[finalFace.i2].b,0.0); }
     if (!validBarycentric(w)) { statusNow = 7u; postConvergenceFailure = 1u; }
     else {
       w = max(w,vec3<f32>(0.0)); w /= max(w.x+w.y+w.z,1.0e-20);
       let wa = vertices[finalFace.i0].a*w.x + vertices[finalFace.i1].a*w.y + vertices[finalFace.i2].a*w.z;
       let wb = vertices[finalFace.i0].b*w.x + vertices[finalFace.i1].b*w.y + vertices[finalFace.i2].b*w.z;
-      if (!finite3(wa) || !finite3(wb)) { statusNow = 7u; postConvergenceFailure = 2u; }
+      if (!m19EpaFinite3(wa) || !m19EpaFinite3(wb)) { statusNow = 7u; postConvergenceFailure = 2u; }
       else {
-        result[1] = vec4<f32>(f32(finalFace.i0),f32(finalFace.i1),f32(finalFace.i2),finalFace.distance);
-        result[2] = vec4<f32>(finalFace.normal,0.0); result[3] = vec4<f32>(w,dot(w,vec3<f32>(1.0)));
-        result[4] = vec4<f32>(wa,0.0); result[5] = vec4<f32>(wb,0.0); result[6] = vec4<f32>(wa-wb,0.0);
+        (*result)[base + 1u] = vec4<f32>(f32(finalFace.i0),f32(finalFace.i1),f32(finalFace.i2),finalFace.distance);
+        (*result)[base + 2u] = vec4<f32>(finalFace.normal,0.0); (*result)[base + 3u] = vec4<f32>(w,dot(w,vec3<f32>(1.0)));
+        (*result)[base + 4u] = vec4<f32>(wa,0.0); (*result)[base + 5u] = vec4<f32>(wb,0.0); (*result)[base + 6u] = vec4<f32>(wa-wb,0.0);
       }
     }
   }
-  result[0] = vec4<f32>(f32(statusNow),f32(iterations),f32(vertexCount),f32(faceCount));
-  result[390] = vec4<f32>(f32(bootstrapStatus),f32(bootstrapCandidate),bootstrapVolume,0.0);
-  result[391] = vec4<f32>(f32(maxHorizonEdges), f32(duplicateSupportEncountered), f32(postConvergenceFailure), 0.0);
+  (*result)[base] = vec4<f32>(f32(statusNow),f32(iterations),f32(vertexCount),f32(faceCount));
+  if (params.pad2 == 0u) { (*result)[base + 390u] = vec4<f32>(f32(bootstrapStatus),f32(bootstrapCandidate),bootstrapVolume,0.0); }
+  if (params.pad2 == 0u) { (*result)[base + 391u] = vec4<f32>(f32(maxHorizonEdges), f32(duplicateSupportEncountered), f32(postConvergenceFailure), 0.0); }
+  return;
+}
+`;
+
+// Diagnostic entry point: loads the shared stage source from its bindings and
+// hands the storage result buffer straight through to the shared stage body.
+const M19_CAPSULE_BOX_EPA_WGSL = `${M19_CAPSULE_BOX_EPA_CORE_WGSL}
+@group(0) @binding(0) var<storage, read> shape: M19EpaShape;
+@group(0) @binding(1) var<storage, read> simplex: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> result: array<vec4<f32>>;
+@group(0) @binding(3) var<uniform> params: M19EpaParams;
+@compute @workgroup_size(1)
+fn main() {
+  var m19Simplex: array<vec4<f32>, 12>;
+  for (var i = 0u; i < 12u; i++) { m19Simplex[i] = simplex[i]; }
+  m19EpaRun(shape, m19Simplex, params, 0u, &result);
 }`;
 
 // Mirrors PhysX 5.11 PxDefaultSimulationFilterShader plus PxScene's
@@ -1304,6 +1403,7 @@ struct PairState { count: atomic<u32>, overflow: atomic<u32>, contactOverflow: a
 @group(0) @binding(4) var<storage, read_write> pairOutput: array<u32>;
 @group(0) @binding(5) var<uniform> params: Params;
 @group(0) @binding(6) var<storage, read_write> contactOutput: array<u32>;
+@group(0) @binding(7) var<storage, read_write> m19CapsuleBoxScratch: array<vec4<f32>>;
 
 fn applyOp(op: u32, a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
   switch op {
@@ -1395,15 +1495,25 @@ fn sphereBox(sphere: u32, box: u32, sphereFirst: bool) -> Penetration {
 }
 
 struct Segment { pointA: vec3<f32>, pointB: vec3<f32>, radius: f32 };
-fn capsuleSegment(index: u32) -> Segment {
+// Capsule centre and axis BEFORE the +/- halfHeight offset is applied. The
+// offset must be added at the precision of the frame being worked in, so the
+// world form (capsuleSegment) and the box-local form (m19CapsuleBoxSegmentOf)
+// share this field read but differ in where they apply it.
+struct CapsuleCore { center: vec3<f32>, axis: vec3<f32>, halfHeight: f32, radius: f32 };
+
+fn capsuleCoreOf(index: u32) -> CapsuleCore {
   let actor = vec3<f32>(bitcast<f32>(shapes[index + 4u]), bitcast<f32>(shapes[index + 5u]), bitcast<f32>(shapes[index + 6u]));
   let actorRotation = vec4<f32>(bitcast<f32>(shapes[index + 8u]), bitcast<f32>(shapes[index + 9u]), bitcast<f32>(shapes[index + 10u]), bitcast<f32>(shapes[index + 11u]));
   let localPosition = vec3<f32>(bitcast<f32>(shapes[index + 12u]), bitcast<f32>(shapes[index + 13u]), bitcast<f32>(shapes[index + 14u]));
   let localRotation = vec4<f32>(bitcast<f32>(shapes[index + 16u]), bitcast<f32>(shapes[index + 17u]), bitcast<f32>(shapes[index + 18u]), bitcast<f32>(shapes[index + 19u]));
   let center = actor + rotateByQuaternion(actorRotation, localPosition);
-  let halfHeight = bitcast<f32>(shapes[index + 25u]);
   let axis = rotateByQuaternion(actorRotation, rotateByQuaternion(localRotation, vec3<f32>(1.0, 0.0, 0.0)));
-  return Segment(center - axis * halfHeight, center + axis * halfHeight, bitcast<f32>(shapes[index + 3u]));
+  return CapsuleCore(center, axis, bitcast<f32>(shapes[index + 25u]), bitcast<f32>(shapes[index + 3u]));
+}
+
+fn capsuleSegment(index: u32) -> Segment {
+  let core = capsuleCoreOf(index);
+  return Segment(core.center - core.axis * core.halfHeight, core.center + core.axis * core.halfHeight, core.radius);
 }
 
 fn sphereCenter(index: u32) -> vec3<f32> {
@@ -1829,6 +1939,317 @@ fn boxBoxManifold(a: u32, b: u32, direction: vec3<f32>, contactDistance: f32) ->
   return result;
 }
 
+// ---------------------------------------------------------------------------
+// M19 capsule/box production dispatch.
+//
+// These are the same stage sources the diagnostic modules re-compose below, so
+// production narrowphase and the diagnostics execute one implementation of GJK,
+// EPA, reference-feature, VF, EE and manifold reduction rather than two copies
+// that could drift apart. SAT is not part of the PhysX capsule/box feature path
+// (GuPCMContactCapsuleBox goes GJK -> witness -> feature -> VF -> EE -> reduce),
+// so it deliberately stays diagnostic-only.
+// ---------------------------------------------------------------------------
+${M19_CAPSULE_BOX_FEATURE_CORE_WGSL}${M19_CAPSULE_BOX_VF_CORE_WGSL}${M19_CAPSULE_BOX_EE_CORE_WGSL}${M19_CAPSULE_BOX_REDUCER_CORE_WGSL}${M19_CAPSULE_BOX_GJK_CORE_WGSL}${M19_CAPSULE_BOX_EPA_CORE_WGSL}
+
+// One 19-vec4 scratch region per pair, indexed by pairIndex:
+//   [base + 0 .. base + 13]   GJK result header + simplex (EPA overwrites 0..6)
+//   [base + 7 .. base + 6]    EPA result; overlaps the GJK header by design
+//   [base + 14 .. base + 17]  GJK witness; never touched by EPA
+//   [base + 18]               marker (gjkStatus, useEpa, witnessValid, epaStatus)
+// Both stages need a ptr<storage,...> result, which WGSL cannot form for a
+// private array. Production sets pad1 = 0 and pad2 = 1 so neither stage writes
+// its iteration trace or EPA telemetry slots, and a pair can never write
+// outside its own region.
+const M19_CAPSULE_BOX_SCRATCH_STRIDE: u32 = 19u;
+
+struct M19ActorPose { position: vec3<f32>, rotation: vec4<f32> };
+struct M19BoxFrame { center: vec3<f32>, rotation: vec4<f32>, invRotation: vec4<f32>, halfExtents: vec3<f32> };
+struct M19CapsuleBoxResult {
+  count: u32,
+  overlap: u32,
+  direction: vec3<f32>,
+  depth: f32,
+  points: array<vec3<f32>, 4>,
+  normals: array<vec3<f32>, 4>,
+  separations: array<f32, 4>,
+};
+
+// quatMul matches main.js: q = a * b.
+fn m19QuatMul(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+  return vec4<f32>(a.w*b.x + a.x*b.w + a.y*b.z - a.z*b.y,
+                   a.w*b.y + a.y*b.w + a.z*b.x - a.x*b.z,
+                   a.w*b.z + a.z*b.w + a.x*b.y - a.y*b.x,
+                   a.w*b.w - a.x*b.x - a.y*b.y - a.z*b.z);
+}
+
+// actor pose * shape local pose, i.e. composePose() in the example harness.
+fn m19ActorPoseOf(index: u32) -> M19ActorPose {
+  let actorRotation = vec4<f32>(bitcast<f32>(shapes[index + 8u]), bitcast<f32>(shapes[index + 9u]),
+    bitcast<f32>(shapes[index + 10u]), bitcast<f32>(shapes[index + 11u]));
+  let localRotation = vec4<f32>(bitcast<f32>(shapes[index + 16u]), bitcast<f32>(shapes[index + 17u]),
+    bitcast<f32>(shapes[index + 18u]), bitcast<f32>(shapes[index + 19u]));
+  let localPosition = vec3<f32>(bitcast<f32>(shapes[index + 12u]), bitcast<f32>(shapes[index + 13u]),
+    bitcast<f32>(shapes[index + 14u]));
+  let actorPosition = vec3<f32>(bitcast<f32>(shapes[index + 4u]), bitcast<f32>(shapes[index + 5u]),
+    bitcast<f32>(shapes[index + 6u]));
+  return M19ActorPose(actorPosition + rotateByQuaternion(actorRotation, localPosition),
+    m19QuatMul(actorRotation, localRotation));
+}
+
+// The diagnostic's box-local frames use boxPose.rotation = actorRotation *
+// localRotation, so production must compose the same pose rather than reading
+// actorRotation alone (which is all the sphere/box paths need).
+fn m19BoxFrameOf(box: u32) -> M19BoxFrame {
+  let pose = m19ActorPoseOf(box);
+  let halfExtents = vec3<f32>(bitcast<f32>(shapes[box + 3u]), bitcast<f32>(shapes[box + 25u]), bitcast<f32>(shapes[box + 26u]));
+  return M19BoxFrame(pose.position, pose.rotation, vec4<f32>(-pose.rotation.xyz, pose.rotation.w), halfExtents);
+}
+
+// Box-local capsule segment. main.js builds it from world endpoints, so the
+// ordering must stay pointA = -halfHeight, pointB = +halfHeight.
+//
+// PhysX evaluates this as boxInv.transform(capsule endpoint): the box centre is
+// subtracted from the capsule centre FIRST - two world f32 values on the same
+// ulp grid, so that difference is exact - and only then are the
+// +/- halfHeight * axis offsets applied at magnitude ~1. Building the world
+// endpoints first, as capsuleSegment does for the world-space paths, rounds
+// center +/- axis * halfHeight onto the world grid before the subtraction can
+// undo it: at |x| ~ 1256 the f32 ulp is 1.22e-4, so up to 6.1e-5 of error was
+// baked into every box-local witness point that GJK, EPA, VF and EE consume
+// (segment feeds M19GjkShape, M19EpaShape, FaceInput and EdgeInput).
+// Measured consequence: the "near-parallel-edge" capsule/box fixture reported a
+// 5.68e-5 PxGenerateContacts separation delta - 0.93 * ulp(1256) - while its
+// positions and normals matched exactly, because the VF localPointA inherits the
+// quantised endpoint. Subtracting first removes it, and the emitted world
+// contact point is unchanged: both orders land in the same world f32 cell.
+fn m19CapsuleBoxSegmentOf(frame: M19BoxFrame, capsule: u32) -> Segment {
+  let core = capsuleCoreOf(capsule);
+  let centerBox = rotateByQuaternion(frame.invRotation, core.center - frame.center);
+  let axisBox = rotateByQuaternion(frame.invRotation, core.axis);
+  return Segment(centerBox - axisBox * core.halfHeight, centerBox + axisBox * core.halfHeight, core.radius);
+}
+
+// boxPointToCapsuleLocal(pointBox, capsulePose, boxPose).
+fn m19BoxToCapsuleLocal(frame: M19BoxFrame, pose: M19ActorPose, pointBox: vec3<f32>) -> vec3<f32> {
+  let world = frame.center + rotateByQuaternion(frame.rotation, pointBox);
+  return rotateByQuaternion(vec4<f32>(-pose.rotation.xyz, pose.rotation.w), world - pose.position);
+}
+
+// GJK (+EPA) for one capsule/box pair, run by m19CapsuleBoxPrepass.
+fn m19CapsuleBoxResolve(capsule: u32, box: u32, base: u32) {
+  // DEBUG SENTINEL: overwritten by the real marker at the end of this function,
+  // so a pair that never reached the prepass reads back as all -1. Remove before
+  // the final gate run.
+  m19CapsuleBoxScratch[base + 18u] = vec4<f32>(-1.0, -1.0, -1.0, -1.0);
+  let frame = m19BoxFrameOf(box);
+  let segment = m19CapsuleBoxSegmentOf(frame, capsule);
+  let contactDistance = bitcast<f32>(shapes[capsule + 28u]) + bitcast<f32>(shapes[box + 28u]);
+  // GJK seed: PhysX GuPCMContactCapsuleBox.cpp:286
+  //   const Vec3V initialSearchDir = V3Sub(capsule.getCenter(), box.getCenter());
+  // traced as MIXED_INPUT_FRAME_capsule_relative_box_world. capsule.getCenter()
+  // is aToB.p (box-LOCAL, = our (pointA+pointB)*0.5) while box.getCenter() is
+  // ConvexV::mCenter set from BoxV box(transf1.p, boxExtents) (:273) with
+  // transf1.p the box's WORLD position - so the subtraction is genuinely
+  // local-minus-world, not a same-frame displacement. Confirmed independently
+  // by the recorded live seed main.js:421 initialSearchDirection [-299.5,0.5,0]
+  // = (0.5,0.5,0) - (300,0,0).
+  //
+  // The quirk is seed-only and does NOT corrupt the Minkowski difference:
+  // BoxV::supportLocal (GuVecBox.h:146-150) returns V3Sel(dir>0, extents,
+  // -extents) and never adds mCenter, so support stays origin-centered
+  // (box-local) exactly like our core.
+  //
+  // Why it matters: m19GjkRun samples support along -seed, so seeding with the
+  // box-local centre alone flips the first search direction. On the perfectly
+  // 4-fold-symmetric "deep" capsule-on-centreline fixture every lateral box face
+  // is equidistant, the first simplex vertex selects the tie, and EPA converges
+  // to the mirrored face (native 5, ours 0). Seeding the native expression picks
+  // the same branch native does without any per-fixture special case.
+  let seedBoxLocalCenter = (segment.pointA + segment.pointB) * 0.5;
+  let gjkShape = M19GjkShape(vec4<f32>(segment.pointA, 0.0), vec4<f32>(segment.pointB, 0.0),
+    vec4<f32>(frame.halfExtents, 0.0), vec4<f32>(seedBoxLocalCenter - frame.center, 0.0),
+    vec4<f32>(segment.radius, contactDistance, 0.0, 0.0));
+  m19GjkRun(gjkShape, M19GjkParams(32u, 0u, 0u, 1u), base, base + 14u, &m19CapsuleBoxScratch);
+  let header = m19CapsuleBoxScratch[base];
+  let gjkStatus = u32(header.x);
+  let witnessValid = select(0u, 1u, m19CapsuleBoxScratch[base + 17u].z > 0.5);
+  var epaStatus = 0u;
+  var useEpa = 0u;
+  // EPA only runs when GJK itself asked for it. EPA writes its own result over
+  // the GJK simplex slots, so pack the 12 simplex vec4 first; the header was
+  // already consumed into locals above, and the witness at base+14..17 is
+  // outside EPA's write range.
+  // GJK reports OVERLAP_REQUIRES_EPA exactly when its witness is unusable: the
+  // simplex encloses the origin, so the closest feature is interior and only
+  // EPA can resolve it. Running EPA is therefore unconditional on GJK's own
+  // witness validity; that witness is only the fallback for the failed case.
+  if (gjkStatus == 2u) {
+    var simplex: array<vec4<f32>, 12>;
+    for (var i = 0u; i < 4u; i++) {
+      simplex[i] = m19CapsuleBoxScratch[base + 2u + i];
+      simplex[4u + i] = m19CapsuleBoxScratch[base + 6u + i];
+      simplex[8u + i] = m19CapsuleBoxScratch[base + 10u + i];
+    }
+    let epaShape = M19EpaShape(vec4<f32>(segment.pointA, 0.0), vec4<f32>(segment.pointB, 0.0),
+      vec4<f32>(frame.halfExtents, 0.0), vec4<f32>(0.0));
+    m19EpaRun(epaShape, simplex, M19EpaParams(48u, u32(header.z), 0u, 1u), base, &m19CapsuleBoxScratch);
+    epaStatus = u32(m19CapsuleBoxScratch[base].x);
+    // Only a successful EPA supersedes the GJK witness; on failure the GJK
+    // witness still describes the pair and is what PhysX would fall back to.
+    useEpa = select(0u, 1u, epaStatus == 0u);
+  }
+  m19CapsuleBoxScratch[base + 18u] = vec4<f32>(f32(gjkStatus), f32(useEpa), f32(witnessValid), f32(epaStatus));
+}
+
+// feature -> VF -> EE -> reduction, then the PhysX world-space projection.
+// Reads the GJK/EPA scratch the prepass left for this pair.
+fn m19CapsuleBoxManifold(a: u32, b: u32, base: u32) -> M19CapsuleBoxResult {
+  var result: M19CapsuleBoxResult;
+  result.count = 0u; result.overlap = 0u; result.direction = vec3<f32>(0.0); result.depth = 0.0;
+  for (var i = 0u; i < 4u; i++) {
+    result.points[i] = vec3<f32>(0.0); result.normals[i] = vec3<f32>(0.0); result.separations[i] = 0.0;
+  }
+  // The pair record's A/B order carries no geometry: compute canonically with
+  // the capsule as shape 0 and orient the normal at the very end.
+  let capsuleIsA = shapes[a + 1u] == 2u;
+  var capsule = b; var box = a;
+  if (capsuleIsA) { capsule = a; box = b; }
+  let marker = m19CapsuleBoxScratch[base + 18u];
+  let useEpa = marker.y > 0.5;
+  // PhysX returns false immediately on GJK_NON_INTERSECT. GJK also clears its
+  // own witness whenever it asks for EPA, so an EPA witness is the usable one
+  // for exactly that case; a pair with no witness from either stage is what
+  // produces no contacts.
+  if (u32(marker.x) == 0u || (!useEpa && marker.z <= 0.5)) { return result; }
+  let frame = m19BoxFrameOf(box);
+  let capsulePose = m19ActorPoseOf(capsule);
+  let segment = m19CapsuleBoxSegmentOf(frame, capsule);
+  let radius = segment.radius;
+  let contactDistance = bitcast<f32>(shapes[capsule + 28u]) + bitcast<f32>(shapes[box + 28u]);
+  var witnessBox = vec3<f32>(0.0);
+  var normalBox = vec3<f32>(0.0);
+  var witnessPenetration = 0.0;
+  if (useEpa) {
+    witnessBox = m19CapsuleBoxScratch[base + 5u].xyz;
+    normalBox = -m19CapsuleBoxScratch[base + 2u].xyz;
+    witnessPenetration = -m19CapsuleBoxScratch[base + 1u].w;
+  } else {
+    witnessBox = m19CapsuleBoxScratch[base + 15u].xyz;
+    normalBox = m19CapsuleBoxScratch[base + 16u].xyz;
+    witnessPenetration = m19CapsuleBoxScratch[base + 17u].x;
+  }
+  let featureOutput = m19FeatureRun(FeatureInput(vec4<f32>(frame.halfExtents, 0.0), vec4<f32>(witnessBox, 0.0),
+    vec4<f32>(normalBox, 0.0), vec4<f32>(0.05, 0.0, 0.0, 0.0)));
+  let faceIndex = u32(featureOutput[0].x);
+  // PhysX's CapsuleV feeds p0 = +halfHeight first, which is box-local pointB.
+  let vfOutput = m19VfRun(FaceInput(vec4<f32>(segment.pointB, 0.0), vec4<f32>(segment.pointA, 0.0),
+    vec4<f32>(frame.halfExtents, 0.0), vec4<f32>(normalBox, 0.0),
+    vec4<f32>(radius, f32(faceIndex), contactDistance, 0.0)));
+  let vfCount = min(u32(vfOutput[0].x), 2u);
+  var eeOutput: array<vec4<f32>, 17> = array<vec4<f32>, 17>();
+  var eeCount = 0u;
+  if (vfCount < 2u) {
+    eeOutput = m19EeRun(EdgeInput(vec4<f32>(segment.pointA, 0.0), vec4<f32>(segment.pointB, 0.0),
+      vec4<f32>(frame.halfExtents, 0.0), vec4<f32>(normalBox, 0.0),
+      vec4<f32>(radius, f32(faceIndex), contactDistance, 0.0)));
+    eeCount = min(u32(eeOutput[0].x), 4u);
+  }
+  var reducerInput: array<vec4<f32>, 24>;
+  var reducerCount = 0u;
+  // Stage result layout (shared with the diagnostics): candidate i occupies the
+  // vec4s [1 + 4i .. 4 + 4i] = (pointA, pointB, normal, payload). The payload's
+  // .x is the reducer's penetration -- VF's signed distance t to the witness
+  // plane, EE's signed distance along the normal -- exactly what the diagnostic
+  // reads as floats[base + 12] with base = (1 + i * 4) * 4. The payload index is
+  // a FLOAT offset there; here s is a vec4 index, so it must stay 1 + i * 4 and
+  // the penetration must come from payload.x. Using (1 + i * 4) * 4 reads four
+  // vec4s too far (the payload of candidate i) as pointA and the zeroed
+  // normal .w as penetration, which silently emits a wrong world point.
+  for (var i = 0u; i < vfCount && reducerCount < 7u; i++) {
+    let s = 1u + i * 4u;
+    reducerInput[1u + reducerCount * 3u] = vec4<f32>(m19BoxToCapsuleLocal(frame, capsulePose, vfOutput[s].xyz), 0.0);
+    reducerInput[2u + reducerCount * 3u] = vec4<f32>(vfOutput[s + 1u].xyz, 0.0);
+    reducerInput[3u + reducerCount * 3u] = vec4<f32>(vfOutput[s + 2u].xyz, vfOutput[s + 3u].x);
+    reducerCount++;
+  }
+  for (var i = 0u; i < eeCount && reducerCount < 7u; i++) {
+    let s = 1u + i * 4u;
+    reducerInput[1u + reducerCount * 3u] = vec4<f32>(m19BoxToCapsuleLocal(frame, capsulePose, eeOutput[s].xyz), 0.0);
+    reducerInput[2u + reducerCount * 3u] = vec4<f32>(eeOutput[s + 1u].xyz, 0.0);
+    reducerInput[3u + reducerCount * 3u] = vec4<f32>(eeOutput[s + 2u].xyz, eeOutput[s + 3u].x);
+    reducerCount++;
+  }
+  // PhysX discards the GJK/EPA witness once VF or EE produced a candidate and
+  // keeps it only when both produced none; that is the single-input case.
+  if (reducerCount == 0u) {
+    reducerInput[1u] = vec4<f32>(m19BoxToCapsuleLocal(frame, capsulePose, witnessBox), 0.0);
+    reducerInput[2u] = vec4<f32>(witnessBox, 0.0);
+    reducerInput[3u] = vec4<f32>(normalBox, witnessPenetration);
+    reducerCount = 1u;
+  }
+  reducerInput[0u] = vec4<f32>(f32(reducerCount), 0.0, 0.0, 0.0);
+  let reduced = m19ReducerRun(reducerInput);
+  let retainedCount = min(reducerCount, 2u);
+  for (var j = 0u; j < retainedCount; j++) {
+    let localPointA = reduced[1u + j * 3u].xyz;
+    let normalPen = reduced[3u + j * 3u];
+    let separation = normalPen.w - radius;
+    if (separation > contactDistance) { continue; }
+    // addManifoldContactsToContactBuffer (GuPersistentContactManifold.cpp):
+    // worldP = transf0.transform(mLocalPointA) - projectionNormal * radius,
+    // dist = mLocalNormalPen.w - radius, emitted when dist <= contactOffset.
+    let worldNormal = rotateByQuaternion(frame.rotation, normalPen.xyz);
+    result.points[result.count] = capsulePose.position + rotateByQuaternion(capsulePose.rotation, localPointA) - worldNormal * radius;
+    // addManifoldContactsToContactBuffer projects with the canonical
+    // box -> capsule normal (that is why worldP above must NOT be flipped),
+    // but the contact record handed back to the caller carries the pair's own
+    // A -> B convention: PxGenerateContacts negates the normal when the caller
+    // asked for box/capsule while leaving the points untouched. Only the stored
+    // normal is therefore reoriented, and only by the pair order.
+    result.normals[result.count] = select(-worldNormal, worldNormal, capsuleIsA);
+    result.separations[result.count] = separation;
+    result.count++;
+  }
+  var minimumSeparation = 1.0e30;
+  for (var i = 0u; i < result.count; i++) { minimumSeparation = min(minimumSeparation, result.separations[i]); }
+  if (result.count > 0u) {
+    result.overlap = select(0u, 1u, minimumSeparation < 0.0);
+    result.depth = max(-minimumSeparation, 0.0);
+  }
+  // result.normals is already oriented pair-order-first -> second above, so the
+  // fallback contact normal must copy it rather than re-apply the select.
+  result.direction = result.normals[0];
+  return result;
+}
+
+// GJK/EPA prepass. Kept out of main() so EPA's polytope is never in a frame
+// that also holds the feature/VF/EE/reduction stage, and so a pair's scratch is
+// complete before main() reads it. Dispatched immediately before main().
+@compute @workgroup_size(64)
+fn m19CapsuleBoxPrepass(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let pairIndex = gid.x;
+  let validPairCount = min(atomicLoad(&pairState.count), params.pairCapacity);
+  if (pairIndex >= validPairCount) { return; }
+  let bodyA = pairs[pairIndex * 2u];
+  let bodyB = pairs[pairIndex * 2u + 1u];
+  let indexA = findShape(bodyA);
+  let indexB = findShape(bodyB);
+  if (indexA == 0xffffffffu || indexB == 0xffffffffu) { return; }
+  let a = indexA * 31u;
+  let b = indexB * 31u;
+  // Identical gating to main() so both dispatches agree on which pairs were
+  // resolved; main() only reads scratch for pairs it accepts itself.
+  if (classifyFilter(a, b) != 1u) { return; }
+  if ((shapes[a + 2u] & 64u) == 0u || (shapes[b + 2u] & 64u) == 0u) { return; }
+  let typeA = shapes[a + 1u];
+  let typeB = shapes[b + 1u];
+  if (!((typeA == 2u && typeB == 3u) || (typeA == 3u && typeB == 2u))) { return; }
+  var capsule = a;
+  var box = b;
+  if (typeA == 3u) { capsule = b; box = a; }
+  m19CapsuleBoxResolve(capsule, box, pairIndex * M19_CAPSULE_BOX_SCRATCH_STRIDE);
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let pairIndex = gid.x;
@@ -1858,6 +2279,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var boxContactPoints: array<vec3<f32>, 4>;
   var boxContactNormals: array<vec3<f32>, 4>;
   var boxContactSeparations: array<f32, 4>;
+  var capsuleBoxContactCount = 0u;
+  var capsuleBoxContactPoints: array<vec3<f32>, 4>;
+  var capsuleBoxContactNormals: array<vec3<f32>, 4>;
+  var capsuleBoxContactSeparations: array<f32, 4>;
   var geometricSeparation = 0.0;
   if (typeA == 1u && typeB == 1u) {
   let actorA = vec3<f32>(bitcast<f32>(shapes[a + 4u]), bitcast<f32>(shapes[a + 5u]), bitcast<f32>(shapes[a + 6u]));
@@ -1889,6 +2314,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   else if (typeA == 1u && typeB == 2u) { contact = sphereCapsule(a, b, true); }
   else if (typeA == 2u && typeB == 1u) { contact = sphereCapsule(b, a, false); }
   else if (typeA == 2u && typeB == 2u) { contact = capsuleCapsule(a, b); }
+  else if ((typeA == 2u && typeB == 3u) || (typeA == 3u && typeB == 2u)) {
+    // Same branch handles both orders: m19CapsuleBoxManifold works canonically
+    // (capsule as shape 0) and flips the normal for first -> second.
+    let capsuleBox = m19CapsuleBoxManifold(a, b, pairIndex * M19_CAPSULE_BOX_SCRATCH_STRIDE);
+    contact = Penetration(1u, capsuleBox.overlap, capsuleBox.direction, capsuleBox.depth);
+    capsuleBoxContactCount = capsuleBox.count;
+    for (var i = 0u; i < capsuleBox.count; i++) {
+      capsuleBoxContactPoints[i] = capsuleBox.points[i];
+      capsuleBoxContactNormals[i] = capsuleBox.normals[i];
+      capsuleBoxContactSeparations[i] = capsuleBox.separations[i];
+    }
+    contactPoint = capsuleBox.points[0u];
+    contactPointValid = capsuleBox.count > 0u;
+  }
   if (contact.supported == 0u) { return; }
   contactNormal = contact.direction;
   if (contact.supported != 0u && contactPointValid == false) {
@@ -1933,20 +2372,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var pairFlags = 1u | (contact.overlap << 1u);
   if (capsuleContactCount > 0u) { geometricSeparation = capsuleContactSeparations[0]; }
   else if (boxContactCount > 0u) { geometricSeparation = boxContactSeparations[0]; }
+  else if (capsuleBoxContactCount > 0u) { geometricSeparation = capsuleBoxContactSeparations[0]; }
   else if (!(typeA == 1u && typeB == 1u)) { geometricSeparation = -contact.depth; }
   pairOutput[output + 3u] = pairFlags;
   // Contacts are an independent bounded resource. Do not write a partial
   // record or alias another pair's four-slot reservation on overflow.
   if (contact.overlap != 0u || contactPointValid) {
     let isCapsuleManifold = capsuleContactCount > 0u; let isBoxManifold = boxContactCount > 0u;
-    let emittedContactCount = select(select(1u, boxContactCount, isBoxManifold), capsuleContactCount, isCapsuleManifold);
+    let isCapsuleBoxManifold = capsuleBoxContactCount > 0u;
+    let emittedContactCount = select(select(select(1u, boxContactCount, isBoxManifold), capsuleContactCount, isCapsuleManifold), capsuleBoxContactCount, isCapsuleBoxManifold);
     if (contactStart > params.contactCapacity || emittedContactCount > params.contactCapacity - contactStart) { atomicStore(&pairState.contactOverflow, 1u); return; }
     for (var i = 0u; i < emittedContactCount; i++) {
       let co = (contactStart + i) * 10u;
-      let generatedManifold = isCapsuleManifold || isBoxManifold;
-      let manifoldPoint = select(boxContactPoints[i], capsuleContactPoints[i], isCapsuleManifold);
-      let manifoldNormal = select(boxContactNormals[i], capsuleContactNormals[i], isCapsuleManifold);
-      let manifoldSeparation = select(boxContactSeparations[i], capsuleContactSeparations[i], isCapsuleManifold);
+      let generatedManifold = isCapsuleManifold || isBoxManifold || isCapsuleBoxManifold;
+      let manifoldPoint = select(select(boxContactPoints[i], capsuleContactPoints[i], isCapsuleManifold), capsuleBoxContactPoints[i], isCapsuleBoxManifold);
+      let manifoldNormal = select(select(boxContactNormals[i], capsuleContactNormals[i], isCapsuleManifold), capsuleBoxContactNormals[i], isCapsuleBoxManifold);
+      let manifoldSeparation = select(select(boxContactSeparations[i], capsuleContactSeparations[i], isCapsuleManifold), capsuleBoxContactSeparations[i], isCapsuleBoxManifold);
       let point = select(contactPoint, manifoldPoint, generatedManifold);
       let normal = select(contactNormal, manifoldNormal, generatedManifold);
       let separation = select(geometricSeparation, manifoldSeparation, generatedManifold);
@@ -2018,6 +2459,7 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
   let m19CapsuleBoxEpaPipelinePromise = null;
   let defaultFilterPipelinePromise = null;
   let sceneSphereContactPipelinePromise = null;
+  let sceneSphereCapsuleBoxPrepassPipelinePromise = null;
   let lost = null;
   const loss = device.lost.then((info) => {
     lost = { reason: info.reason, message: info.message };
@@ -2976,7 +3418,8 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       const boundBytes = Math.max(32, inputBounds.length * 32), shapeBytes = Math.max(124, shapes.length * 124);
       const pairBytes = Math.max(8, capacity * 8), stateBytes = 16, policyBytes = 48 * 4;
       const pairOutputBytes = Math.max(32, capacity * 32), contactBytes = Math.max(40, contactsLimit * 40);
-      if ([boundBytes, shapeBytes, pairBytes, stateBytes, policyBytes, pairOutputBytes, contactBytes].some((size) =>
+      const capsuleBoxScratchBytes = Math.max(M19_CAPSULE_BOX_SCRATCH_WORDS * 4, capacity * M19_CAPSULE_BOX_SCRATCH_WORDS * 4);
+      if ([boundBytes, shapeBytes, pairBytes, stateBytes, policyBytes, pairOutputBytes, contactBytes, capsuleBoxScratchBytes].some((size) =>
         size > limits.maxStorageBufferBindingSize || size > limits.maxBufferSize)) {
         throw new RangeError("scene M18/M19 pair/contact buffers exceed adapter storage/buffer limits");
       }
@@ -3034,6 +3477,11 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       const pairReadback = device.createBuffer({ size: pairOutputBytes, usage: usage.MAP_READ | usage.COPY_DST });
       const contactReadback = device.createBuffer({ size: contactBytes, usage: usage.MAP_READ | usage.COPY_DST });
       const stateReadback = device.createBuffer({ size: stateBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      const capsuleBoxScratchBuffer = device.createBuffer({ size: capsuleBoxScratchBytes, usage: usage.STORAGE | usage.COPY_SRC | usage.COPY_DST });
+      // Debug-only readback of the per-pair GJK/EPA scratch so the browser gates
+      // can classify a capsule/box mismatch (GJK status / EPA status / witness
+      // validity) instead of only seeing the final 0-contact symptom.
+      const capsuleBoxScratchReadback = device.createBuffer({ size: capsuleBoxScratchBytes, usage: usage.MAP_READ | usage.COPY_DST });
       try {
         const result = await withErrorScopes(device, async () => {
           device.queue.writeBuffer(boundsBuffer, 0, packedBounds); device.queue.writeBuffer(shapeBuffer, 0, packedShapes);
@@ -3048,7 +3496,15 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
             const shader = device.createShaderModule({ label: "physx-web-m19-pair-contact-records", code: SCENE_SPHERE_CONTACT_WGSL });
             sceneSphereContactPipelinePromise = device.createComputePipelineAsync({ label: "physx-web-m19-pair-contact-records", layout: "auto", compute: { module: shader, entryPoint: "main" } });
           }
-          const [bp, m19] = await Promise.all([broadphasePipelinePromise, sceneSphereContactPipelinePromise]);
+          // Same shader module, separate entry point: m19CapsuleBoxPrepass runs
+          // only GJK+EPA for capsule/box pairs and publishes the witness per
+          // pair in capsuleBoxScratchBuffer, which main() then consumes. The
+          // split keeps EPA's polytope out of main()'s private frame.
+          if (!sceneSphereCapsuleBoxPrepassPipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m19-capsule-box-prepass", code: SCENE_SPHERE_CONTACT_WGSL });
+            sceneSphereCapsuleBoxPrepassPipelinePromise = device.createComputePipelineAsync({ label: "physx-web-m19-capsule-box-prepass", layout: "auto", compute: { module: shader, entryPoint: "m19CapsuleBoxPrepass" } });
+          }
+          const [bp, m19, prepass] = await Promise.all([broadphasePipelinePromise, sceneSphereContactPipelinePromise, sceneSphereCapsuleBoxPrepassPipelinePromise]);
           const bpBind = device.createBindGroup({ layout: bp.getBindGroupLayout(0), entries: [
             { binding: 0, resource: { buffer: boundsBuffer } }, { binding: 1, resource: { buffer: pairBuffer } },
             { binding: 2, resource: { buffer: stateBuffer } }, { binding: 3, resource: { buffer: broadphaseParams } },
@@ -3057,16 +3513,31 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
             { binding: 0, resource: { buffer: shapeBuffer } }, { binding: 1, resource: { buffer: pairBuffer } },
             { binding: 2, resource: { buffer: policyBuffer } }, { binding: 3, resource: { buffer: stateBuffer } },
             { binding: 4, resource: { buffer: pairOutputBuffer } }, { binding: 5, resource: { buffer: narrowphaseParams } },
-            { binding: 6, resource: { buffer: contactBuffer } },
+            { binding: 6, resource: { buffer: contactBuffer } }, { binding: 7, resource: { buffer: capsuleBoxScratchBuffer } },
+          ] });
+          // layout:"auto" generates a private bind group layout per pipeline, so a
+          // bind group built from m19's layout cannot be used with prepass's.
+          // m19CapsuleBoxPrepass never references pairOutputBuffer (4) or
+          // contactBuffer (6), so prepass's derived layout omits them entirely;
+          // supplying them is a validation error, not a harmless extra.
+          const prepassBind = device.createBindGroup({ layout: prepass.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: shapeBuffer } }, { binding: 1, resource: { buffer: pairBuffer } },
+            { binding: 2, resource: { buffer: policyBuffer } }, { binding: 3, resource: { buffer: stateBuffer } },
+            { binding: 5, resource: { buffer: narrowphaseParams } },
+            { binding: 7, resource: { buffer: capsuleBoxScratchBuffer } },
           ] });
           const encoder = device.createCommandEncoder({ label: "physx-web-m18-m19-scene-pipeline" });
           let pass = encoder.beginComputePass(); pass.setPipeline(bp); pass.setBindGroup(0, bpBind); pass.dispatchWorkgroups(workgroupsBroadphase); pass.end();
+          // GJK/EPA first: main() reads this pair's scratch when it reaches the
+          // same capsule/box pair, and both dispatches gate identically.
+          pass = encoder.beginComputePass(); pass.setPipeline(prepass); pass.setBindGroup(0, prepassBind); pass.dispatchWorkgroups(workgroupsNarrowphase); pass.end();
           pass = encoder.beginComputePass(); pass.setPipeline(m19); pass.setBindGroup(0, m19Bind); pass.dispatchWorkgroups(workgroupsNarrowphase); pass.end();
           encoder.copyBufferToBuffer(pairOutputBuffer, 0, pairReadback, 0, pairOutputBytes);
           encoder.copyBufferToBuffer(contactBuffer, 0, contactReadback, 0, contactBytes);
           encoder.copyBufferToBuffer(stateBuffer, 0, stateReadback, 0, stateBytes);
+          encoder.copyBufferToBuffer(capsuleBoxScratchBuffer, 0, capsuleBoxScratchReadback, 0, capsuleBoxScratchBytes);
           device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
-          await Promise.all([pairReadback.mapAsync(mapMode.READ), contactReadback.mapAsync(mapMode.READ), stateReadback.mapAsync(mapMode.READ)]);
+          await Promise.all([pairReadback.mapAsync(mapMode.READ), contactReadback.mapAsync(mapMode.READ), stateReadback.mapAsync(mapMode.READ), capsuleBoxScratchReadback.mapAsync(mapMode.READ)]);
           const state = new Uint32Array(stateReadback.getMappedRange().slice(0));
           const count = Math.min(state[0], capacity), pairWords = new Uint32Array(pairReadback.getMappedRange().slice(0, count * 32));
           const pairRecords = Array.from({ length: count }, (_, i) => ({
@@ -3082,18 +3553,21 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
             geometricSeparation: contactFloats[i * 10 + 6], targetSeparation: contactFloats[i * 10 + 7],
             flags: contactWords[i * 10 + 8], positionValid: (contactWords[i * 10 + 8] & 1) !== 0,
           }));
-          pairReadback.unmap(); contactReadback.unmap(); stateReadback.unmap();
+          const capsuleBoxScratch = new Float32Array(capsuleBoxScratchReadback.getMappedRange().slice(0, count * M19_CAPSULE_BOX_SCRATCH_WORDS * 4));
+          pairReadback.unmap(); contactReadback.unmap(); stateReadback.unmap(); capsuleBoxScratchReadback.unmap();
           if (pairRecords.some((row) => row.classification === 3)) throw new Error("M18 pair ID did not resolve in the v2 shape snapshot");
           return { pairRecords, contacts, recordSchemaVersion: 2, pairRecordBytes: 32, contactRecordBytes: 40,
             candidatePairCount: state[0], pairOverflow: state[1] !== 0, contactOverflow: state[2] !== 0,
             overflow: state[1] !== 0 || state[2] !== 0, capacity, contactCapacity: contactsLimit, synchronized: true,
             broadphaseWorkgroups: workgroupsBroadphase, m19Workgroups: workgroupsNarrowphase,
+            capsuleBoxScratch, capsuleBoxScratchStride: M19_CAPSULE_BOX_SCRATCH_STRIDE,
             pairResidency: "M18 GPU pair buffer consumed directly by M19; readback only after final records" };
         });
         if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
         return result;
       } finally {
         boundsBuffer.destroy(); shapeBuffer.destroy(); pairBuffer.destroy(); stateBuffer.destroy(); policyBuffer.destroy(); pairOutputBuffer.destroy(); contactBuffer.destroy();
+        capsuleBoxScratchBuffer.destroy(); capsuleBoxScratchReadback.destroy();
         broadphaseParams.destroy(); narrowphaseParams.destroy(); pairReadback.destroy(); contactReadback.destroy(); stateReadback.destroy();
       }
     },

@@ -175,7 +175,7 @@ Flow GPU environment audit (2026-09-22): the upstream standalone GPU path was ex
 - M13 PBD CUDA, M14 FEM CUDA, M15 deformable CUDA, M16 Blast, and M17 Flow native GPU remain PASS. M17 is closed; its cold Flow pipeline startup latency is a separate performance issue.
 - WebGPU Phase 0 generic compute remains PASS.
 - M18 WebGPU broadphase is PASS for bounded actor-AABB candidate generation. Fresh browser run: 40 scenes, 18 randomized, exact non-overflow sets, explicit overflow, actual moving PhysX-WASM bounds, safe device-loss behavior, and CPU continuation. It does not replace/inject into `PxScene`'s CPU broadphase; the advertised capability is limited to this checked subsystem.
-- M19 WebGPU narrowphase/contact generation remains ACTIVE. Native and scalar-WASM snapshot/oracle checks pass for the 156-byte v1 and 160-byte v2 shape snapshots, plus the 196-byte default-filter state. Browser filter differential covers actual PhysX-vs-CPU-vs-WGSL classification, group rows, raw masks, triggers, scene kinematic gates, and all 21 operation/slot cases. The fused same-command-buffer M18-pair to M19 path passes independent pair/contact capacity checks, empty/invalid input, and device-loss rejection. GPU output schema v2 is 32-byte pair records plus 40-byte contact records, with ranges, PhysX material handles, geometric and rest-offset target separations, four reserved contacts per pair, and separate overflow flags. Fresh browser/WASM regression: 52 supported live primitive pairs; position/normal/separation differential maxima `1.33e-7`/`2.43e-6`/`1.20e-7`; parallel capsule/capsule multi-contact and four-point box/box face clipping pass. Exact 0.03-gap offset fixtures pass for sphere/sphere, sphere/capsule, capsule/capsule, sphere/box, and box/box. Test-only WGSL support mapping passes 18 directions; live GJK retains valid support-pair evidence and requires EPA; bounded EPA witness/normal/penetration parity passes for the live fixture only. Representative EPA and capsule/box corpus GJK status comparisons, subsequent PCM stages, and evolving mixed-scene checkpoints remain open. Capsule/box remains unsupported. M19 is not complete; do not start M20.
+- M19 WebGPU narrowphase/contact generation remains ACTIVE. Native and scalar-WASM snapshot/oracle checks pass for the 156-byte v1 and 160-byte v2 shape snapshots, plus the 196-byte default-filter state. Browser filter differential covers actual PhysX-vs-CPU-vs-WGSL classification, group rows, raw masks, triggers, scene kinematic gates, and all 21 operation/slot cases. The fused same-command-buffer M18-pair to M19 path passes independent pair/contact capacity checks, empty/invalid input, and device-loss rejection. GPU output schema v2 is 32-byte pair records plus 40-byte contact records, with ranges, PhysX material handles, geometric and rest-offset target separations, four reserved contacts per pair, and separate overflow flags. Fresh browser/WASM regression: 52 supported live primitive pairs; position/normal/separation differential maxima `1.33e-7`/`2.43e-6`/`1.20e-7`; parallel capsule/capsule multi-contact and four-point box/box face clipping pass. Exact 0.03-gap offset fixtures pass for sphere/sphere, sphere/capsule, capsule/capsule, sphere/box, and box/box. Test-only WGSL support mapping passes 18 directions; live GJK retains valid support-pair evidence and requires EPA; bounded EPA witness/normal/penetration parity passes for the live fixture only. Representative EPA and capsule/box corpus GJK status comparisons, subsequent PCM stages, and evolving mixed-scene checkpoints remain open. Capsule/box is dispatched in production as of 2026-10-26 (`capsuleBoxUnsupportedPairs=0/26`) but three of its deterministic rows still fail live point parity. M19 is not complete; do not start M20.
 
 - M19 update (2026-10-03): source-matched core support plus radius/contact-distance classifier semantics achieves 48/48 native GJK parity. Deep EPA forward/reverse reconstruction is repaired and 14 reachable four-point EPA cases pass. Four native EPA rows still retain a three-point simplex and need a bounded EPA bootstrap. M19 ACTIVE, capsule/box unsupported, gate CLOSED, M20 NOT STARTED.
 - M19 bootstrap diagnostic continuation (2026-10-03): terminal M/A/B triples and degenerate-triangle normal length are now retained for both orders of crossing and centerline-inside; no EPA 18/18 or gate opening is claimed without a fresh browser run.
@@ -314,3 +314,38 @@ Flow GPU environment audit (2026-09-22): the upstream standalone GPU path was ex
   (`capsuleBoxUnsupportedPairs=26`), the randomized differential beyond 32
   sphere/sphere cases, allocator/compact allocation, and evolving `PxScene`
   checkpoints remain open; M20 remains **NOT STARTED**.
+- M19 production capsule/box integration (2026-10-26, supersedes the
+  `capsuleBoxUnsupportedPairs=26` figure above): the validated
+  GJK/EPA/feature/VF/EE/reducer pipeline is wired into the real WebGPU
+  narrowphase as a two-dispatch flow (`m19CapsuleBoxPrepass` for GJK+EPA, then
+  `main` for feature/VF/EE/reducer and emission), sharing stage WGSL with the
+  diagnostics through string composition so one implementation backs both paths.
+  The pair/contact compact allocator (`contactStart = pairIndex * 4`) was not
+  touched. Measured: `capsuleBoxUnsupportedPairs=0/26`, `livePxSceneCandidates=87`,
+  `liveSupportedPrimitivePairs=75`, `contactPointReferencePairs=74`. All six gate
+  markers green in the survey run (exit 0, `PASS in 28.9s`) with every stage
+  diagnostic preserved: `m19Corpus=cases:48,gjkMatches:48,epaExpected:18,epaAttempts:18,epaSuccess:18`,
+  `m19CorpusGjkMismatches=none`, `m19CorpusEpaFailures=none`,
+  `m19ReferenceFeature=cases:42,matches:42,mismatches:none`,
+  `m19NarrowphaseWitness=cases:42/42,gjkInput=gpu,epaInput=gpu`,
+  `m19ManifoldCandidates=cases:42,vf:26/26,ee:52/52`,
+  `m19ManifoldReduction=cases:42,input:78/78,retained:78/78,final:78/78`,
+  `capsuleBoxSupportMapping=pass,directions:18,maxPointError:2.3162842754942403e-9`.
+  With the hard `1e-5` per-point parity asserts restored, `./scripts/test-m0.sh`
+  is exit **0** but `node scripts/m19_headless.mjs` is exit **1**
+  (`M19_WASM_SHAPE_SNAPSHOT_FAIL`), first failure
+  `corpus-08-corner` point 1 at `error=0.2856539487838745`. Exactly three
+  deterministic rows diverge: `corpus-08-corner` (documented parallel-edge
+  non-uniqueness plus a `0.377` gap created inside native's own manifold
+  assembly), `corpus-11-deep` (EPA exact tie, native `-y` vs GPU `-z`), and
+  `corpus-19-rotated-box` (EPA one-ulp tie, native local `+x` vs GPU local `-y`).
+  For the latter two the whole position error is `radius * sqrt(2) = 0.5656854`,
+  so only the normal direction differs; separations agree (`-1.149999976158142`
+  exact for `deep`, `3.6e-7`/`4.2e-7` for `rotated-box`). A static tie-break rule
+  is provably impossible: native picks axis y for `deep` **and** `crossing` but
+  axis x for `rotated-box`, so `crossing` and `rotated-box` demand opposite
+  orderings. An implemented tie-break was measured to be a net-zero three-for-three
+  wash and was reverted; no fitted rule remains (`grep m19EpaTie` = 0). The Part 9
+  randomized capsule/box differential was **NOT added**. No oracle value, fixture,
+  tolerance, or solver output was loosened or edited. `M19_CAPSULE_BOX_PRODUCTION_PASS`
+  was **not** added. M19 remains **ACTIVE**; M20 remains **NOT STARTED**.
