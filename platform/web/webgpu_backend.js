@@ -830,6 +830,34 @@ fn lineSimplex(simplex: ptr<function, array<SupportVertex, 4>>, count: ptr<funct
 
 fn triangleSimplex(simplex: ptr<function, array<SupportVertex, 4>>, count: ptr<function, u32>, direction: ptr<function, vec3<f32>>) -> u32 {
   let a = (*simplex)[0].m; let b = (*simplex)[1].m; let c = (*simplex)[2].m;
+  // PhysX GuGJKSimplex.h:280-293 tests for a degenerate triangle before any
+  // region test: once the squared cross-product area falls at or below
+  // PX_EPS_REAL squared, the simplex reduces to the segment spanned by the two
+  // oldest points. The WGSL buffer is newest-first, so those points sit in
+  // slots 1 (mid) and 2 (oldest) and the freshly inserted slot 0 is dropped.
+  let degenerateNormal = cross(b - a, c - a);
+  if (1.4210854715202004e-14 >= dot(degenerateNormal, degenerateNormal)) {
+    let oldMid = (*simplex)[1];
+    let oldOldest = (*simplex)[2];
+    // Native closestPtPointSegment (GuGJKSimplex.h:62-90) never region-reduces:
+    // it keeps both endpoints and only collapses to Q[0] once the squared
+    // segment length is at or below FEps().
+    let segmentEdge = oldMid.m - oldOldest.m;
+    let segmentDenom = dot(segmentEdge, segmentEdge);
+    if (segmentDenom <= 1.1920929e-7) {
+      (*simplex)[0] = oldOldest; *count = 1u;
+      *direction = -oldOldest.m;
+      if (dot(*direction, *direction) < 1.0e-20) { *direction = vec3<f32>(1.0, 0.0, 0.0); }
+      return 41u; // Degenerate triangle collapsed to its oldest point.
+    }
+    (*simplex)[0] = oldMid; (*simplex)[1] = oldOldest; *count = 2u;
+    let segmentClosest = oldOldest.m + segmentEdge * clamp(dot(-oldOldest.m, segmentEdge) / segmentDenom, 0.0, 1.0);
+    let segmentLengthSq = dot(segmentClosest, segmentClosest);
+    // Native GuGJKPenetration.h:251 sets v = closest / dist, so the next
+    // support sample runs along -closest; keep that ray when it is defined.
+    if (segmentLengthSq > 1.0e-20) { *direction = -segmentClosest / sqrt(segmentLengthSq); }
+    return 40u; // Degenerate triangle reduced to the oldest segment.
+  }
   let ab = b - a; let ac = c - a; let ao = -a; let abc = cross(ab, ac);
   if (dot(cross(abc, ac), ao) > 0.0) {
     if (dot(ac, ao) > 0.0) {
@@ -879,6 +907,14 @@ fn m19GjkRun(shape: M19GjkShape, params: M19GjkParams, base: u32, witnessBase: u
   // iteration can never report convergence. Mirror that: the seed pass always
   // inserts its support point before any convergence test applies.
   var dist = 3.0e38;
+  // PhysX GuGJKPenetration.h:194 refreshes prevDist at the top of every loop
+  // iteration; the EPA handoff below compares against that previous distance.
+  var prevDist = 3.0e38;
+  // PhysX GuGJKPenetration.h:80-81: eps = min(a.getMinMargin(), b.getMinMargin())
+  // scaled by 0.1. CapsuleV stores minMargin = radius directly (GuVecCapsule.h:47)
+  // and BoxV stores minMargin = minExtent * 0.05 (GuVecBox.h:44), so the corpus
+  // capsule/box pair computes min(0.4, 0.0375) * 0.1 = 0.00375.
+  let gjkEps = min(shape.semantics.x, min(min(shape.halfExtents.x, shape.halfExtents.y), shape.halfExtents.z) * 0.05) * 0.1;
   var usedIterations = 0u;
   var witnessA = vec3<f32>(0.0); var witnessB = vec3<f32>(0.0); var witnessNormal = vec3<f32>(0.0); var witnessDistance = 0.0;
   var witnessValid = false;
@@ -975,6 +1011,14 @@ fn m19GjkRun(shape: M19GjkShape, params: M19GjkParams, base: u32, witnessBase: u
       // closest-point distance, and it is what the next iteration's
       // convergence test measures the new support against.
       dist = length(simplexClosestPoint(simplex, count));
+      // PhysX GuGJKPenetration.h:253-254 leaves the loop once dist <= eps, and
+      // GuGJKPenetration.h:257-298 hands the simplex to EPA only when dist
+      // strictly decreased (EPA_CONTACT). Only that EPA-exit half is mirrored:
+      // the native GJK_DEGENERATE half (a dist that fails to decrease) is a
+      // documented deviation - this loop keeps iterating there so the passing
+      // fixtures keep their current trajectories.
+      if (dist <= gjkEps && dist < prevDist) { status = 2u; terminal = 2u; }
+      prevDist = dist;
     }
     if (!m19GjkFinite3(direction)) { status = 3u; terminal = 3u; }
     if (terminal == 0u && dot(direction, direction) < 1.0e-20) { status = 2u; terminal = 2u; } // Core overlap; native PCM enters EPA.
@@ -985,6 +1029,33 @@ fn m19GjkRun(shape: M19GjkShape, params: M19GjkParams, base: u32, witnessBase: u
       (*result)[traceBase + 13u] = vec4<f32>(f32(countBeforeReduction),f32(count),f32(decision),f32(terminal));
     }
     if (terminal != 0u) { break; }
+  }
+  if (status == 2u && count == 2u) {
+    // Native GuEPA.cpp:328-355 expandSegment: EPA entered with a segment
+    // simplex grows a third vertex from an axis-aligned cross-product plane
+    // before expandTriangle takes over. doSupport (GuEPA.cpp:130-138) samples
+    // a.support(-dir) - b.support(dir), which is supportMinkowski evaluated at
+    // the negated direction in this shader.
+    let expandQ0 = simplex[1].m; // oldest point (native aBuf[0])
+    let expandQ1 = simplex[0].m; // newest point (native aBuf[1])
+    let expandEdge = expandQ1 - expandQ0;
+    let expandAbsEdge = abs(expandEdge);
+    var expandAxis = vec3<f32>(1.0, 0.0, 0.0);
+    if (expandAbsEdge.x > expandAbsEdge.y && expandAbsEdge.z > expandAbsEdge.y) {
+      expandAxis = vec3<f32>(0.0, 1.0, 0.0);
+    } else if (expandAbsEdge.x > expandAbsEdge.z) {
+      expandAxis = vec3<f32>(0.0, 0.0, 1.0);
+    }
+    let expandNormal = normalize(cross(expandAxis, expandEdge));
+    let expandThird = supportMinkowski(shape, -expandNormal);
+    // Native EPA receives aBuf oldest-first, so the handoff order is
+    // [q0 = oldest, q1 = newest, q2 = third vertex].
+    let expandOldest = simplex[1];
+    let expandNewest = simplex[0];
+    simplex[0] = expandOldest;
+    simplex[1] = expandNewest;
+    simplex[2] = expandThird;
+    count = 3u;
   }
   if (status == 3u && usedIterations < min(params.maxIterations, 32u)) { status = 3u; }
   (*result)[base] = vec4<f32>(f32(status), f32(usedIterations), f32(count), select(0.0, 1.0, status == 2u));
@@ -1080,33 +1151,45 @@ struct Face { i0: u32, i1: u32, i2: u32, valid: u32, normal: vec3<f32>, distance
 struct Edge { a: u32, b: u32 };
 
 const MAX_EPA_VERTICES: u32 = 64u;
-const MAX_EPA_FACES: u32 = 128u;
-const MAX_EPA_EDGES: u32 = 192u;
+const MAX_EPA_FACES: u32 = 64u;
+const MAX_EPA_EDGES: u32 = 32u;
 const MAX_EPA_ITERATIONS: u32 = 48u;
-const EPA_EPSILON: f32 = 1.0e-5;
-const GEOMETRY_EPSILON: f32 = 1.0e-10;
-// Float32 acceptance for a projected point that is already proven to lie on
-// the selected converged EPA facet. It is intentionally independent of the
-// EPA support-progress threshold.
-const BARYCENTRIC_EPSILON: f32 = 1.0e-5;
-const BOOTSTRAP_SUPPORT_EPSILON: f32 = 1.0e-6;
-const BOOTSTRAP_VOLUME_EPSILON: f32 = 1.0e-6;
+const EPA_EPSILON: f32 = 0.00375;
+// Native FEps() = PX_EPS_REAL
+// (physx/include/foundation/PxVecMathAoSScalarInline.h:328-331). Facet::isValid2
+// (physx/source/geomutils/src/gjk/GuEPA.cpp:197-230) tests the SQUARED normal
+// length against this epsilon, and Facet::getClosestPoint (GuEPAFacet.h:220-264)
+// uses it as the barycentric determinant threshold.
+const EPA_FEPS: f32 = 1.1920929e-7;
 
 fn m19EpaFinite3(v: vec3<f32>) -> bool { return all(v == v) && all(abs(v) < vec3<f32>(1.0e30)); }
 fn finite1(v: f32) -> bool { return v == v && abs(v) < 1.0e30; }
 fn coreSupportA(shape: M19EpaShape, d: vec3<f32>) -> vec3<f32> { return select(shape.p1.xyz, shape.p0.xyz, dot(shape.p0.xyz, d) > dot(shape.p1.xyz, d)); }
 fn coreSupportB(shape: M19EpaShape, d: vec3<f32>) -> vec3<f32> { return select(-shape.halfExtents.xyz, shape.halfExtents.xyz, d < vec3<f32>(0.0)); }
-fn makeFace(vertices: ptr<function, array<Vertex, 64>>, i0: u32, i1: u32, i2: u32) -> Face {
+// Native Facet::isValid2 (GuEPA.cpp:197-230): the plane normal is the raw cross
+// product in the GIVEN index order (no winding flip), the plane distance is
+// signed, and the facet is valid iff the squared normal length exceeds FEps()
+// and the distance does not exceed the caller's upper bound
+// ("FIsGrtrOrEq(upper, planeDist)"). When the triangle is degenerate, the FSel
+// trick (GuEPA.cpp:221) substitutes 1.0 for the squared length so the stored
+// normal stays the raw unnormalised cross and the stored distance stays
+// dot(rawNormal, p0). Following addFacet (GuEPA.cpp:234-258), the face is
+// returned either way; only the heap push is conditional, which the caller
+// expresses through the valid flag.
+fn makeFace(vertices: ptr<function, array<Vertex, 64>>, i0: u32, i1: u32, i2: u32, upper: f32) -> Face {
   var face = Face(i0, i1, i2, 0u, vec3<f32>(0.0), 0.0);
   let a = (*vertices)[i0].m; let b = (*vertices)[i1].m; let c = (*vertices)[i2].m;
-  var n = cross(b - a, c - a); let n2 = dot(n, n);
-  if (!m19EpaFinite3(n) || n2 <= GEOMETRY_EPSILON) { return face; }
-  n *= inverseSqrt(n2); var d = dot(n, a);
-  if (d < 0.0) { let swap = face.i1; face.i1 = face.i2; face.i2 = swap; n = -n; d = -d; }
-  if (!m19EpaFinite3(n) || !finite1(d)) { return face; }
-  face.normal = n; face.distance = d; face.valid = 1u; return face;
+  let n = cross(b - a, c - a);
+  var norValue = dot(n, n);
+  let nonDegenerate = norValue > EPA_FEPS;
+  norValue = select(1.0, norValue, nonDegenerate);
+  let planeNormal = n * inverseSqrt(norValue);
+  let planeDist = dot(planeNormal, a);
+  face.normal = planeNormal; face.distance = planeDist;
+  if (nonDegenerate && upper >= planeDist) { face.valid = 1u; }
+  return face;
 }
-fn pushHorizonEdge(edges: ptr<function, array<Edge, 192>>, edgeCount: ptr<function, u32>, a: u32, b: u32) -> u32 {
+fn pushHorizonEdge(edges: ptr<function, array<Edge, 32>>, edgeCount: ptr<function, u32>, a: u32, b: u32) -> u32 {
   for (var i = 0u; i < *edgeCount; i++) {
     if ((*edges)[i].a == b && (*edges)[i].b == a) {
       (*edges)[i] = (*edges)[*edgeCount - 1u]; *edgeCount = *edgeCount - 1u; return 1u;
@@ -1116,105 +1199,81 @@ fn pushHorizonEdge(edges: ptr<function, array<Edge, 192>>, edgeCount: ptr<functi
   if (*edgeCount >= MAX_EPA_EDGES) { return 2u; }
   (*edges)[*edgeCount] = Edge(a, b); *edgeCount = *edgeCount + 1u; return 1u;
 }
-fn barycentric(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
-  let n = cross(b-a,c-a); let n2 = dot(n,n);
-  if (!m19EpaFinite3(n) || n2 <= GEOMETRY_EPSILON) { return vec3<f32>(-1.0); }
-  let wa = dot(n,cross(b-p,c-p)) / n2;
-  let wb = dot(n,cross(c-p,a-p)) / n2;
-  return vec3<f32>(wa,wb,1.0-wa-wb);
-}
-fn validBarycentric(w: vec3<f32>) -> bool {
-  let sum = w.x+w.y+w.z;
-  return m19EpaFinite3(w) && all(w >= vec3<f32>(-BARYCENTRIC_EPSILON)) && all(w <= vec3<f32>(1.0+BARYCENTRIC_EPSILON)) && abs(sum-1.0) <= BARYCENTRIC_EPSILON;
-}
-
 // Shared with the production narrowphase: SCENE_SPHERE_CONTACT_WGSL composes
 // this same source, so diagnostic and production execute one implementation.
 fn m19EpaRun(shape: M19EpaShape, simplex: array<vec4<f32>, 12>, params: M19EpaParams, base: u32, result: ptr<storage, array<vec4<f32>>, read_write>) {
-  var vertices: array<Vertex, 64>; var faces: array<Face, 128>; var edges: array<Edge, 192>;
-  var vertexCount = params.simplexSize; var faceCount = 0u; var status = 3u; var iterations = 0u;
+  var vertices: array<Vertex, 64>; var faces: array<Face, 64>; var edges: array<Edge, 32>;
+  var vertexCount = params.simplexSize; var faceCount = 0u; var iterations = 0u; var statusNow = 3u;
   var maxHorizonEdges = 0u; var duplicateSupportEncountered = 0u; var postConvergenceFailure = 0u;
-  var bootstrapStatus = 0u; var bootstrapCandidate = 0xffffffffu; var bootstrapVolume = 0.0;
-  if (params.simplexSize != 3u && params.simplexSize != 4u) { (*result)[base] = vec4<f32>(8.0,0.0,0.0,0.0); if (params.pad2 == 0u) { (*result)[base + 390u] = vec4<f32>(8.0, f32(bootstrapCandidate), bootstrapVolume, 0.0); } return; }
+  if (params.simplexSize != 3u && params.simplexSize != 4u) { (*result)[base] = vec4<f32>(8.0,0.0,0.0,0.0); return; }
   for (var i = 0u; i < params.simplexSize; i++) {
     vertices[i] = Vertex(simplex[i].xyz, simplex[4u+i].xyz, simplex[8u+i].xyz);
     if (!m19EpaFinite3(vertices[i].m) || !m19EpaFinite3(vertices[i].a) || !m19EpaFinite3(vertices[i].b) ||
         length(vertices[i].m - (vertices[i].a - vertices[i].b)) > 1.0e-5) {
-      (*result)[base] = vec4<f32>(7.0,0.0,0.0,0.0); if (params.pad2 == 0u) { (*result)[base + 390u] = vec4<f32>(7.0, f32(bootstrapCandidate), bootstrapVolume, 0.0); } return;
+      (*result)[base] = vec4<f32>(7.0,0.0,0.0,0.0); return;
     }
   }
   if (params.simplexSize == 3u) {
-    var e0 = vertices[1].m - vertices[0].m; var e1 = vertices[2].m - vertices[0].m; var normal = cross(e0,e1); var n2 = dot(normal,normal);
-    // PhysX's native EPA accepts a size-3 simplex and expands the triangle.
-    // If the WGSL GJK terminal contains a duplicate support pair, repair that
-    // line simplex with one deterministic perpendicular support before the
-    // native-compatible size-3 expansion. This is a topology repair only; it
-    // does not change geometry, margins, or classification thresholds.
-    if (!m19EpaFinite3(normal) || n2 <= BOOTSTRAP_VOLUME_EPSILON) {
-      var baseI = 0u; var baseJ = 1u; var bestD2 = dot(vertices[1].m - vertices[0].m, vertices[1].m - vertices[0].m);
-      let d02 = dot(vertices[2].m - vertices[0].m, vertices[2].m - vertices[0].m);
-      let d12 = dot(vertices[2].m - vertices[1].m, vertices[2].m - vertices[1].m);
-      if (d02 > bestD2) { baseJ = 2u; bestD2 = d02; }
-      if (d12 > bestD2) { baseI = 1u; baseJ = 2u; bestD2 = d12; }
-      let baseA = vertices[baseI]; let baseB = vertices[baseJ];
-      let repairDirs = array<vec3<f32>,6>(vec3<f32>(1.0,0.0,0.0), vec3<f32>(-1.0,0.0,0.0), vec3<f32>(0.0,1.0,0.0), vec3<f32>(0.0,-1.0,0.0), vec3<f32>(0.0,0.0,1.0), vec3<f32>(0.0,0.0,-1.0));
-      var repaired = false;
-      for (var ri = 0u; ri < 6u; ri++) {
-        let sa = coreSupportA(shape, repairDirs[ri]); let sb = coreSupportB(shape, repairDirs[ri]); let sm = sa-sb;
-        let rn = cross(sm-baseA.m, baseB.m-baseA.m); let rd2 = dot(sm-baseA.m,sm-baseA.m);
-        if (m19EpaFinite3(sm) && rd2 > BOOTSTRAP_SUPPORT_EPSILON && dot(rn,rn) > BOOTSTRAP_VOLUME_EPSILON) {
-          vertices[0] = baseA; vertices[1] = baseB; vertices[2] = Vertex(sm,sa,sb); repaired = true; break;
-        }
-      }
-      if (!repaired) {
-        if (params.pad2 == 0u) { for (var ti = 0u; ti < 3u; ti++) { (*result)[base + 395u+ti] = vec4<f32>(vertices[ti].m,0.0); (*result)[base + 398u+ti] = vec4<f32>(vertices[ti].a,0.0); (*result)[base + 401u+ti] = vec4<f32>(vertices[ti].b,0.0); } }
-        (*result)[base] = vec4<f32>(9.0,0.0,3.0,0.0); if (params.pad2 == 0u) { (*result)[base + 390u] = vec4<f32>(9.0, f32(bootstrapCandidate), bootstrapVolume, n2); } return;
-      }
-      e0 = vertices[1].m - vertices[0].m; e1 = vertices[2].m - vertices[0].m; normal = cross(e0,e1); n2 = dot(normal,normal);
+    // Native EPA::expandTriangle (physx/source/geomutils/src/gjk/GuEPA.cpp:357-384):
+    // numVerts = 3, then addFacet(0,1,2) followed by addFacet(1,0,2). addFacet
+    // (GuEPA.cpp:234-258) creates and stores the facet regardless of validity
+    // and only skips the heap push when Facet::isValid2 fails, so both facets
+    // are stored here and "valid" is the WGSL equivalent of "would be in the
+    // heap". The initial upper bound is FMax() = FLT_MAX (GuEPA.cpp:438-439),
+    // so every non-degenerate init facet passes the upper check. The three
+    // Facet::link calls (GuEPA.cpp:379-381) are no-ops in WGSL because Face
+    // carries no adjacency slots.
+    faces[faceCount] = makeFace(&vertices, 0u, 1u, 2u, 3.402823e38); faceCount++;
+    faces[faceCount] = makeFace(&vertices, 1u, 0u, 2u, 3.402823e38); faceCount++;
+  } else {
+    // Native size-4 init (GuEPA.cpp:495-569): orient the tetrahedron with a
+    // single plane normal built from cross(p1-p0, p2-p0), shuffle inputs 1 and
+    // 2 if the sign toward vertex 3 is wrong, then addFacet in this exact
+    // order with the FLT_MAX initial upper bound (GuEPA.cpp:438-439). Facets
+    // are stored regardless of validity (GuEPA.cpp:246-256); only the heap
+    // push is conditional.
+    let v1 = vertices[1].m - vertices[0].m;
+    let v2 = vertices[2].m - vertices[0].m;
+    let planeNormal = normalize(cross(v1, v2));
+    let signDist = dot(planeNormal, vertices[3].m - vertices[0].m);
+    if (signDist > 0.0) {
+      // GuEPA.cpp:529-538 shuffles aBuf[1]<->aBuf[2] and bBuf[1]<->bBuf[2]
+      // together, which is exactly a whole-Vertex swap.
+      let swapVertex = vertices[1];
+      vertices[1] = vertices[2];
+      vertices[2] = swapVertex;
     }
-    // Fixed order: triangle normal, reverse normal, in-plane perpendiculars,
-    // then edge directions. Each uses exactly the existing core supports.
-    let directions = array<vec3<f32>,8>(normal,-normal,cross(normal,e0),cross(normal,e1),e0,-e0,e1,-e1);
-    var sawDuplicate = false; var sawCoplanar = false; var accepted = false;
-    for (var ci = 0u; ci < 8u; ci++) {
-      let d = directions[ci];
-      if (!m19EpaFinite3(d) || dot(d,d) <= BOOTSTRAP_SUPPORT_EPSILON) { sawCoplanar = true; continue; }
-      let sa = coreSupportA(shape, d); let sb = coreSupportB(shape, d); let sm = sa-sb;
-      if (!m19EpaFinite3(sa) || !m19EpaFinite3(sb) || !m19EpaFinite3(sm) || length(sm-(sa-sb)) > BOOTSTRAP_SUPPORT_EPSILON) { continue; }
-      var duplicate = false;
-      for (var vi = 0u; vi < 3u; vi++) { if (length(vertices[vi].m-sm) <= BOOTSTRAP_SUPPORT_EPSILON) { duplicate = true; } }
-      if (duplicate) { sawDuplicate = true; continue; }
-      let volume6 = dot(sm-vertices[0].m,normal);
-      if (!finite1(volume6) || abs(volume6) <= BOOTSTRAP_VOLUME_EPSILON) { sawCoplanar = true; continue; }
-      vertices[3] = Vertex(sm,sa,sb); vertexCount = 4u; bootstrapStatus = 1u; bootstrapCandidate = ci; bootstrapVolume = volume6; accepted = true; break;
-    }
-    if (!accepted) {
-      let failure = select(10u,9u,sawDuplicate && !sawCoplanar);
-      (*result)[base] = vec4<f32>(f32(failure),0.0,3.0,0.0); if (params.pad2 == 0u) { (*result)[base + 390u] = vec4<f32>(f32(failure),f32(bootstrapCandidate),bootstrapVolume,0.0); } return;
-    }
+    faces[faceCount] = makeFace(&vertices, 0u, 1u, 2u, 3.402823e38); faceCount++;
+    faces[faceCount] = makeFace(&vertices, 0u, 3u, 1u, 3.402823e38); faceCount++;
+    faces[faceCount] = makeFace(&vertices, 0u, 2u, 3u, 3.402823e38); faceCount++;
+    faces[faceCount] = makeFace(&vertices, 1u, 3u, 2u, 3.402823e38); faceCount++;
   }
-  let vol6 = abs(dot(vertices[1].m - vertices[0].m, cross(vertices[2].m - vertices[0].m, vertices[3].m - vertices[0].m)));
-  if (!finite1(vol6) || vol6 <= 1.0e-8) { (*result)[base] = vec4<f32>(1.0,0.0,4.0,0.0); return; }
-  let center = (vertices[0].m + vertices[1].m + vertices[2].m + vertices[3].m) * 0.25;
-  let indices = array<vec3<u32>,4>(vec3<u32>(0u,1u,2u),vec3<u32>(0u,3u,1u),vec3<u32>(0u,2u,3u),vec3<u32>(1u,3u,2u));
-  for (var i = 0u; i < 4u; i++) {
-    var f = makeFace(&vertices, indices[i].x, indices[i].y, indices[i].z);
-    if (f.valid == 0u) { (*result)[base] = vec4<f32>(1.0,0.0,4.0,f32(faceCount)); return; }
-    if (dot(f.normal, center - vertices[f.i0].m) > 0.0) {
-      let swap = f.i1; f.i1 = f.i2; f.i2 = swap; f.normal = -f.normal; f.distance = dot(f.normal, vertices[f.i0].m);
-    }
-    if (f.distance < -1.0e-6) { (*result)[base] = vec4<f32>(1.0,0.0,4.0,f32(faceCount)); return; }
-    f.distance = max(f.distance, 0.0); faces[faceCount] = f; faceCount++;
-  }
-  for (var i = 0u; i < 4u; i++) {
-    if (dot(faces[i].normal, -vertices[faces[i].i0].m) > 1.0e-5) { (*result)[base] = vec4<f32>(1.0,0.0,4.0,f32(faceCount)); return; }
+  // "if (heap.empty()) ..." (GuEPA.cpp:376-377 and 545-551) -> EPA_FAIL. The
+  // heap only holds facets that passed Facet::isValid2, so the emptiness test
+  // counts valid faces, not stored faces.
+  var validFaceCount = 0u;
+  for (var fi = 0u; fi < faceCount; fi++) { if (faces[fi].valid != 0u) { validFaceCount++; } }
+  if (validFaceCount == 0u) { statusNow = 2u; }
+  // Native returns EPA_FAIL before the main loop when the init heap is empty
+  // (GuEPA.cpp:376-377 and 545-551). EPA_FAIL has no dedicated WGSL code in the
+  // host statusNames table (webgpu_backend.js:2893), so it maps to
+  // EPA_NO_VALID_FACE (2); the tail telemetry is still emitted for both paths.
+  if (validFaceCount == 0u) {
+    (*result)[base] = vec4<f32>(f32(statusNow),f32(iterations),f32(vertexCount),f32(faceCount));
+    if (params.pad2 == 0u) { (*result)[base + 391u] = vec4<f32>(f32(maxHorizonEdges), f32(duplicateSupportEncountered), f32(postConvergenceFailure), 0.0); }
+    return;
   }
   var finalFace = Face(0u,0u,0u,0u,vec3<f32>(0.0),0.0);
-  var statusNow = 3u;
+  // Native initial upper bound is FMax() = FLT_MAX (GuEPA.cpp:438-439), updated
+  // to min(upper_bound, dist) after a failed convergence check and before the
+  // support vertex is appended (GuEPA.cpp:700-705).
+  var upperBound = 3.402823e38;
   for (var iteration = 0u; iteration < min(params.maxIterations, MAX_EPA_ITERATIONS); iteration++) {
     iterations = iteration + 1u; var closestIndex = 0xffffffffu; var closestDistance = 1.0e30;
+    // Native pops the min-planeDist facet from a heap that only holds facets
+    // that passed Facet::isValid2 (Facet::operator<, GuEPAFacet.h:110-113).
     for (var fi = 0u; fi < faceCount; fi++) {
-      if (faces[fi].valid != 0u && faces[fi].distance < closestDistance - 1.0e-7) { closestIndex = fi; closestDistance = faces[fi].distance; }
+      if (faces[fi].valid != 0u && faces[fi].distance < closestDistance) { closestIndex = fi; closestDistance = faces[fi].distance; }
     }
     if (closestIndex == 0xffffffffu) { statusNow = 2u; break; }
     let f = faces[closestIndex]; let sa = coreSupportA(shape, f.normal); let sb = coreSupportB(shape, f.normal); let sm = sa - sb;
@@ -1227,90 +1286,96 @@ fn m19EpaRun(shape: M19EpaShape, simplex: array<vec4<f32>, 12>, params: M19EpaPa
       (*result)[traceBase + 5u] = vec4<f32>(f32(f.i0),f32(f.i1),f32(f.i2),0.0);
     }
     if (!m19EpaFinite3(sm) || !finite1(supportDistance) || !finite1(delta)) { statusNow = 7u; break; }
-    if (delta <= EPA_EPSILON) {
-      // A coplanar polygon can be represented by multiple triangles. Plane
-      // distance alone may choose a triangle whose plane projection lies just
-      // outside that triangle, even though an equal-distance sibling contains
-      // the point. Select only a converged face with a valid projected-point
-      // reconstruction; never clamp an actually outside projection.
-      var convergedFace = f;
-      var convergedProjection = f.normal * f.distance;
-      var convergedWeights = barycentric(convergedProjection,vertices[f.i0].m,vertices[f.i1].m,vertices[f.i2].m);
-      if (!validBarycentric(convergedWeights)) {
-        for (var candidateIndex = 0u; candidateIndex < faceCount; candidateIndex++) {
-          let candidate = faces[candidateIndex];
-          if (candidate.valid != 0u && candidate.distance <= f.distance + EPA_EPSILON) {
-            let candidateProjection = candidate.normal * candidate.distance;
-            let candidateWeights = barycentric(candidateProjection,vertices[candidate.i0].m,vertices[candidate.i1].m,vertices[candidate.i2].m);
-            let candidateSupport = coreSupportA(shape, candidate.normal) - coreSupportB(shape, candidate.normal);
-            if (validBarycentric(candidateWeights) && dot(candidateSupport,candidate.normal) - candidate.distance <= EPA_EPSILON) {
-              convergedFace = candidate; convergedProjection = candidateProjection; convergedWeights = candidateWeights;
-            }
-          }
-        }
-      }
-      finalFace = convergedFace; statusNow = select(7u,0u,validBarycentric(convergedWeights));
-      if (statusNow == 7u) { postConvergenceFailure = 1u; }
+    // Native "con0 = FIsGrtrOrEq(eps, FAbs(FSub(dist, planeDist)))"
+    // (GuEPA.cpp:656) with delta = dist - planeDist, so the test is on |delta|.
+    // The native eps is minMargin * 0.1 (GuEPA.cpp:573-574); this project
+    // narrows it to the fixed constant EPA_EPSILON = 0.00375. On convergence
+    // native returns EPA_CONTACT using the popped facet directly
+    // (GuEPA.cpp:671-695): no candidate rescan, no barycentric validity gate.
+    if (abs(delta) <= EPA_EPSILON) {
+      finalFace = f; statusNow = 0u;
       if (params.pad1 != 0u) { (*result)[traceBase + 7u] = vec4<f32>(0.0,0.0,f32(vertexCount),f32(statusNow)); }
       break;
     }
-    var duplicate = false;
-    for (var vi = 0u; vi < vertexCount; vi++) { if (length(vertices[vi].m-sm) <= 1.0e-6) { duplicate = true; } }
-    if (duplicate) { duplicateSupportEncountered = 1u; statusNow = 7u; if (params.pad1 != 0u) { (*result)[traceBase + 7u] = vec4<f32>(1.0,0.0,0.0,f32(statusNow)); } break; }
+    // Native updates the upper bound after the convergence check and before
+    // the support vertex is appended (GuEPA.cpp:700-705).
+    upperBound = min(upperBound, supportDistance);
+    // Native has no duplicate-support check: the support point is appended
+    // unconditionally (GuEPA.cpp:702-705). Detection is kept for telemetry only.
+    for (var vi = 0u; vi < vertexCount; vi++) { if (length(vertices[vi].m-sm) <= 1.0e-6) { duplicateSupportEncountered = 1u; } }
     if (vertexCount >= MAX_EPA_VERTICES) { statusNow = 4u; break; }
     let newIndex = vertexCount; vertices[newIndex] = Vertex(sm,sa,sb); vertexCount++;
-    var edgeCount = 0u; var kept: array<Face,128>; var keptCount = 0u; var visibleCount = 0u; var edgeError = false; var edgeCapacityError = false;
+    // Native silhouette (GuEPA.cpp:261-314): the popped facet is marked
+    // obsolete unconditionally, and every other facet is visible iff the new
+    // support point is not strictly behind its plane. The native test keeps a
+    // facet iff "0 > dot(planeNormal, w) - planeDist", i.e. visible iff
+    // dot(planeNormal, w - p0) >= 0, with no validity requirement, so invalid
+    // facets participate with their raw (unnormalised) normals and NaN planes
+    // resolve to visible exactly as native's FAllGrtr(zero, NaN) does.
+    var edgeCount = 0u; var kept: array<Face,64>; var keptCount = 0u; var visibleCount = 0u; var edgeError = false; var edgeCapacityError = false;
     for (var fi = 0u; fi < faceCount; fi++) {
       let old = faces[fi];
-      if (old.valid != 0u && dot(old.normal, sm - vertices[old.i0].m) > 1.0e-6) {
+      let pointPlaneDist = dot(old.normal, sm - vertices[old.i0].m);
+      if (fi == closestIndex || !(pointPlaneDist < 0.0)) {
         visibleCount++;
         let edge0 = pushHorizonEdge(&edges,&edgeCount,old.i0,old.i1);
         let edge1 = pushHorizonEdge(&edges,&edgeCount,old.i1,old.i2);
         let edge2 = pushHorizonEdge(&edges,&edgeCount,old.i2,old.i0);
         if (edge0 != 1u || edge1 != 1u || edge2 != 1u) { edgeError = true; }
         if (edge0 == 2u || edge1 == 2u || edge2 == 2u) { edgeCapacityError = true; }
-      } else if (old.valid != 0u) { kept[keptCount] = old; keptCount++; }
+      } else { kept[keptCount] = old; keptCount++; }
     }
     maxHorizonEdges = max(maxHorizonEdges, edgeCount);
     if (params.pad1 != 0u) { (*result)[traceBase + 6u] = vec4<f32>(f32(visibleCount),f32(edgeCount),f32(vertexCount),f32(faceCount)); }
     if (edgeError) { statusNow = select(7u,6u,edgeCapacityError); break; }
     if (visibleCount == 0u || edgeCount == 0u) { statusNow = 2u; break; }
+    // Native "bufferSize > facetManager.getNumRemainingIDs()" -> EPA_DEGENERATE
+    // (GuEPA.cpp:745-753); the WGSL flat face array expresses the same limit.
     if (keptCount + edgeCount > MAX_EPA_FACES) { statusNow = 5u; break; }
     faceCount = keptCount; for (var fi = 0u; fi < keptCount; fi++) { faces[fi] = kept[fi]; }
     for (var ei = 0u; ei < edgeCount; ei++) {
-      let e = edges[ei]; let nf = makeFace(&vertices,e.a,e.b,newIndex);
-      if (nf.valid == 0u) { statusNow = 7u; break; }
+      let e = edges[ei];
+      // Native "addFacet(edge->getTarget(), edge->getSource(), index, upper_bound)"
+      // (GuEPA.cpp:755): the facet is created and stored regardless of
+      // validity; only the heap push is conditional (GuEPA.cpp:246-256).
+      let nf = makeFace(&vertices,e.a,e.b,newIndex,upperBound);
       faces[faceCount] = nf; faceCount++;
     }
     if (params.pad1 != 0u) { (*result)[traceBase + 7u] = vec4<f32>(0.0,f32(edgeCount),f32(vertexCount),f32(statusNow)); }
-    if (statusNow == 7u) { break; }
   }
   if (statusNow == 0u) {
-    let projection = finalFace.normal * finalFace.distance;
-    var w = barycentric(projection,vertices[finalFace.i0].m,vertices[finalFace.i1].m,vertices[finalFace.i2].m);
+    // Native Facet::getClosestPoint (GuEPAFacet.h:220-264): the closest point
+    // on the facet plane is the SIGNED product normal * distance, and the
+    // barycentric weights use the native lambda/u formulation. A determinant
+    // at or below FEps() degrades gracefully to recip = 0 (weights fall back
+    // to vertex 0); there is no clamping and no validity failure.
     let ba = vertices[finalFace.i0].m; let bb = vertices[finalFace.i1].m; let bc = vertices[finalFace.i2].m;
-    let edgeAB = bb - ba; let edgeAC = bc - ba; let rawDenominator = dot(edgeAB,edgeAB) * dot(edgeAC,edgeAC) - dot(edgeAB,edgeAC) * dot(edgeAB,edgeAC);
+    let edgeAB = bb - ba; let edgeAC = bc - ba;
+    let projection = finalFace.normal * finalFace.distance;
+    let v2 = projection - ba;
+    let d00 = dot(edgeAB,edgeAB); let d01 = dot(edgeAB,edgeAC); let d11 = dot(edgeAC,edgeAC);
+    let d20 = dot(v2,edgeAB); let d21 = dot(v2,edgeAC);
+    let rawDenominator = d00*d11 - d01*d01;
+    let recip = select(0.0, 1.0/rawDenominator, rawDenominator > EPA_FEPS);
+    let lambda1 = (d11*d20 - d01*d21) * recip;
+    let lambda2 = (d00*d21 - d01*d20) * recip;
+    var w = vec3<f32>(1.0 - lambda1 - lambda2, lambda1, lambda2);
     if (params.pad2 == 0u) { (*result)[base + 392u] = vec4<f32>(w,dot(w,vec3<f32>(1.0))); }
     if (params.pad2 == 0u) { (*result)[base + 393u] = vec4<f32>(projection,rawDenominator); }
     if (params.pad2 == 0u) { (*result)[base + 394u] = vec4<f32>(edgeAB,length(cross(edgeAB,edgeAC))); }
-    if (params.pad2 == 0u) { (*result)[base + 395u] = vec4<f32>(vertices[finalFace.i0].m,0.0); (*result)[base + 396u] = vec4<f32>(vertices[finalFace.i1].m,0.0); (*result)[base + 397u] = vec4<f32>(vertices[finalFace.i2].m,0.0); }
+    if (params.pad2 == 0u) { (*result)[base + 395u] = vec4<f32>(ba,0.0); (*result)[base + 396u] = vec4<f32>(bb,0.0); (*result)[base + 397u] = vec4<f32>(bc,0.0); }
     if (params.pad2 == 0u) { (*result)[base + 398u] = vec4<f32>(vertices[finalFace.i0].a,0.0); (*result)[base + 399u] = vec4<f32>(vertices[finalFace.i1].a,0.0); (*result)[base + 400u] = vec4<f32>(vertices[finalFace.i2].a,0.0); }
     if (params.pad2 == 0u) { (*result)[base + 401u] = vec4<f32>(vertices[finalFace.i0].b,0.0); (*result)[base + 402u] = vec4<f32>(vertices[finalFace.i1].b,0.0); (*result)[base + 403u] = vec4<f32>(vertices[finalFace.i2].b,0.0); }
-    if (!validBarycentric(w)) { statusNow = 7u; postConvergenceFailure = 1u; }
+    let wa = vertices[finalFace.i0].a*w.x + vertices[finalFace.i1].a*w.y + vertices[finalFace.i2].a*w.z;
+    let wb = vertices[finalFace.i0].b*w.x + vertices[finalFace.i1].b*w.y + vertices[finalFace.i2].b*w.z;
+    if (!m19EpaFinite3(wa) || !m19EpaFinite3(wb)) { statusNow = 7u; postConvergenceFailure = 2u; }
     else {
-      w = max(w,vec3<f32>(0.0)); w /= max(w.x+w.y+w.z,1.0e-20);
-      let wa = vertices[finalFace.i0].a*w.x + vertices[finalFace.i1].a*w.y + vertices[finalFace.i2].a*w.z;
-      let wb = vertices[finalFace.i0].b*w.x + vertices[finalFace.i1].b*w.y + vertices[finalFace.i2].b*w.z;
-      if (!m19EpaFinite3(wa) || !m19EpaFinite3(wb)) { statusNow = 7u; postConvergenceFailure = 2u; }
-      else {
-        (*result)[base + 1u] = vec4<f32>(f32(finalFace.i0),f32(finalFace.i1),f32(finalFace.i2),finalFace.distance);
-        (*result)[base + 2u] = vec4<f32>(finalFace.normal,0.0); (*result)[base + 3u] = vec4<f32>(w,dot(w,vec3<f32>(1.0)));
-        (*result)[base + 4u] = vec4<f32>(wa,0.0); (*result)[base + 5u] = vec4<f32>(wb,0.0); (*result)[base + 6u] = vec4<f32>(wa-wb,0.0);
-      }
+      (*result)[base + 1u] = vec4<f32>(f32(finalFace.i0),f32(finalFace.i1),f32(finalFace.i2),finalFace.distance);
+      (*result)[base + 2u] = vec4<f32>(finalFace.normal,0.0); (*result)[base + 3u] = vec4<f32>(w,dot(w,vec3<f32>(1.0)));
+      (*result)[base + 4u] = vec4<f32>(wa,0.0); (*result)[base + 5u] = vec4<f32>(wb,0.0); (*result)[base + 6u] = vec4<f32>(wa-wb,0.0);
     }
   }
   (*result)[base] = vec4<f32>(f32(statusNow),f32(iterations),f32(vertexCount),f32(faceCount));
-  if (params.pad2 == 0u) { (*result)[base + 390u] = vec4<f32>(f32(bootstrapStatus),f32(bootstrapCandidate),bootstrapVolume,0.0); }
   if (params.pad2 == 0u) { (*result)[base + 391u] = vec4<f32>(f32(maxHorizonEdges), f32(duplicateSupportEncountered), f32(postConvergenceFailure), 0.0); }
   return;
 }
@@ -2005,6 +2070,51 @@ fn m19BoxFrameOf(box: u32) -> M19BoxFrame {
   return M19BoxFrame(pose.position, pose.rotation, vec4<f32>(-pose.rotation.xyz, pose.rotation.w), halfExtents);
 }
 
+// aos QuatMul (PxVecQuat.h:246-260): real = a.w*b.w - V4Dot3(a,b);
+// imag = (v0+v1)+v2 with v0 = a*b.w, v1 = b*a.w, v2 = cross4(a,b).
+// V4Dot3 is ((x+y)+z) in both the scalar and SSE builds. Separate lets keep
+// every mul+add a distinct expression so none can be contracted into an FMA -
+// the native SSE path validated here has no FMA fusion.
+fn m19AosQuatMul(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+  let px = a.x * b.x;
+  let py = a.y * b.y;
+  let pz = a.z * b.z;
+  let dot3 = (px + py) + pz;
+  let rw = a.w * b.w;
+  let real = rw - dot3;
+  let v0 = a * b.w;
+  let v1 = b * a.w;
+  let cyz = a.y * b.z;
+  let czy = a.z * b.y;
+  let czx = a.z * b.x;
+  let cxz = a.x * b.z;
+  let cxy = a.x * b.y;
+  let cyx = a.y * b.x;
+  let v2 = vec4<f32>(cyz - czy, czx - cxz, cxy - cyx, 0.0);
+  let imag = (v0 + v1) + v2;
+  return vec4<f32>(imag.xyz, real);
+}
+
+// QuatGetMat33V column 0 (PxVecMathSSE.h:31-46): V4MulAdd(v, 2x,
+// (2w^2-1, 2zw, -2yw, 0)) = (2x*x + (2w*w-1), 2x*y + 2z*w, 2x*z - 2y*w).
+// This is the MATRIX form PhysX feeds to aToB.rotate(); the cross form
+// rotateByQuaternion implements disagrees in the col0.x sign for the
+// near-degenerate fixture quaternion (0,0,w,w).
+fn m19QuatGetMat33Col0(q: vec4<f32>) -> vec3<f32> {
+  let x2 = q.x + q.x;
+  let y2 = q.y + q.y;
+  let z2 = q.z + q.z;
+  let w2 = q.w + q.w;
+  let wk = w2 * q.w;
+  let wwm1 = wk - 1.0;
+  let xx = x2 * q.x;
+  let xy = x2 * q.y;
+  let xz = x2 * q.z;
+  let zw = z2 * q.w;
+  let yw = y2 * q.w;
+  return vec3<f32>(xx + wwm1, xy + zw, xz - yw);
+}
+
 // Box-local capsule segment. main.js builds it from world endpoints, so the
 // ordering must stay pointA = -halfHeight, pointB = +halfHeight.
 //
@@ -2024,9 +2134,21 @@ fn m19BoxFrameOf(box: u32) -> M19BoxFrame {
 // contact point is unchanged: both orders land in the same world f32 cell.
 fn m19CapsuleBoxSegmentOf(frame: M19BoxFrame, capsule: u32) -> Segment {
   let core = capsuleCoreOf(capsule);
+  let capPose = m19ActorPoseOf(capsule);
   let centerBox = rotateByQuaternion(frame.invRotation, core.center - frame.center);
-  let axisBox = rotateByQuaternion(frame.invRotation, core.axis);
-  return Segment(centerBox - axisBox * core.halfHeight, centerBox + axisBox * core.halfHeight, core.radius);
+  // Native GuPCMContactCapsuleBox.cpp:225/271/275:
+  //   curRTrans = transf1.transformInv(transf0)
+  //     p    = QuatRotate(conj(q_box), capPos - boxPos)   [cross form - centerBox]
+  //     qrel = QuatMul(conj(q_box), q_cap)                [aos quat multiply]
+  //   CapsuleV capsule(aToB.p, aToB.rotate(V3Scale(V3UnitX(), halfHeight)), radius)
+  //     v = QuatGetMat33V(qrel).col0 * halfHeight         [MATRIX form]
+  // The matrix form is not the cross form the old two-step rotate applied: for
+  // the fixture quaternion (0,0,w,w) the two disagree in the SIGN of col0.x
+  // (+1.19e-7 vs -1.19e-7), which mirrored the y endpoints of this segment and
+  // rotated the GJK witness off native even though the separations agreed.
+  let qrel = m19AosQuatMul(frame.invRotation, capPose.rotation);
+  let axisBox = m19QuatGetMat33Col0(qrel) * core.halfHeight;
+  return Segment(centerBox - axisBox, centerBox + axisBox, core.radius);
 }
 
 // boxPointToCapsuleLocal(pointBox, capsulePose, boxPose).
@@ -2065,8 +2187,18 @@ fn m19CapsuleBoxResolve(capsule: u32, box: u32, base: u32) {
   // is equidistant, the first simplex vertex selects the tie, and EPA converges
   // to the mirrored face (native 5, ours 0). Seeding the native expression picks
   // the same branch native does without any per-fixture special case.
-  let seedBoxLocalCenter = (segment.pointA + segment.pointB) * 0.5;
-  let gjkShape = M19GjkShape(vec4<f32>(segment.pointA, 0.0), vec4<f32>(segment.pointB, 0.0),
+  // capsule.getCenter() (GuVecConvex.h:82-85) returns ConvexV::center = aToB.p
+  // directly, NOT (p0+p1)/2: the sum of the already-rounded endpoints can sit a
+  // full ulp off the centre, and this value seeds m19GjkRun's first search
+  // direction. Recompute the centre the way the native field does instead of
+  // re-averaging the segment endpoints.
+  let seedBoxLocalCenter = rotateByQuaternion(frame.invRotation, capsuleCoreOf(capsule).center - frame.center);
+  // Native support feeds CapsuleV(p0, p1) with p0 = center + v first: both the
+  // GJK support pick (V3Sel(dist0 > dist1, p0, p1) -> tie selects p1) and the
+  // closest-point path give the first operand precedence at equal dots, so the
+  // shape must see (pointB, pointA) = native (p0, p1) after the segment above
+  // builds pointA = center - axis (native p1).
+  let gjkShape = M19GjkShape(vec4<f32>(segment.pointB, 0.0), vec4<f32>(segment.pointA, 0.0),
     vec4<f32>(frame.halfExtents, 0.0), vec4<f32>(seedBoxLocalCenter - frame.center, 0.0),
     vec4<f32>(segment.radius, contactDistance, 0.0, 0.0));
   m19GjkRun(gjkShape, M19GjkParams(32u, 0u, 0u, 1u), base, base + 14u, &m19CapsuleBoxScratch);
@@ -2090,7 +2222,10 @@ fn m19CapsuleBoxResolve(capsule: u32, box: u32, base: u32) {
       simplex[4u + i] = m19CapsuleBoxScratch[base + 6u + i];
       simplex[8u + i] = m19CapsuleBoxScratch[base + 10u + i];
     }
-    let epaShape = M19EpaShape(vec4<f32>(segment.pointA, 0.0), vec4<f32>(segment.pointB, 0.0),
+    // Same native (p0, p1) ordering as gjkShape above: native EPA consumes the
+    // very same CapsuleV object GJK ran on (GuVecCapsule.h supportLocal tie ->
+    // p1, coreSupportA in WGSL mirrors it).
+    let epaShape = M19EpaShape(vec4<f32>(segment.pointB, 0.0), vec4<f32>(segment.pointA, 0.0),
       vec4<f32>(frame.halfExtents, 0.0), vec4<f32>(0.0));
     m19EpaRun(epaShape, simplex, M19EpaParams(48u, u32(header.z), 0u, 1u), base, &m19CapsuleBoxScratch);
     epaStatus = u32(m19CapsuleBoxScratch[base].x);
@@ -2149,7 +2284,11 @@ fn m19CapsuleBoxManifold(a: u32, b: u32, base: u32) -> M19CapsuleBoxResult {
   var eeOutput: array<vec4<f32>, 17> = array<vec4<f32>, 17>();
   var eeCount = 0u;
   if (vfCount < 2u) {
-    eeOutput = m19EeRun(EdgeInput(vec4<f32>(segment.pointA, 0.0), vec4<f32>(segment.pointB, 0.0),
+    // Same swap FaceInput already applies above: native generateEE receives the
+    // CapsuleV as (p0, p1) with p0 = center + v first, which is box-local
+    // pointB. Passing (pointA, pointB) here ran generateEE with pq reversed,
+    // flipping segT to the k=1 quantum instead of the native k=3.
+    eeOutput = m19EeRun(EdgeInput(vec4<f32>(segment.pointB, 0.0), vec4<f32>(segment.pointA, 0.0),
       vec4<f32>(frame.halfExtents, 0.0), vec4<f32>(normalBox, 0.0),
       vec4<f32>(radius, f32(faceIndex), contactDistance, 0.0)));
     eeCount = min(u32(eeOutput[0].x), 4u);
@@ -2761,7 +2900,7 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
           const pass = encoder.beginComputePass(); pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.dispatchWorkgroups(1); pass.end();
           encoder.copyBufferToBuffer(resultBuffer, 0, readback, 0, resultBytes); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
           await readback.mapAsync(mapMode.READ); const floats = new Float32Array(readback.getMappedRange().slice(0)); readback.unmap();
-          const statusNames = ["EPA_SUCCESS", "EPA_INIT_DEGENERATE", "EPA_NO_VALID_FACE", "EPA_MAX_ITERATIONS", "EPA_VERTEX_CAPACITY", "EPA_FACE_CAPACITY", "EPA_EDGE_CAPACITY", "EPA_NUMERIC_FAILURE", "EPA_BOOTSTRAP_DEGENERATE_TRIANGLE", "EPA_BOOTSTRAP_DUPLICATE_ONLY", "EPA_BOOTSTRAP_COPLANAR_ONLY"];
+          const statusNames = ["EPA_SUCCESS", "EPA_INIT_DEGENERATE", "EPA_NO_VALID_FACE", "EPA_MAX_ITERATIONS", "EPA_VERTEX_CAPACITY", "EPA_FACE_CAPACITY", "EPA_EDGE_CAPACITY", "EPA_NUMERIC_FAILURE"];
           const statusId = floats[0] >>> 0; if (statusId >= statusNames.length) throw new Error(`EPA diagnostic returned invalid status ${statusId}`);
           const iterations = floats[1] >>> 0;
           const iterationLog = trace ? Array.from({ length: iterations }, (_, i) => {
@@ -2780,17 +2919,16 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
             barycentrics: [floats[12], floats[13], floats[14]], barycentricSum: floats[15],
             witnessA: [floats[16], floats[17], floats[18]], witnessB: [floats[20], floats[21], floats[22]],
             minkowskiWitness: [floats[24], floats[25], floats[26]], coordinateSpace: "GJK_RELATIVE_SUPPORT_SPACE (live fixture: BOX_LOCAL)",
-            internalDepth: floats[7], signedPenetration: -floats[7], epsilon: 1e-5, limits: { vertices: 64, faces: 128, edges: 192, iterations: 48 }, iterationLog,
+            internalDepth: floats[7], signedPenetration: -floats[7], epsilon: 1e-5, limits: { vertices: 64, faces: 64, edges: 32, iterations: 48 }, iterationLog,
             maxHorizonEdges: floats[epaTelemetryIndex * 4] >>> 0, duplicateSupportEncountered: floats[epaTelemetryIndex * 4 + 1] === 1,
             postConvergenceFailure: ["none", "barycentric-invalid", "witness-nonfinite"][floats[epaTelemetryIndex * 4 + 2] >>> 0] || "unknown",
-            bootstrap: { status: ["EPA_BOOTSTRAP_NOT_NEEDED", "EPA_BOOTSTRAP_SUCCESS"][floats[390 * 4] >>> 0] || statusNames[floats[390 * 4] >>> 0] || "EPA_BOOTSTRAP_UNKNOWN", candidateIndex: floats[390 * 4 + 1] >>> 0, signedVolume6: floats[390 * 4 + 2], triangleNormalLengthSquared: floats[390 * 4 + 3] },
             rawBarycentrics: [floats[392 * 4], floats[392 * 4 + 1], floats[392 * 4 + 2]], rawBarycentricSum: floats[392 * 4 + 3],
             projectedMinkowskiPoint: [floats[393 * 4], floats[393 * 4 + 1], floats[393 * 4 + 2]], rawBarycentricDenominator: floats[393 * 4 + 3],
             finalEdgeAB: [floats[394 * 4], floats[394 * 4 + 1], floats[394 * 4 + 2]], finalTriangleDoubleArea: floats[394 * 4 + 3],
             finalTriangle: { minkowski: [395, 396, 397].map((slot) => [floats[slot * 4], floats[slot * 4 + 1], floats[slot * 4 + 2]]),
               supportA: [398, 399, 400].map((slot) => [floats[slot * 4], floats[slot * 4 + 1], floats[slot * 4 + 2]]),
               supportB: [401, 402, 403].map((slot) => [floats[slot * 4], floats[slot * 4 + 1], floats[slot * 4 + 2]]) },
-            duplicateSupportHandling: "duplicate within 1e-6 before convergence -> EPA_NUMERIC_FAILURE", synchronized: true };
+            duplicateSupportHandling: "duplicate within 1e-6 recorded for telemetry only; native appends the support point unconditionally (GuEPA.cpp:702-705)", synchronized: true };
         });
         if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
         return result;
