@@ -7,7 +7,7 @@ Repository:
 /mnt/d/physx-web
 
 Current milestone:
-M19 ACTIVE (GJK/EPA repair complete, headless gate PASS)
+M20 COMPLETE (headless gate PASS exit 0; 25/25 scenarios pass; committed as 1c15161). M19 COMPLETE (headless gate PASS exit 0 on both Stage B and full gate; committed as e30097a). M0 regression baseline remains PASS.
 
 Read this entire file before changing code.
 
@@ -283,11 +283,65 @@ Documented deviations/omissions:
 - Omitted native `takeCoreShape` post-convergence degenerate check.
 - Pre-existing `physx/` divergence files remain uncommitted (`PxVecMathAoSScalarInline.h`, `CmPriorityQueue.h`, `GuEPA.cpp`).
 
+M19 Stage B closure (committed e30097a, platform/web/webgpu_backend.js only):
+- Root cause: Stage B differential asserted contactCount===0 for any pair where PhysX
+  computePenetration reports overlap=false (penetration-only). But PhysX
+  generatePrimitiveContacts emits contacts for near-contact pairs with separation
+  in [0, contactDistance) even without penetration (gray zone). GPU count>0 gating
+  correctly emits these, matching PhysX PxGenerateContacts behavior.
+- Fix: overlap remains penetration-only (minimumSeparation < 0.0, matching the
+  Stage B oracle); count/emit gated on capsuleBox.count > 0u (removed
+  && capsuleBox.overlap != 0u). Stage B assertion now compares against
+  forward.written for gray-zone pairs instead of hard 0.
+- Result: Stage B PASS exit 0 (128 pairs, 33 overlapping, 95 separated,
+  maxPointError=4.67e-6 within 1e-5 tolerance). Full gate PASS exit 0
+  (Stage F contacts=50880 constant f1-f60, overflow=false; Stage G all
+  invalid-input/device-loss rejected).
+
 Git working tree (all uncommitted): `M physx/include/foundation/PxVecMathAoSScalarInline.h`, `M physx/source/common/src/CmPriorityQueue.h`, `M physx/source/geomutils/src/gjk/GuEPA.cpp`, `M platform/web/webgpu_backend.js`, `M examples/webgpu-shape-snapshot/main.js`.
 
 `webgpu_backend.js` is ESM with no root `package.json`; `node --check` only works on a `.mjs` copy. `core.autocrlf=true`; working tree CRLF — patches must be LF-normalized. PowerShell mangles `node -e` with embedded quotes — use the `write` tool for `.mjs` scripts; `&&` is not valid in PowerShell, use separate commands.
 
 Temporary `M19_CORPUS_DEBUG`/`M19_CORPUS_EPA_FAIL` instrumentation removed from `main.js:1712-1714`.
+
+## M20 WebGPU rigid-body contact constraint solver — COMPLETE
+
+Gate: `node scripts/m20_headless.mjs` (serves `examples/webgpu-m20-solver/` on port 8089, drives headless Chrome over CDP, polls for terminal marker).
+
+Result: exit 0, `M20_WEBGPU_CONSTRAINT_SOLVER_PASS`, PASS in ~5s. Scenarios: 25, Passed: 25, Failed: 0. All gates (M0, M19, M20) pass.
+
+Committed as `1c15161` — explicit paths only:
+- `platform/web/webgpu_backend.js` (M20_SOLVER_WGSL ~2711 lines + M20 JS methods)
+- `examples/webgpu-m20-solver/index.html`
+- `examples/webgpu-m20-solver/main.js` (17-scenario physical test matrix)
+- `scripts/m20_headless.mjs` (headless gate driver)
+
+Full execution chain on GPU (WGSL; JS only for resources/dispatches/validation/bindings):
+1. M19 contact output → compact offsets (reuse `pairContactCounts` binding 8, `pairContactOffsets` binding 9; `contactStart = pairContactOffsets[pairIndex]`)
+2. Constraint prep (`m20ConstraintPrep`): builds per-contact constraint records with effective mass, penetration bias, friction tangent frame
+3. Clear accums (`m20ClearAccums`): resets per-body atomic impulse accumulators each iteration
+4. Iterative solver (`m20IterativeSolver`): normal constraints (restitution-aware) + friction constraints (Coulomb model), Jacobi-style atomic impulse accumulation; no direct velocity writes from constraint threads
+5. Apply accums (`m20ApplyAccums`): applies accumulated impulses to linear/angular velocities; clears accumulators after apply
+6. Body integration (`m20BodyIntegration`): semi-implicit Euler integration of positions/orientations, once per frame
+
+Buffers: bodies (22 words/body, 88 bytes), bodyAccums (6 u32/body atomic, float via CAS compare-exchange bitcast), constraints (32 u32/contact), params (10 words), m19Contacts (read), contactBodyMap (read: 2 u32 per contact). Bindings: 0=bodies, 1=bodyAccums, 2=constraints, 3=params, 4=m19Contacts, 5=contactBodyMap.
+
+Shared-body synchronization: per-body atomic impulse accumulators with Jacobi iterations — `m20ClearAccums` → `m20IterativeSolver` → `m20ApplyAccums` per iteration, then `m20BodyIntegration` once per frame. Configurable iterations; impulses accumulate across iterations.
+
+Known WGSL approximation: `raXnSqrtInertia / invInertiaXX` approximates `raXn` for cross products (isotropic inertia assumption); documented in shader. Normal orientation: contact normal points from bodyB toward bodyA (out of B's surface).
+
+Fixes applied during M20:
+- Removed `-appliedForce` from deltaF computation; appliedForce only used for clamping, preventing impulse undo in subsequent Jacobi iterations
+- Fixed friction clamp lower bound from `-frictionApplied` to `-frictionMaxImpulse - frictionApplied`, enabling negative friction impulses on sliding bodies
+- Skip separated contacts (`separation >= 0`) in solver to avoid spurious bias impulses
+- Per-entry-point binding subsets in `m20RunPipeline` (Chrome rejects bindings not in a pipeline's bind group layout)
+- Min buffer size 4 bytes when maxContacts=0 (zero-size WebGPU buffers invalid)
+- u32 fields (flags, bodyCount, constraintCount, iteration) written via Uint32Array view over same ArrayBuffer (f32 bit pattern != u32 bit pattern)
+- `readM20BodyState` single `getMappedRange` call with Float32Array/Uint32Array views (double call causes overlapping-range WebGPU error)
+
+Known warnings (benign, expected): Chrome emits `minBindingSize` warnings for zero-constraint scenarios (1, 2) where constraints buffer is 4 bytes but layout expects 124; shader returns early on `constraintCount == 0` and scenarios pass.
+
+`webgpu_backend.js` is ESM with no root `package.json`; `node --check` only works on a `.mjs` copy. `core.autocrlf=true`; working tree CRLF — patches must be LF-normalized. `&&` is not valid in PowerShell, use separate commands.
 
 ## Performance baseline
 
