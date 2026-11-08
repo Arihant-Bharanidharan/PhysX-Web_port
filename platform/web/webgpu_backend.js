@@ -1469,6 +1469,11 @@ struct PairState { count: atomic<u32>, overflow: atomic<u32>, contactOverflow: a
 @group(0) @binding(5) var<uniform> params: Params;
 @group(0) @binding(6) var<storage, read_write> contactOutput: array<u32>;
 @group(0) @binding(7) var<storage, read_write> m19CapsuleBoxScratch: array<vec4<f32>>;
+// Stage E compact contact allocation: per-pair contact count (binding 8) and
+// exclusive-scan write offset (binding 9). main() writes contacts at
+// pairContactOffsets[pairIndex] instead of the fixed pairIndex * 4u reservation.
+@group(0) @binding(8) var<storage, read_write> pairContactCounts: array<u32>;
+@group(0) @binding(9) var<storage, read_write> pairContactOffsets: array<u32>;
 
 fn applyOp(op: u32, a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
   switch op {
@@ -2389,6 +2394,143 @@ fn m19CapsuleBoxPrepass(@builtin(global_invocation_id) gid: vec3<u32>) {
   m19CapsuleBoxResolve(capsule, box, pairIndex * M19_CAPSULE_BOX_SCRATCH_STRIDE);
 }
 
+// Stage E count pass: counts how many contacts each pair would emit, without
+// writing any contact records. The count is written to pairContactCounts[] for
+// the prefix scan to compact into write offsets.
+@compute @workgroup_size(64)
+fn m19CountContacts(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let pairIndex = gid.x;
+  let validPairCount = min(atomicLoad(&pairState.count), params.pairCapacity);
+  if (pairIndex >= validPairCount) { return; }
+  let bodyA = pairs[pairIndex * 2u]; let bodyB = pairs[pairIndex * 2u + 1u];
+  let indexA = findShape(bodyA); let indexB = findShape(bodyB);
+  if (indexA == 0xffffffffu || indexB == 0xffffffffu) { pairContactCounts[pairIndex] = 0u; return; }
+  let a = indexA * 31u; let b = indexB * 31u;
+  let classification = classifyFilter(a, b);
+  if (classification != 1u) { pairContactCounts[pairIndex] = 0u; return; }
+  var contact = unsupportedPair();
+  var contactPoint = vec3<f32>(0.0); var contactPointValid = false;
+  var contactNormal = vec3<f32>(0.0);
+  var capsuleContactCount = 0u; var capsuleContactPoints: array<vec3<f32>, 4>;
+  var capsuleContactNormals: array<vec3<f32>, 4>;
+  var capsuleContactSeparations: array<f32, 4>;
+  var boxContactCount = 0u; var boxContactPoints: array<vec3<f32>, 4>;
+  var boxContactNormals: array<vec3<f32>, 4>;
+  var boxContactSeparations: array<f32, 4>;
+  var capsuleBoxContactCount = 0u; var capsuleBoxContactPoints: array<vec3<f32>, 4>;
+  var capsuleBoxContactNormals: array<vec3<f32>, 4>;
+  var capsuleBoxContactSeparations: array<f32, 4>;
+  var capsuleBoxOverlap = 0u;
+  var geometricSeparation = 0.0;
+  let typeA = shapes[a + 1u]; let typeB = shapes[b + 1u];
+  if (typeA == 1u && typeB == 1u) {
+    let sphereActorA = vec3<f32>(bitcast<f32>(shapes[a + 4u]), bitcast<f32>(shapes[a + 5u]), bitcast<f32>(shapes[a + 6u]));
+    let sphereRotationA = vec4<f32>(bitcast<f32>(shapes[a + 8u]), bitcast<f32>(shapes[a + 9u]), bitcast<f32>(shapes[a + 10u]), bitcast<f32>(shapes[a + 11u]));
+    let sphereLocalA = vec3<f32>(bitcast<f32>(shapes[a + 12u]), bitcast<f32>(shapes[a + 13u]), bitcast<f32>(shapes[a + 14u]));
+    let sphereCenterA = sphereActorA + rotateByQuaternion(sphereRotationA, sphereLocalA);
+    let sphereActorB = vec3<f32>(bitcast<f32>(shapes[b + 4u]), bitcast<f32>(shapes[b + 5u]), bitcast<f32>(shapes[b + 6u]));
+    let sphereRotationB = vec4<f32>(bitcast<f32>(shapes[b + 8u]), bitcast<f32>(shapes[b + 9u]), bitcast<f32>(shapes[b + 10u]), bitcast<f32>(shapes[b + 11u]));
+    let sphereLocalB = vec3<f32>(bitcast<f32>(shapes[b + 12u]), bitcast<f32>(shapes[b + 13u]), bitcast<f32>(shapes[b + 14u]));
+    let sphereCenterB = sphereActorB + rotateByQuaternion(sphereRotationB, sphereLocalB);
+    let radiusA = bitcast<f32>(shapes[a + 3u]); let radiusB = bitcast<f32>(shapes[b + 3u]);
+    let contactDistance = bitcast<f32>(shapes[a + 28u]) + bitcast<f32>(shapes[b + 28u]);
+    let delta = sphereCenterB - sphereCenterA;
+    let distanceSquared = dot(delta, delta); let distance = sqrt(distanceSquared);
+    if (distance - radiusA - radiusB < contactDistance) {
+      contactPointValid = true;
+      if (distanceSquared > 1e-12) { contactNormal = delta / distance; }
+      else { contactNormal = vec3<f32>(0.0, 1.0, 0.0); }
+      contactPoint = sphereCenterA + contactNormal * radiusA;
+      geometricSeparation = distance - radiusA - radiusB;
+    }
+  } else if ((typeA == 1u && typeB == 4u) || (typeA == 4u && typeB == 1u)) {
+    let sphere = select(b, a, typeA == 4u); let box = select(a, b, typeA == 4u);
+    let sphereFirst = typeA == 1u;
+    contact = sphereBox(sphere, box, sphereFirst);
+    if (contact.supported != 0u) {
+      var pointResult = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+      if (contact.depth > 0.0) {
+        let sphereActor = vec3<f32>(bitcast<f32>(shapes[sphere + 4u]), bitcast<f32>(shapes[sphere + 5u]), bitcast<f32>(shapes[sphere + 6u]));
+        let sphereRotation = vec4<f32>(bitcast<f32>(shapes[sphere + 8u]), bitcast<f32>(shapes[sphere + 9u]), bitcast<f32>(shapes[sphere + 10u]), bitcast<f32>(shapes[sphere + 11u]));
+        let sphereLocal = vec3<f32>(bitcast<f32>(shapes[sphere + 12u]), bitcast<f32>(shapes[sphere + 13u]), bitcast<f32>(shapes[sphere + 14u]));
+        let sphereCenter = sphereActor + rotateByQuaternion(sphereRotation, sphereLocal);
+        let boxActor = vec3<f32>(bitcast<f32>(shapes[box + 4u]), bitcast<f32>(shapes[box + 5u]), bitcast<f32>(shapes[box + 6u]));
+        let boxRotation = vec4<f32>(bitcast<f32>(shapes[box + 8u]), bitcast<f32>(shapes[box + 9u]), bitcast<f32>(shapes[box + 10u]), bitcast<f32>(shapes[box + 11u]));
+        let boxLocal = vec3<f32>(bitcast<f32>(shapes[box + 12u]), bitcast<f32>(shapes[box + 13u]), bitcast<f32>(shapes[box + 14u]));
+        let boxCenter = boxActor + rotateByQuaternion(boxRotation, boxLocal);
+        let invRotation = vec4<f32>(-boxRotation.xyz, boxRotation.w);
+        let centerLocal = rotateByQuaternion(invRotation, sphereCenter - boxCenter);
+        let extent = vec3<f32>(bitcast<f32>(shapes[box + 3u]), bitcast<f32>(shapes[box + 25u]), bitcast<f32>(shapes[box + 26u]));
+        let closest = clamp(centerLocal, -extent, extent);
+        let closestWorld = boxCenter + rotateByQuaternion(boxRotation, closest);
+        pointResult = vec4<f32>(closestWorld, 1.0);
+        geometricSeparation = -contact.depth;
+      }
+      if (pointResult.w > 0.5) { contactPoint = pointResult.xyz; contactPointValid = true; contactNormal = contact.direction; }
+    }
+  } else if ((typeA == 2u && typeB == 3u) || (typeA == 3u && typeB == 2u)) {
+    let capsuleBox = m19CapsuleBoxManifold(a, b, pairIndex * M19_CAPSULE_BOX_SCRATCH_STRIDE);
+    capsuleBoxContactCount = capsuleBox.count;
+    capsuleBoxOverlap = capsuleBox.overlap;
+    for (var i = 0u; i < capsuleBoxContactCount; i++) {
+      capsuleBoxContactPoints[i] = capsuleBox.points[i];
+      capsuleBoxContactNormals[i] = capsuleBox.normals[i];
+      capsuleBoxContactSeparations[i] = capsuleBox.separations[i];
+    }
+    geometricSeparation = capsuleBoxContactSeparations[0];
+  } else if (typeA == 3u && typeB == 3u) {
+    let boxBoxContactDistance = bitcast<f32>(shapes[a + 28u]) + bitcast<f32>(shapes[b + 28u]);
+    let boxBoxActorA = vec3<f32>(bitcast<f32>(shapes[a + 4u]), bitcast<f32>(shapes[a + 5u]), bitcast<f32>(shapes[a + 6u]));
+    let boxBoxRotationA = vec4<f32>(bitcast<f32>(shapes[a + 8u]), bitcast<f32>(shapes[a + 9u]), bitcast<f32>(shapes[a + 10u]), bitcast<f32>(shapes[a + 11u]));
+    let boxBoxLocalA = vec3<f32>(bitcast<f32>(shapes[a + 12u]), bitcast<f32>(shapes[a + 13u]), bitcast<f32>(shapes[a + 14u]));
+    let boxBoxActorB = vec3<f32>(bitcast<f32>(shapes[b + 4u]), bitcast<f32>(shapes[b + 5u]), bitcast<f32>(shapes[b + 6u]));
+    let boxBoxRotationB = vec4<f32>(bitcast<f32>(shapes[b + 8u]), bitcast<f32>(shapes[b + 9u]), bitcast<f32>(shapes[b + 10u]), bitcast<f32>(shapes[b + 11u]));
+    let boxBoxLocalB = vec3<f32>(bitcast<f32>(shapes[b + 12u]), bitcast<f32>(shapes[b + 13u]), bitcast<f32>(shapes[b + 14u]));
+    let boxBoxCenterA = boxBoxActorA + rotateByQuaternion(boxBoxRotationA, boxBoxLocalA);
+    let boxBoxCenterB = boxBoxActorB + rotateByQuaternion(boxBoxRotationB, boxBoxLocalB);
+    let boxBoxDirection = normalize(boxBoxCenterA - boxBoxCenterB);
+    let boxBox = boxBoxManifold(a, b, boxBoxDirection, boxBoxContactDistance);
+    boxContactCount = boxBox.count;
+    for (var i = 0u; i < boxContactCount; i++) {
+      boxContactPoints[i] = boxBox.contacts[i].point;
+      boxContactNormals[i] = boxBox.contacts[i].normal;
+      boxContactSeparations[i] = boxBox.contacts[i].separation;
+    }
+    geometricSeparation = boxContactSeparations[0];
+  } else if (typeA == 2u && typeB == 2u) {
+    let capsuleCapsuleContactDistance = bitcast<f32>(shapes[a + 28u]) + bitcast<f32>(shapes[b + 28u]);
+    let capsuleCapsule = capsuleCapsuleManifold(a, b, capsuleCapsuleContactDistance);
+    capsuleContactCount = capsuleCapsule.count;
+    for (var i = 0u; i < capsuleContactCount; i++) {
+      capsuleContactPoints[i] = capsuleCapsule.contacts[i].point;
+      capsuleContactNormals[i] = capsuleCapsule.contacts[i].normal;
+      capsuleContactSeparations[i] = capsuleCapsule.contacts[i].separation;
+    }
+    geometricSeparation = capsuleContactSeparations[0];
+  } else {
+    geometricSeparation = -contact.depth;
+  }
+  var emittedContactCount = select(select(select(1u, boxContactCount, boxContactCount > 0u), capsuleContactCount, capsuleContactCount > 0u), capsuleBoxContactCount, capsuleBoxContactCount > 0u);
+  pairContactCounts[pairIndex] = emittedContactCount;
+}
+
+// Stage E prefix scan: exclusive scan of pairContactCounts into pairContactOffsets.
+// The last thread writes the total requiredContactCount into pairState.pad0.
+// Simple O(n^2) scan: correct for validation-scale pair counts.
+@compute @workgroup_size(64)
+fn m19PrefixScan(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.pairCapacity) { return; }
+  var sum = 0u;
+  for (var j = 0u; j < i; j++) {
+    sum = sum + pairContactCounts[j];
+  }
+  pairContactOffsets[i] = sum;
+  if (i == params.pairCapacity - 1u) {
+    atomicStore(&pairState.pad0, sum + pairContactCounts[i]);
+  }
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let pairIndex = gid.x;
@@ -2396,7 +2538,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (pairIndex >= validPairCount) { return; }
   let bodyA = pairs[pairIndex * 2u]; let bodyB = pairs[pairIndex * 2u + 1u];
   let indexA = findShape(bodyA); let indexB = findShape(bodyB);
-  let output = pairIndex * 8u; let contactStart = pairIndex * 4u;
+  let output = pairIndex * 8u; let contactStart = pairContactOffsets[pairIndex];
   pairOutput[output] = bodyA; pairOutput[output + 1u] = bodyB; pairOutput[output + 2u] = 0u;
   pairOutput[output + 3u] = 0u; pairOutput[output + 4u] = min(contactStart, params.contactCapacity); pairOutput[output + 5u] = 0u;
   pairOutput[output + 6u] = 0u; pairOutput[output + 7u] = 0u;
@@ -2516,6 +2658,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   pairOutput[output + 3u] = pairFlags;
   // Contacts are an independent bounded resource. Do not write a partial
   // record or alias another pair's four-slot reservation on overflow.
+  // Emit when overlapping (contact.overlap) or when a valid contact point
+  // exists within the contact-offset margin (contactPointValid). The latter
+  // covers speculative contacts for pairs that are geometrically separated
+  // but within contactOffset (e.g. sphere/sphere at 0.03 gap with 0.04
+  // combined offset). Truly separated pairs leave contactPointValid=false.
   if (contact.overlap != 0u || contactPointValid) {
     let isCapsuleManifold = capsuleContactCount > 0u; let isBoxManifold = boxContactCount > 0u;
     let isCapsuleBoxManifold = capsuleBoxContactCount > 0u;
@@ -2599,6 +2746,8 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
   let defaultFilterPipelinePromise = null;
   let sceneSphereContactPipelinePromise = null;
   let sceneSphereCapsuleBoxPrepassPipelinePromise = null;
+  let sceneSphereCountContactsPipelinePromise = null;
+  let sceneSpherePrefixScanPipelinePromise = null;
   let lost = null;
   const loss = device.lost.then((info) => {
     lost = { reason: info.reason, message: info.message };
@@ -3620,10 +3769,19 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       // can classify a capsule/box mismatch (GJK status / EPA status / witness
       // validity) instead of only seeing the final 0-contact symptom.
       const capsuleBoxScratchReadback = device.createBuffer({ size: capsuleBoxScratchBytes, usage: usage.MAP_READ | usage.COPY_DST });
+      // Stage E compact contact allocation: per-pair contact count (binding 8)
+      // and exclusive-scan write offset (binding 9). Zero-initialized so the
+      // prefix scan never reads unwritten slots for pairs beyond the valid
+      // pair count.
+      const pairCountBytes = Math.max(4, capacity * 4);
+      const pairContactCountsBuffer = device.createBuffer({ size: pairCountBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const pairContactOffsetsBuffer = device.createBuffer({ size: pairCountBytes, usage: usage.STORAGE | usage.COPY_DST });
       try {
         const result = await withErrorScopes(device, async () => {
           device.queue.writeBuffer(boundsBuffer, 0, packedBounds); device.queue.writeBuffer(shapeBuffer, 0, packedShapes);
           device.queue.writeBuffer(stateBuffer, 0, new Uint32Array([0, 0, 0, 0])); device.queue.writeBuffer(policyBuffer, 0, policyWords);
+          device.queue.writeBuffer(pairContactCountsBuffer, 0, new Uint32Array(capacity));
+          device.queue.writeBuffer(pairContactOffsetsBuffer, 0, new Uint32Array(capacity));
           device.queue.writeBuffer(broadphaseParams, 0, new Uint32Array([inputBounds.length, capacity, 0, 0]));
           device.queue.writeBuffer(narrowphaseParams, 0, new Uint32Array([shapes.length, capacity, contactsLimit, 0]));
           if (!broadphasePipelinePromise) {
@@ -3642,7 +3800,16 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
             const shader = device.createShaderModule({ label: "physx-web-m19-capsule-box-prepass", code: SCENE_SPHERE_CONTACT_WGSL });
             sceneSphereCapsuleBoxPrepassPipelinePromise = device.createComputePipelineAsync({ label: "physx-web-m19-capsule-box-prepass", layout: "auto", compute: { module: shader, entryPoint: "m19CapsuleBoxPrepass" } });
           }
-          const [bp, m19, prepass] = await Promise.all([broadphasePipelinePromise, sceneSphereContactPipelinePromise, sceneSphereCapsuleBoxPrepassPipelinePromise]);
+          // Stage E: separate pipelines for the count pass and prefix scan.
+          if (!sceneSphereCountContactsPipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m19-count-contacts", code: SCENE_SPHERE_CONTACT_WGSL });
+            sceneSphereCountContactsPipelinePromise = device.createComputePipelineAsync({ label: "physx-web-m19-count-contacts", layout: "auto", compute: { module: shader, entryPoint: "m19CountContacts" } });
+          }
+          if (!sceneSpherePrefixScanPipelinePromise) {
+            const shader = device.createShaderModule({ label: "physx-web-m19-prefix-scan", code: SCENE_SPHERE_CONTACT_WGSL });
+            sceneSpherePrefixScanPipelinePromise = device.createComputePipelineAsync({ label: "physx-web-m19-prefix-scan", layout: "auto", compute: { module: shader, entryPoint: "m19PrefixScan" } });
+          }
+          const [bp, m19, prepass, countContacts, prefixScan] = await Promise.all([broadphasePipelinePromise, sceneSphereContactPipelinePromise, sceneSphereCapsuleBoxPrepassPipelinePromise, sceneSphereCountContactsPipelinePromise, sceneSpherePrefixScanPipelinePromise]);
           const bpBind = device.createBindGroup({ layout: bp.getBindGroupLayout(0), entries: [
             { binding: 0, resource: { buffer: boundsBuffer } }, { binding: 1, resource: { buffer: pairBuffer } },
             { binding: 2, resource: { buffer: stateBuffer } }, { binding: 3, resource: { buffer: broadphaseParams } },
@@ -3652,6 +3819,7 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
             { binding: 2, resource: { buffer: policyBuffer } }, { binding: 3, resource: { buffer: stateBuffer } },
             { binding: 4, resource: { buffer: pairOutputBuffer } }, { binding: 5, resource: { buffer: narrowphaseParams } },
             { binding: 6, resource: { buffer: contactBuffer } }, { binding: 7, resource: { buffer: capsuleBoxScratchBuffer } },
+            { binding: 9, resource: { buffer: pairContactOffsetsBuffer } },
           ] });
           // layout:"auto" generates a private bind group layout per pipeline, so a
           // bind group built from m19's layout cannot be used with prepass's.
@@ -3664,11 +3832,32 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
             { binding: 5, resource: { buffer: narrowphaseParams } },
             { binding: 7, resource: { buffer: capsuleBoxScratchBuffer } },
           ] });
+          // Stage E count/scan pipelines read count/offset buffers but not
+          // pairOutput/contact/scratch; their derived layouts omit those
+          // bindings, so we build dedicated bind groups.
+          const countBind = device.createBindGroup({ layout: countContacts.getBindGroupLayout(0), entries: [
+            { binding: 0, resource: { buffer: shapeBuffer } }, { binding: 1, resource: { buffer: pairBuffer } },
+            { binding: 2, resource: { buffer: policyBuffer } }, { binding: 3, resource: { buffer: stateBuffer } },
+            { binding: 5, resource: { buffer: narrowphaseParams } },
+            { binding: 7, resource: { buffer: capsuleBoxScratchBuffer } },
+            { binding: 8, resource: { buffer: pairContactCountsBuffer } },
+          ] });
+          const scanBind = device.createBindGroup({ layout: prefixScan.getBindGroupLayout(0), entries: [
+            { binding: 3, resource: { buffer: stateBuffer } }, { binding: 5, resource: { buffer: narrowphaseParams } },
+            { binding: 8, resource: { buffer: pairContactCountsBuffer } }, { binding: 9, resource: { buffer: pairContactOffsetsBuffer } },
+          ] });
           const encoder = device.createCommandEncoder({ label: "physx-web-m18-m19-scene-pipeline" });
           let pass = encoder.beginComputePass(); pass.setPipeline(bp); pass.setBindGroup(0, bpBind); pass.dispatchWorkgroups(workgroupsBroadphase); pass.end();
           // GJK/EPA first: main() reads this pair's scratch when it reaches the
           // same capsule/box pair, and both dispatches gate identically.
           pass = encoder.beginComputePass(); pass.setPipeline(prepass); pass.setBindGroup(0, prepassBind); pass.dispatchWorkgroups(workgroupsNarrowphase); pass.end();
+          // Stage E compact allocation: count contacts per pair, then exclusive
+          // scan into write offsets. main() writes contacts at
+          // pairContactOffsets[pairIndex] instead of the fixed pairIndex * 4u
+          // reservation, so contacts are densely packed and overflow is
+          // detectable via pairState.contactOverflow / pairState.pad0.
+          pass = encoder.beginComputePass(); pass.setPipeline(countContacts); pass.setBindGroup(0, countBind); pass.dispatchWorkgroups(workgroupsNarrowphase); pass.end();
+          pass = encoder.beginComputePass(); pass.setPipeline(prefixScan); pass.setBindGroup(0, scanBind); pass.dispatchWorkgroups(workgroupsNarrowphase); pass.end();
           pass = encoder.beginComputePass(); pass.setPipeline(m19); pass.setBindGroup(0, m19Bind); pass.dispatchWorkgroups(workgroupsNarrowphase); pass.end();
           encoder.copyBufferToBuffer(pairOutputBuffer, 0, pairReadback, 0, pairOutputBytes);
           encoder.copyBufferToBuffer(contactBuffer, 0, contactReadback, 0, contactBytes);
@@ -3694,8 +3883,16 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
           const capsuleBoxScratch = new Float32Array(capsuleBoxScratchReadback.getMappedRange().slice(0, count * M19_CAPSULE_BOX_SCRATCH_WORDS * 4));
           pairReadback.unmap(); contactReadback.unmap(); stateReadback.unmap(); capsuleBoxScratchReadback.unmap();
           if (pairRecords.some((row) => row.classification === 3)) throw new Error("M18 pair ID did not resolve in the v2 shape snapshot");
+          // Stage E: requiredContactCount is the total contacts the count pass
+          // demanded (written into pairState.pad0 by the prefix scan's last
+          // thread). writtenContactCount is the sum of contactCount fields the
+          // main pass actually emitted (may be lower on overflow). contactOverflow
+          // is state[2] from the main pass's atomic store.
+          const requiredContactCount = state[3] >>> 0;
+          const writtenContactCount = pairRecords.reduce((acc, row) => acc + (row.contactCount >>> 0), 0);
           return { pairRecords, contacts, recordSchemaVersion: 2, pairRecordBytes: 32, contactRecordBytes: 40,
             candidatePairCount: state[0], pairOverflow: state[1] !== 0, contactOverflow: state[2] !== 0,
+            requiredContactCount, writtenContactCount,
             overflow: state[1] !== 0 || state[2] !== 0, capacity, contactCapacity: contactsLimit, synchronized: true,
             broadphaseWorkgroups: workgroupsBroadphase, m19Workgroups: workgroupsNarrowphase,
             capsuleBoxScratch, capsuleBoxScratchStride: M19_CAPSULE_BOX_SCRATCH_STRIDE,
@@ -3706,6 +3903,7 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       } finally {
         boundsBuffer.destroy(); shapeBuffer.destroy(); pairBuffer.destroy(); stateBuffer.destroy(); policyBuffer.destroy(); pairOutputBuffer.destroy(); contactBuffer.destroy();
         capsuleBoxScratchBuffer.destroy(); capsuleBoxScratchReadback.destroy();
+        pairContactCountsBuffer.destroy(); pairContactOffsetsBuffer.destroy();
         broadphaseParams.destroy(); narrowphaseParams.destroy(); pairReadback.destroy(); contactReadback.destroy(); stateReadback.destroy();
       }
     },
