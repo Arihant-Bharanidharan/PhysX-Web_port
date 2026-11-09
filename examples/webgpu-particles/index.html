@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PhysX-Web M21 — WebGPU Particles Demo</title>
+    <style>
+      body { margin: 0; background: #0b0c10; color: #c5c6c7; font: 13px/1.4 ui-monospace, monospace; overflow: hidden; }
+      #wrap { display: flex; height: 100vh; }
+      #viewport { flex: 1; position: relative; background: linear-gradient(#0f172a, #1e293b); }
+      canvas { display: block; width: 100%; height: 100%; }
+      #sidebar { width: 340px; background: #111827; border-left: 1px solid #1f2937; overflow-y: auto; }
+      h1 { font: 600 1rem/1.3 system-ui, sans-serif; margin: 0 0 0.75rem 0; padding: 0.75rem; border-bottom: 1px solid #1f2937; }
+      .section { padding: 0.75rem; border-bottom: 1px solid #1f2937; }
+      .section h2 { font: 600 0.8rem/1.3 system-ui, sans-serif; color: #93c5fd; margin: 0 0 0.5rem 0; text-transform: uppercase; letter-spacing: 0.05em; }
+      label { display: block; font-size: 0.75rem; color: #9ca3af; margin: 0.5rem 0 0.15rem 0; }
+      input[type=range] { width: 100%; cursor: pointer; }
+      input[type=number] { width: 60%; background: #1f2937; border: 1px solid #374151; color: #e5e7eb; padding: 2px 4px; font-size: 0.75rem; }
+      button { width: 100%; background: #2563eb; border: none; color: #fff; padding: 0.5rem; font-size: 0.85rem; cursor: pointer; border-radius: 4px; margin-top: 0.5rem; }
+      button:hover { background: #3b82f6; }
+      button.secondary { background: #374151; }
+      button.secondary:hover { background: #4b5563; }
+      button.running { background: #059669; }
+      #status { font-size: 0.75rem; color: #9ca3af; min-height: 1.2rem; margin-top: 0.4rem; }
+      #status.ok { color: #4ade80; }
+      #status.bad { color: #f87171; }
+      .row { display: flex; gap: 0.5rem; margin-top: 0.4rem; }
+      .row > * { flex: 1; }
+      .hint { font-size: 0.65rem; color: #6b7280; margin-top: 0.25rem; }
+      #scenario-list { margin-top: 0.5rem; }
+      .scenario { padding: 0.4rem 0.6rem; background: #1f2937; border-radius: 4px; margin-bottom: 0.3rem; font-size: 0.75rem; cursor: pointer; border: 1px solid transparent; }
+      .scenario:hover { border-color: #374151; }
+      .scenario.active { border-color: #3b82f6; background: #2d3b61; }
+      .scenario .name { font-weight: bold; color: #e5e7eb; }
+      .scenario .result { float: right; font-size: 0.7rem; }
+      canvas#viz { image-rendering: pixelated; }
+    </style>
+  </head>
+  <body>
+    <div id="wrap">
+      <div id="viewport">
+        <canvas id="viz"></canvas>
+        <div id="overlay" style="position:absolute;top:1rem;left:1rem;pointer-events:none;color:#9ca3af;font-size:0.8rem;text-shadow:0 1px 2px rgba(0,0,0,0.8);">WebGPU Particles (M21)</div>
+      </div>
+      <pre id="output"></pre>
+      <div id="sidebar">
+        <h1>M21 WebGPU Particles</h1>
+        <div class="section">
+          <h2>Controls</h2>
+          <label>Gravity Y <input type="range" min="-20" max="0" step="0.5" value="-9.81" id="gravityY"></label>
+          <input type="number" id="gravityYNum" value="-9.81">
+          <label>Particle count <input type="range" min="0" max="8192" step="1" value="256" id="particleCount"></label>
+          <input type="number" id="particleCountNum" value="256">
+          <label>Iterations <input type="range" min="1" max="32" step="1" value="8" id="iterations"></label>
+          <input type="number" id="iterationsNum" value="8">
+          <label>Dt <input type="range" min="0.001" max="0.1" step="0.001" value="0.016667"></label>
+          <input type="number" id="dtNum" value="0.016667" step="0.001">
+          <div class="row">
+            <button id="btnRun">Run scenarios</button>
+            <button id="btnReset" class="secondary">Reset</button>
+          </div>
+          <div id="status">Ready</div>
+        </div>
+        <div class="section">
+          <h2>Scenario matrix</h2>
+          <div id="scenario-list"></div>
+        </div>
+        <div class="section">
+          <h2>Numerical status</h2>
+          <div id="numerical">—</div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="./main.js?m21_particles_demo=1"></script>
+  </body>
+</html>

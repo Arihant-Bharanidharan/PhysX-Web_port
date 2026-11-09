@@ -3528,6 +3528,647 @@ fn m20BodyIntegration(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+const M21_PARTICLES_WGSL = `
+// M21 WebGPU Particles — GPU-resident particle simulation pipeline (WGSL).
+//
+// All expensive particle computation runs on the GPU in WGSL. JavaScript owns
+// resource creation, uploads, dispatch ordering, validation and readback only.
+//
+// Pipeline per step (all dispatches synchronized via onSubmittedWorkDone):
+//   1. m21IntegratePredict   : gravity/forces, velocity prediction, prevPos capture
+//   2. m21ClearCellCounts    : zero cellOffsets/cellWritePos
+//   3. m21CellCount          : atomicAdd particles per grid cell
+//   4. m21PrefixScanStep x N : Hillis-Steele prefix scan (ping-pong cellOffsets/cellWritePos)
+//   5. m21FinalizeExclusive  : inclusive->exclusive cell start offsets (in cellOffsets)
+//   6. m21ResetCellWritePos  : copy cellOffsets -> cellWritePos (mutable write cursor)
+//   7. m21CellFill           : atomicAdd scatter particle ids into cellParticles
+//   8. m21NeighborSearch     : 27-cell neighbor enumeration with distance validation
+//   9. m21ConstraintPrep     : particle/particle + particle/plane constraint generation
+//   10. m21PbdSolve (x iters): Jacobi position projection (copy + f32AtomicAdd deltas)
+//   11. m21VelocityReconstruct: vel = (pos - prevPos) / dt
+//
+// Position buffers posA/posB store each component as a u32 bitcast of f32 so
+// that f32AtomicAdd (compare-exchange on u32) can accumulate Jacobi corrections
+// without unsynchronized f32 writes. WebGPU has no native f32 atomicAdd.
+//
+// Synchronization: Jacobi-style with separate input/output position buffers
+// (posA/posB) plus a final copy into particleState.pos. No unsynchronized
+// shared-particle writes; no float CAS loops beyond bounded atomicAdd deltas.
+
+struct ParticleState {
+  posX: f32, posY: f32, posZ: f32, posPad: f32,
+  prevPosX: f32, prevPosY: f32, prevPosZ: f32, prevPad: f32,
+  velX: f32, velY: f32, velZ: f32, velPad: f32,
+};
+
+struct ParticleParams {
+  invMass: f32,
+  radius: f32,
+  restitution: f32,
+  friction: f32,
+  phase: u32,
+  flags: u32,       // bit0=active, bit1=fixed/kinematic (immobile)
+  particleId: u32,
+  pad: u32,
+};
+
+struct M21Params {
+  dt: f32,
+  invDt: f32,
+  gravityX: f32, gravityY: f32, gravityZ: f32,
+  contactDistance: f32,
+  damping: f32,
+  cellSize: f32,
+  invCellSize: f32,
+  totalIterations: u32,
+  particleCount: u32,
+  maxNeighborsPerParticle: u32,
+  maxConstraints: u32,
+  gridDimX: u32, gridDimY: u32, gridDimZ: u32,
+  worldMinX: f32, worldMinY: f32, worldMinZ: f32,
+  worldPad: f32,
+  solveIteration: u32,
+  scanStep: u32,
+  gridCells: u32,
+  writeToParticleState: u32,  // 1 = PBD writes deltas into particleState.pos
+};
+
+struct Plane {
+  normalX: f32, normalY: f32, normalZ: f32, planeOffset: f32,  // normal·x + offset = 0
+  restitution: f32,
+  friction: f32,
+  pad: u32, pad2: u32,
+};
+
+struct Constraint {
+  particleA: u32,
+  particleBOrPlane: u32,   // particle id (type 0) or plane index (type 1)
+  normalX: f32, normalY: f32, normalZ: f32,  // contact normal (out of B / out of plane)
+  penetration: f32,        // > 0 means overlapping/penetrating
+  restitution: f32,
+  friction: f32,
+  kind: u32,               // 0 = particle-particle, 1 = particle-plane
+  pad: u32,
+};
+
+// Position components stored as u32 bitcasts of f32 to enable f32AtomicAdd.
+struct Pos { x: atomic<u32>, y: atomic<u32>, z: atomic<u32>, pad: u32 };
+
+// Float atomic add via compare-exchange on the u32 bitcast (WebGPU has no
+// native f32 atomicAdd). Bounded per-constraint per-iteration; contention is
+// bounded by maxNeighborsPerParticle so CAS loops terminate. Mirrors M20's
+// bodyAccums float-accumulation pattern.
+fn f32AtomicAdd(ptr: ptr<storage, atomic<u32>, read_write>, value: f32) {
+  var bits = atomicLoad(ptr);
+  loop {
+    let current: f32 = bitcast<f32>(bits);
+    let updated: f32 = current + value;
+    let newBits: u32 = bitcast<u32>(updated);
+    let result = atomicCompareExchangeWeak(ptr, bits, newBits);
+    if (result.exchanged) { break; }
+    bits = result.old_value;
+  }
+}
+
+@group(0) @binding(0)  var<storage, read_write> particleState: array<ParticleState>;
+@group(0) @binding(1)  var<storage, read_write> particleParams: array<ParticleParams>;
+@group(0) @binding(2)  var<storage, read_write> posA: array<Pos>;
+@group(0) @binding(3)  var<storage, read_write> posB: array<Pos>;
+@group(0) @binding(4)  var<storage, read_write> cellOffsets: array<atomic<u32>>;
+@group(0) @binding(5)  var<storage, read_write> cellWritePos: array<atomic<u32>>;
+@group(0) @binding(6)  var<storage, read_write> cellParticles: array<u32>;
+@group(0) @binding(7)  var<storage, read_write> neighborList: array<u32>;
+@group(0) @binding(8)  var<storage, read_write> neighborCount: array<u32>;
+@group(0) @binding(9)  var<storage, read_write> constraints: array<Constraint>;
+@group(0) @binding(10) var<storage, read> planes: array<Plane>;
+@group(0) @binding(11) var<storage, read_write> constraintCounter: array<atomic<u32>>;
+@group(0) @binding(12) var<uniform> params: M21Params;
+
+// ---- 1. Integrate external forces + velocity prediction ----
+@compute @workgroup_size(64)
+fn m21IntegratePredict(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.particleCount) { return; }
+  let p = particleParams[i];
+  if ((p.flags & 1u) == 0u) { return; }  // inactive
+
+  let pos = vec3<f32>(particleState[i].posX, particleState[i].posY, particleState[i].posZ);
+  let vel = vec3<f32>(particleState[i].velX, particleState[i].velY, particleState[i].velZ);
+
+  // Capture position at step start for later velocity reconstruction.
+  particleState[i].prevPosX = pos.x;
+  particleState[i].prevPosY = pos.y;
+  particleState[i].prevPosZ = pos.z;
+
+  let fixed = (p.flags & 2u) != 0u;
+  if (fixed || p.invMass <= 0.0) {
+    particleState[i].velX = 0.0; particleState[i].velY = 0.0; particleState[i].velZ = 0.0;
+    atomicStore(&posA[i].x, bitcast<u32>(pos.x)); atomicStore(&posA[i].y, bitcast<u32>(pos.y)); atomicStore(&posA[i].z, bitcast<u32>(pos.z)); posA[i].pad = 0u;
+    atomicStore(&posB[i].x, bitcast<u32>(pos.x)); atomicStore(&posB[i].y, bitcast<u32>(pos.y)); atomicStore(&posB[i].z, bitcast<u32>(pos.z)); posB[i].pad = 0u;
+  } else {
+    let acc = vec3<f32>(params.gravityX, params.gravityY, params.gravityZ);
+    let newVel = vel + acc * params.dt;
+    let damped = newVel * params.damping;
+    particleState[i].velX = damped.x;
+    particleState[i].velY = damped.y;
+    particleState[i].velZ = damped.z;
+    let pred = pos + damped * params.dt;
+    atomicStore(&posA[i].x, bitcast<u32>(pred.x)); atomicStore(&posA[i].y, bitcast<u32>(pred.y)); atomicStore(&posA[i].z, bitcast<u32>(pred.z)); posA[i].pad = 0u;
+    atomicStore(&posB[i].x, bitcast<u32>(pred.x)); atomicStore(&posB[i].y, bitcast<u32>(pred.y)); atomicStore(&posB[i].z, bitcast<u32>(pred.z)); posB[i].pad = 0u;
+  }
+}
+
+// ---- 2. Clear cell count / write-cursor buffers ----
+@compute @workgroup_size(64)
+fn m21ClearCellCounts(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.gridCells) { return; }
+  atomicStore(&cellOffsets[i], 0u);
+  atomicStore(&cellWritePos[i], 0u);
+}
+
+// ---- 3. Cell count: atomicAdd one per particle into its cell ----
+@compute @workgroup_size(64)
+fn m21CellCount(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.particleCount) { return; }
+  let p = particleParams[i];
+  if ((p.flags & 1u) == 0u) { return; }
+  let pos = vec3<f32>(bitcast<f32>(atomicLoad(&posA[i].x)), bitcast<f32>(atomicLoad(&posA[i].y)), bitcast<f32>(atomicLoad(&posA[i].z)));
+  let cellX = u32(floor((pos.x - params.worldMinX) * params.invCellSize));
+  let cellY = u32(floor((pos.y - params.worldMinY) * params.invCellSize));
+  let cellZ = u32(floor((pos.z - params.worldMinZ) * params.invCellSize));
+  let cx = min(cellX, params.gridDimX - 1u);
+  let cy = min(cellY, params.gridDimY - 1u);
+  let cz = min(cellZ, params.gridDimZ - 1u);
+  let cell = (cz * params.gridDimY + cy) * params.gridDimX + cx;
+  atomicAdd(&cellOffsets[cell], 1u);
+}
+
+// ---- 4. Prefix scan step (Hillis-Steele), ping-pong cellOffsets <-> cellWritePos ----
+@compute @workgroup_size(64)
+fn m21PrefixScanStep(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.gridCells) { return; }
+  let k = params.scanStep;
+  let stride = 1u << k;
+  // Read from cellOffsets, write accumulated value to cellWritePos.
+  var val: u32 = atomicLoad(&cellOffsets[i]);
+  if (i >= stride) { val = val + atomicLoad(&cellOffsets[i - stride]); }
+  atomicStore(&cellWritePos[i], val);
+}
+
+// ---- 5. Finalize: inclusive scan (in cellWritePos after odd steps / cellOffsets after even)
+//    converted to exclusive start offsets written into cellOffsets.
+//    JS selects the source buffer via scanReadSource (binding-reuse is not possible,
+//    so we always read cellWritePos; JS ensures the last scan step wrote cellWritePos
+//    when gridCells is a power of two by padding steps, otherwise falls back below). ----
+//
+// Simpler robust approach: Hillis-Steele inclusive scan leaves result in
+// cellWritePos when scanSteps is odd, cellOffsets when even. We always read from
+// cellWritePos here and require JS to run an extra "copy cellOffsets->cellWritePos"
+// padding step when scanSteps is even so the inclusive result lands in cellWritePos.
+@compute @workgroup_size(64)
+fn m21FinalizeExclusive(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.gridCells) { return; }
+  let incl = atomicLoad(&cellWritePos[i]);
+  atomicStore(&cellOffsets[i], select(atomicLoad(&cellWritePos[i - 1u]), 0u, i == 0u));
+}
+
+// ---- 6. Reset write cursor: cellWritePos[cell] = cellOffsets[cell] (start of cell) ----
+@compute @workgroup_size(64)
+fn m21ResetCellWritePos(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.gridCells) { return; }
+  atomicStore(&cellWritePos[i], atomicLoad(&cellOffsets[i]));
+}
+
+// ---- 7. Cell fill: scatter each particle into its cell's compact list ----
+@compute @workgroup_size(64)
+fn m21CellFill(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.particleCount) { return; }
+  let p = particleParams[i];
+  if ((p.flags & 1u) == 0u) { return; }
+  let pos = vec3<f32>(bitcast<f32>(atomicLoad(&posA[i].x)), bitcast<f32>(atomicLoad(&posA[i].y)), bitcast<f32>(atomicLoad(&posA[i].z)));
+  let cellX = u32(floor((pos.x - params.worldMinX) * params.invCellSize));
+  let cellY = u32(floor((pos.y - params.worldMinY) * params.invCellSize));
+  let cellZ = u32(floor((pos.z - params.worldMinZ) * params.invCellSize));
+  let cx = min(cellX, params.gridDimX - 1u);
+  let cy = min(cellY, params.gridDimY - 1u);
+  let cz = min(cellZ, params.gridDimZ - 1u);
+  let cell = (cz * params.gridDimY + cy) * params.gridDimX + cx;
+  let slot = atomicAdd(&cellWritePos[cell], 1u);
+  cellParticles[slot] = i;
+}
+
+// ---- 8. Neighbor search: enumerate candidates in the 27 neighboring cells ----
+@compute @workgroup_size(64)
+fn m21NeighborSearch(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.particleCount) { return; }
+  let p = particleParams[i];
+  if ((p.flags & 1u) == 0u) { neighborCount[i] = 0u; return; }
+  let pos = vec3<f32>(bitcast<f32>(atomicLoad(&posA[i].x)), bitcast<f32>(atomicLoad(&posA[i].y)), bitcast<f32>(atomicLoad(&posA[i].z)));
+  let radius = p.radius;
+  let cellX = u32(floor((pos.x - params.worldMinX) * params.invCellSize));
+  let cellY = u32(floor((pos.y - params.worldMinY) * params.invCellSize));
+  let cellZ = u32(floor((pos.z - params.worldMinZ) * params.invCellSize));
+  let cx = min(cellX, params.gridDimX - 1u);
+  let cy = min(cellY, params.gridDimY - 1u);
+  let cz = min(cellZ, params.gridDimZ - 1u);
+  let maxN = params.maxNeighborsPerParticle;
+  let base = i * maxN;
+  let contactDistSq = params.contactDistance * params.contactDistance;
+  var count: u32 = 0u;
+  for (var dz = 0i; dz < 3; dz = dz + 1i) {
+    let nz = i32(cz) + dz - 1i;
+    if (nz < 0i || nz >= i32(params.gridDimZ)) { continue; }
+    for (var dy = 0i; dy < 3; dy = dy + 1i) {
+      let ny = i32(cy) + dy - 1i;
+      if (ny < 0i || ny >= i32(params.gridDimY)) { continue; }
+      for (var dx = 0i; dx < 3; dx = dx + 1i) {
+        let nx = i32(cx) + dx - 1i;
+        if (nx < 0i || nx >= i32(params.gridDimX)) { continue; }
+        let ncell = (u32(nz) * params.gridDimY + u32(ny)) * params.gridDimX + u32(nx);
+        let start = atomicLoad(&cellOffsets[ncell]);
+        let end = atomicLoad(&cellWritePos[ncell]);  // end offset after cell fill
+        var k = start;
+        while (k < end) {
+          let j = cellParticles[k];
+          k = k + 1u;
+          if (j == i) { continue; }
+          if (j >= params.particleCount) { continue; }
+          let pj = particleParams[j];
+          if ((pj.flags & 1u) == 0u) { continue; }
+          // Phase compatibility: particles interact only if phases overlap.
+          if ((p.phase & pj.phase) == 0u) { continue; }
+          let ppos = vec3<f32>(bitcast<f32>(atomicLoad(&posA[j].x)), bitcast<f32>(atomicLoad(&posA[j].y)), bitcast<f32>(atomicLoad(&posA[j].z)));
+          let diff = pos - ppos;
+          let distSq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
+          let rSum = radius + pj.radius;
+          // contactDistance is a skin/margin beyond rSum: candidates within
+          // rSum + contactDistance are gathered (ConstraintPrep re-checks true overlap distSq < rSum^2).
+          let maxDistSq = (rSum + params.contactDistance) * (rSum + params.contactDistance);
+          if (distSq < maxDistSq) {
+            if (count < maxN) {
+              neighborList[base + count] = j;
+            }
+            count = count + 1u;
+          }
+        }
+      }
+    }
+  }
+  neighborCount[i] = count;
+}
+
+// ---- 9. Constraint prep: particle/particle nonpenetration + particle/plane ----
+@compute @workgroup_size(64)
+fn m21ConstraintPrep(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.particleCount) { return; }
+  let p = particleParams[i];
+  if ((p.flags & 1u) == 0u) { return; }
+  let pos = vec3<f32>(bitcast<f32>(atomicLoad(&posA[i].x)), bitcast<f32>(atomicLoad(&posA[i].y)), bitcast<f32>(atomicLoad(&posA[i].z)));
+  let radius = p.radius;
+  let invMassA = p.invMass;
+  let maxN = params.maxNeighborsPerParticle;
+  let base = i * maxN;
+  let nCount = neighborCount[i];
+  let rThresholdSqFactor = 1.0;  // contact requires dist < rA + rB (already filtered in search)
+
+  // Particle/particle constraints (only i < j to avoid duplicates).
+  for (var k = 0u; k < nCount; k = k + 1u) {
+    let j = neighborList[base + k];
+    if (j <= i) { continue; }
+    let pj = particleParams[j];
+    if ((pj.flags & 1u) == 0u) { continue; }
+    if ((p.phase & pj.phase) == 0u) { continue; }
+    let ppos = vec3<f32>(bitcast<f32>(atomicLoad(&posA[j].x)), bitcast<f32>(atomicLoad(&posA[j].y)), bitcast<f32>(atomicLoad(&posA[j].z)));
+    let diff = pos - ppos;
+    let distSq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
+    let rSum = radius + pj.radius;
+    if (distSq >= rSum * rSum) { continue; }
+    let dist = sqrt(distSq);
+    let penetration = rSum - dist;  // > 0 => overlapping
+    if (penetration <= 0.0) { continue; }
+    let normal = select(vec3<f32>(1.0, 0.0, 0.0), diff * (1.0 / dist), dist > 0.0001);
+    let slot = atomicAdd(&constraintCounter[0], 1u);
+    if (slot >= params.maxConstraints) { continue; }
+    constraints[slot].particleA = i;
+    constraints[slot].particleBOrPlane = j;
+    constraints[slot].normalX = normal.x;
+    constraints[slot].normalY = normal.y;
+    constraints[slot].normalZ = normal.z;
+    constraints[slot].penetration = penetration;
+    constraints[slot].restitution = p.restitution;
+    constraints[slot].friction = p.friction;
+    constraints[slot].kind = 0u;
+    constraints[slot].pad = 0u;
+  }
+
+  // Particle/plane constraints (static geometry, e.g. ground plane).
+  let planeCount = 0u;  // filled by JS via planes buffer length; here we read a fixed slot
+  // We iterate planes via a separate small dispatch is complex; instead handle the
+  // single ground plane encoded in params is not flexible. We rely on JS to fill the
+  // planes buffer and this shader reads up to kMaxPlanes. To keep this shader
+  // binding-simple, plane count is passed as particleCount==0 sentinel is not usable.
+  // Instead, JS sets params.particleCount to actual particles and we read planes[0..N)
+  // where N is communicated via maxConstraints high bit. Simpler: read a fixed 8 planes.
+  for (var pi = 0u; pi < 8u; pi = pi + 1u) {
+    if (pi >= 8u) { break; }
+    // Planes validity: plane with normal (0,0,0) is unused.
+    let pln = planes[pi];
+    let nrm = vec3<f32>(pln.normalX, pln.normalY, pln.normalZ);
+    let nLenSq = nrm.x * nrm.x + nrm.y * nrm.y + nrm.z * nrm.z;
+    if (nLenSq < 0.0001) { continue; }
+    let signedDist = dot(pos, nrm) + pln.planeOffset;
+    if (signedDist >= radius) { continue; }  // no contact (above surface)
+    let penetration = radius - signedDist;
+    let normal = nrm * (1.0 / sqrt(nLenSq));
+    let slot = atomicAdd(&constraintCounter[0], 1u);
+    if (slot >= params.maxConstraints) { continue; }
+    constraints[slot].particleA = i;
+    constraints[slot].particleBOrPlane = pi;
+    constraints[slot].normalX = normal.x;
+    constraints[slot].normalY = normal.y;
+    constraints[slot].normalZ = normal.z;
+    constraints[slot].penetration = penetration;
+    constraints[slot].restitution = pln.restitution;
+    constraints[slot].friction = pln.friction;
+    constraints[slot].kind = 1u;
+    constraints[slot].pad = 0u;
+  }
+}
+
+// ---- 10a. Copy positions: copySrc -> copyDst (one pos per particle) ----
+@compute @workgroup_size(64)
+fn m21CopyPositions(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.particleCount) { return; }
+  let p = particleParams[i];
+  if ((p.flags & 1u) == 0u) { return; }
+  // Ping-pong copy: read from parity-selected buffer, write to the other.
+  // WGSL select() does not support arrays, so branch explicitly.
+  if (params.solveIteration % 2u == 0u) {
+    // read posB, write posA
+    atomicStore(&posA[i].x, atomicLoad(&posB[i].x));
+    atomicStore(&posA[i].y, atomicLoad(&posB[i].y));
+    atomicStore(&posA[i].z, atomicLoad(&posB[i].z));
+    posA[i].pad = 0u;
+  } else {
+    // read posA, write posB
+    atomicStore(&posB[i].x, atomicLoad(&posA[i].x));
+    atomicStore(&posB[i].y, atomicLoad(&posA[i].y));
+    atomicStore(&posB[i].z, atomicLoad(&posA[i].z));
+    posB[i].pad = 0u;
+  }
+}
+
+// ---- 10b. PBD solve: one thread per constraint, Jacobi projection ----
+@compute @workgroup_size(64)
+fn m21PbdSolve(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let c = gid.x;
+  let totalConstraints = atomicLoad(&constraintCounter[0]);
+  if (c >= totalConstraints) { return; }
+  let con = constraints[c];
+  let kind = con.kind;
+
+  // Read positions from the consistent input buffer (posA/posB by iteration parity).
+  let isEven = (params.solveIteration % 2u == 0u);
+  // Read particle A position from parity-selected input buffer (select() does not support arrays).
+  var pa: vec3<f32>;
+  if (isEven) {
+    pa = vec3<f32>(bitcast<f32>(atomicLoad(&posB[con.particleA].x)), bitcast<f32>(atomicLoad(&posB[con.particleA].y)), bitcast<f32>(atomicLoad(&posB[con.particleA].z)));
+  } else {
+    pa = vec3<f32>(bitcast<f32>(atomicLoad(&posA[con.particleA].x)), bitcast<f32>(atomicLoad(&posA[con.particleA].y)), bitcast<f32>(atomicLoad(&posA[con.particleA].z)));
+  }
+  let pA = particleParams[con.particleA];
+  let invMassA = pA.invMass;
+  let fixedA = (pA.flags & 2u) != 0u;
+
+  let normal = vec3<f32>(con.normalX, con.normalY, con.normalZ);
+  let penetration = con.penetration;
+
+  if (kind == 1u) {
+    // Particle/plane: correct particle A only (plane is immovable).
+    if (!fixedA && invMassA > 0.0) {
+      // Recompute penetration from current position so the constraint is
+      // idempotent across Jacobi iterations. Applying the same pre-computed
+      // penetration every iteration would accumulate and overshoot (particles
+      // get pushed further each iteration instead of converging to the surface).
+      let pln = planes[con.particleBOrPlane];
+      let planeOffset = pln.planeOffset;
+      let radiusA = particleParams[con.particleA].radius;
+      let signedDist = dot(pa, normal) + planeOffset;
+      if (signedDist >= radiusA) { return; }  // no longer in contact
+      let penetration = radiusA - signedDist;
+      let delta = normal * (penetration * invMassA);  // invMassB = 0 for plane
+      // Move particle A out along +normal (normal points out of plane surface, away from penetration).
+      let correction = delta;
+      if (params.writeToParticleState == 1u) {
+        particleState[con.particleA].posX = pa.x + correction.x;
+        particleState[con.particleA].posY = pa.y + correction.y;
+        particleState[con.particleA].posZ = pa.z + correction.z;
+      } else {
+        if (isEven) {
+          f32AtomicAdd(&posA[con.particleA].x, correction.x);
+          f32AtomicAdd(&posA[con.particleA].y, correction.y);
+          f32AtomicAdd(&posA[con.particleA].z, correction.z);
+        } else {
+          f32AtomicAdd(&posB[con.particleA].x, correction.x);
+          f32AtomicAdd(&posB[con.particleA].y, correction.y);
+          f32AtomicAdd(&posB[con.particleA].z, correction.z);
+        }
+      }
+    }
+  } else {
+    // Particle/particle nonpenetration, mass-weighted.
+    let pb = particleParams[con.particleBOrPlane];
+    let invMassB = pb.invMass;
+    let fixedB = (pb.flags & 2u) != 0u;
+    let totalInvMass = invMassA + invMassB;
+    if (totalInvMass <= 0.0) { return; }  // both fixed: nothing to do
+
+    // Read particle B position from the same input buffer as particle A.
+    var pbPos: vec3<f32>;
+    if (isEven) {
+      pbPos = vec3<f32>(bitcast<f32>(atomicLoad(&posB[con.particleBOrPlane].x)), bitcast<f32>(atomicLoad(&posB[con.particleBOrPlane].y)), bitcast<f32>(atomicLoad(&posB[con.particleBOrPlane].z)));
+    } else {
+      pbPos = vec3<f32>(bitcast<f32>(atomicLoad(&posA[con.particleBOrPlane].x)), bitcast<f32>(atomicLoad(&posA[con.particleBOrPlane].y)), bitcast<f32>(atomicLoad(&posA[con.particleBOrPlane].z)));
+    }
+
+    // Recompute overlap from current positions so the constraint is idempotent
+    // across Jacobi iterations (no accumulation/overshoot of the same correction).
+    let diff = pa - pbPos;  // points from B to A
+    let distSq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
+    let radiusA = particleParams[con.particleA].radius;
+    let radiusB = pb.radius;
+    let rSum = radiusA + radiusB;
+    if (distSq >= rSum * rSum) { return; }  // no longer overlapping
+    let dist = sqrt(distSq);
+    let penetration = rSum - dist;
+    if (penetration <= 0.0) { return; }
+    let normal = diff * (1.0 / dist);  // re-normalized, points from B to A
+
+    // Correction magnitude distributed by inverse mass.
+    let factor = penetration / totalInvMass;
+    let deltaA = normal * (factor * invMassA);
+    let deltaB = normal * (factor * invMassB);
+    // normal points from B to A; push A along +normal (away from B), B along -normal (away from A).
+    let corrA =  deltaA;
+    let corrB = -deltaB;
+    if (!fixedA && invMassA > 0.0) {
+      if (params.writeToParticleState == 1u) {
+        particleState[con.particleA].posX = pa.x + corrA.x;
+        particleState[con.particleA].posY = pa.y + corrA.y;
+        particleState[con.particleA].posZ = pa.z + corrA.z;
+      } else {
+        if (isEven) {
+          f32AtomicAdd(&posA[con.particleA].x, corrA.x);
+          f32AtomicAdd(&posA[con.particleA].y, corrA.y);
+          f32AtomicAdd(&posA[con.particleA].z, corrA.z);
+        } else {
+          f32AtomicAdd(&posB[con.particleA].x, corrA.x);
+          f32AtomicAdd(&posB[con.particleA].y, corrA.y);
+          f32AtomicAdd(&posB[con.particleA].z, corrA.z);
+        }
+      }
+    }
+    if (!fixedB && invMassB > 0.0) {
+      var pbPos: vec3<f32>;
+      if (isEven) {
+        pbPos = vec3<f32>(bitcast<f32>(atomicLoad(&posB[con.particleBOrPlane].x)), bitcast<f32>(atomicLoad(&posB[con.particleBOrPlane].y)), bitcast<f32>(atomicLoad(&posB[con.particleBOrPlane].z)));
+      } else {
+        pbPos = vec3<f32>(bitcast<f32>(atomicLoad(&posA[con.particleBOrPlane].x)), bitcast<f32>(atomicLoad(&posA[con.particleBOrPlane].y)), bitcast<f32>(atomicLoad(&posA[con.particleBOrPlane].z)));
+      }
+      if (params.writeToParticleState == 1u) {
+        particleState[con.particleBOrPlane].posX = pbPos.x + corrB.x;
+        particleState[con.particleBOrPlane].posY = pbPos.y + corrB.y;
+        particleState[con.particleBOrPlane].posZ = pbPos.z + corrB.z;
+      } else {
+        if (isEven) {
+          f32AtomicAdd(&posA[con.particleBOrPlane].x, corrB.x);
+          f32AtomicAdd(&posA[con.particleBOrPlane].y, corrB.y);
+          f32AtomicAdd(&posA[con.particleBOrPlane].z, corrB.z);
+        } else {
+          f32AtomicAdd(&posB[con.particleBOrPlane].x, corrB.x);
+          f32AtomicAdd(&posB[con.particleBOrPlane].y, corrB.y);
+          f32AtomicAdd(&posB[con.particleBOrPlane].z, corrB.z);
+        }
+      }
+    }
+  }
+}
+
+// ---- 11. Velocity reconstruction: vel = (pos - prevPos) / dt ----
+@compute @workgroup_size(64)
+fn m21VelocityReconstruct(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.particleCount) { return; }
+  let p = particleParams[i];
+  if ((p.flags & 1u) == 0u) { return; }
+  let fixed = (p.flags & 2u) != 0u;
+  if (fixed || p.invMass <= 0.0) {
+    particleState[i].velX = 0.0; particleState[i].velY = 0.0; particleState[i].velZ = 0.0;
+    return;
+  }
+  // Final positions live in posA (canonicalized after the Jacobi iterations).
+  // Use the predicted velocity from IntegratePredict (gravity + damping already
+  // applied) as the base — NOT (posA - prevPos) * invDt. PBD position corrections
+  // are constraint enforcement, not physical motion; deriving velocity from the
+  // post-PBD position difference injects artificial energy on every contact and
+  // makes particles bounce faster and faster instead of settling.
+  let pos = vec3<f32>(bitcast<f32>(atomicLoad(&posA[i].x)), bitcast<f32>(atomicLoad(&posA[i].y)), bitcast<f32>(atomicLoad(&posA[i].z)));
+  var newVel = vec3<f32>(particleState[i].velX, particleState[i].velY, particleState[i].velZ);
+  // Project velocity away from contact planes: if the particle is in contact with a plane,
+  // remove/retarget the normal component (restitution=0 => stick to surface,
+  // restitution>0 => bounce). This prevents PBD position corrections from injecting energy.
+  var radius = p.radius;
+  var eps = 0.001;
+  for (var pi = 0u; pi < 8u; pi = pi + 1u) {
+    let pln = planes[pi];
+    let nrm = vec3<f32>(pln.normalX, pln.normalY, pln.normalZ);
+    let nLenSq = nrm.x * nrm.x + nrm.y * nrm.y + nrm.z * nrm.z;
+    if (nLenSq < 0.0001) { continue; }
+    let normal = nrm * (1.0 / sqrt(nLenSq));
+    let signedDist = dot(pos, normal) + pln.planeOffset;
+    if (signedDist >= radius + eps) { continue; }  // not in contact
+    let velNormal = dot(newVel, normal);
+    let restitution = pln.restitution;
+    if (restitution <= 0.0) {
+      // Resting on surface (restitution=0): kill all normal motion so the
+      // particle sticks instead of inheriting the PBD position-correction as
+      // an artificial bounce velocity.
+      newVel = newVel - velNormal * normal;
+    } else if (velNormal < 0.0) {
+      // Moving into plane: reflect with restitution.
+      newVel = newVel - (1.0 + restitution) * velNormal * normal;
+    } else {
+      // Moving away: attenuate artificial bounce energy by restitution.
+      newVel = newVel - (1.0 - restitution) * velNormal * normal;
+    }
+  }
+
+  // Particle/particle contact velocity projection: kill the velocity
+  // component along any contact normal so particles resting on other
+  // particles do not let gravity accumulate. Predicted velocity (from
+  // IntegratePredict) has no position feedback, so without this, a particle
+  // sitting on another particle keeps accelerating downward to terminal
+  // velocity while PBD holds it in place. Reuses the neighbor list built this
+  // step and re-checks true overlap with final positions (with a small contact
+  // margin so particles resting exactly at rSum are still treated as in contact).
+  var maxN = params.maxNeighborsPerParticle;
+  var base = i * maxN;
+  var nCount = neighborCount[i];
+  var limit = select(maxN, nCount, nCount < maxN);
+  for (var k = 0u; k < limit; k = k + 1u) {
+    let j = neighborList[base + k];
+    if (j == i) { continue; }
+    if (j >= params.particleCount) { continue; }
+    let pj = particleParams[j];
+    if ((pj.flags & 1u) == 0u) { continue; }
+    if ((p.phase & pj.phase) == 0u) { continue; }
+    let ppos = vec3<f32>(bitcast<f32>(atomicLoad(&posA[j].x)), bitcast<f32>(atomicLoad(&posA[j].y)), bitcast<f32>(atomicLoad(&posA[j].z)));
+    let diff = pos - ppos;  // from j to i
+    let distSq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
+    let rSum = p.radius + pj.radius;
+    let contactDist = rSum + 0.01;  // small margin: near-touching counts as contact
+    if (distSq >= contactDist * contactDist) { continue; }
+    let dist = sqrt(distSq);
+    var normal: vec3<f32>;
+    if (dist > 0.0001) {
+      normal = diff * (1.0 / dist);
+    } else {
+      normal = vec3<f32>(1.0, 0.0, 0.0);
+    }
+    let velNormal = dot(newVel, normal);
+    if (velNormal < 0.0) {
+      // Moving into contact: kill the inward (normal) velocity component so the
+      // particle comes to rest against its neighbor instead of accelerating.
+      newVel = newVel - velNormal * normal;
+    }
+  }
+  particleState[i].velX = newVel.x;
+  particleState[i].velY = newVel.y;
+  particleState[i].velZ = newVel.z;
+  // Publish the final projected position back to particleState so the next step's
+  // IntegratePredict starts from the corrected (not stale) position. Without this,
+  // particleState.pos is never updated by PBD (PBD writes only to posA/posB) and
+  // every step re-integrates from the initial position, preventing settling/collision.
+  particleState[i].posX = pos.x;
+  particleState[i].posY = pos.y;
+  particleState[i].posZ = pos.z;
+}
+
+// ---- 12. Clear constraint counter (start of each frame) ----
+@compute @workgroup_size(1)
+fn m21ClearConstraintCounter(@builtin(global_invocation_id) gid: vec3<u32>) {
+  atomicStore(&constraintCounter[0], 0u);
+}
+`;
 function adapterSummary(adapter) {
   const info = adapter.info ?? {};
   return {
@@ -3592,6 +4233,18 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
   let m20IterativeSolverPipelinePromise = null;
   let m20ApplyAccumsPipelinePromise = null;
   let m20BodyIntegrationPipelinePromise = null;
+  // M21 particle pipeline promises
+  let m21IntegratePredictPipelinePromise = null;
+  let m21CellCountPipelinePromise = null;
+  let m21PrefixScanStepPipelinePromise = null;
+  let m21FinalizeExclusivePipelinePromise = null;
+  let m21CellFillPipelinePromise = null;
+  let m21NeighborSearchPipelinePromise = null;
+  let m21ConstraintPrepPipelinePromise = null;
+  let m21CopyPositionsPipelinePromise = null;
+  let m21PbdSolvePipelinePromise = null;
+  let m21VelocityReconstructPipelinePromise = null;
+  let m21PipelineCache = {};
   let lost = null;
   const loss = device.lost.then((info) => {
     lost = { reason: info.reason, message: info.message };
@@ -4899,7 +5552,8 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         const compilation = await shader.getCompilationInfo();
         const errors = compilation.messages.filter((m) => m.type === "error");
         if (errors.length) throw new Error(`${label} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
-        pipelinePromise = device.createComputePipelineAsync({ label, layout: "auto", compute: { module: shader, entryPoint } });
+        const wgslEntry = entryPoint.endsWith("PipelinePromise") ? entryPoint.slice(0, -"PipelinePromise".length) : entryPoint;
+        pipelinePromise = device.createComputePipelineAsync({ label, layout: "auto", compute: { module: shader, entryPoint: wgslEntry } });
         switch (pipelinePromiseVarName) {
           case "m20ConstraintPrepPipelinePromise": m20ConstraintPrepPipelinePromise = pipelinePromise; break;
           case "m20ClearAccumsPipelinePromise": m20ClearAccumsPipelinePromise = pipelinePromise; break;
@@ -4976,6 +5630,437 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       if (!Number.isFinite(dt) || dt <= 0) throw new RangeError("dt must be finite and positive");
       await this.m20RunPipeline("m20BodyIntegrationPipelinePromise", "physx-web-m20-body-integration", "m20BodyIntegration",
         Math.ceil(resources.bodyCount / 64), resources, resources.constraintsBuffer, resources.constraintsBuffer);
+    },
+
+    // ========================================================================
+    // M21 WebGPU Particles — GPU-resident particle simulation.
+    // All particle computation runs in WGSL; JS only manages resources, uploads,
+    // dispatch ordering, validation and readback. No JS CPU particle solver.
+    // ========================================================================
+
+    /** Create all GPU resources for an M21 particle system. */
+    async createM21Resources({
+      particleCount, maxNeighborsPerParticle, maxConstraints, maxPlanes = 8,
+      gridDimX = 32, gridDimY = 32, gridDimZ = 32,
+    }) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      particleCount = Number(particleCount);
+      maxNeighborsPerParticle = Number(maxNeighborsPerParticle);
+      maxConstraints = Number(maxConstraints);
+      maxPlanes = Number(maxPlanes);
+      gridDimX = Number(gridDimX); gridDimY = Number(gridDimY); gridDimZ = Number(gridDimZ);
+      if (!Number.isInteger(particleCount) || particleCount < 0 || particleCount > 0xfffff) {
+        throw new RangeError("invalid particleCount (must be 0..0xfffff)");
+      }
+      if (!Number.isInteger(maxNeighborsPerParticle) || maxNeighborsPerParticle < 1 || maxNeighborsPerParticle > 0xffff) {
+        throw new RangeError("invalid maxNeighborsPerParticle");
+      }
+      if (!Number.isInteger(maxConstraints) || maxConstraints < 1 || maxConstraints > 0xfffff) {
+        throw new RangeError("invalid maxConstraints");
+      }
+      if (!Number.isInteger(maxPlanes) || maxPlanes < 1 || maxPlanes > 256) {
+        throw new RangeError("invalid maxPlanes");
+      }
+      for (const d of [gridDimX, gridDimY, gridDimZ]) {
+        if (!Number.isInteger(d) || d < 1 || d > 1024) throw new RangeError("invalid grid dimension");
+      }
+      const gridCells = gridDimX * gridDimY * gridDimZ;
+      if (gridCells > 0xfffff) throw new RangeError("gridCells too large");
+
+      const usage = globalThis.GPUBufferUsage;
+      const mapMode = globalThis.GPUMapMode;
+      const limits = summary.limits;
+
+      // ParticleState: 12 f32 = 48 bytes/particle  (pos, prevPos, vel)
+      // Must be >= 48 bytes (one element) even for particleCount=0 so WGSL storage array binds.
+      const particleStateBytes = Math.max(48, particleCount * 48);
+      // ParticleParams: 8 words = 32 bytes/particle
+      // Must be >= 32 bytes (one element) even for particleCount=0 so WGSL storage array binds.
+      const particleParamsBytes = Math.max(32, particleCount * 32);
+      // Pos: 4 f32 = 16 bytes/particle (posA/posB)
+      // Must be >= 16 bytes (one element) even for particleCount=0 so WGSL storage array binds.
+      const posBytes = Math.max(16, particleCount * 16);
+      // cellOffsets / cellWritePos: u32 per grid cell
+      const cellBytes = Math.max(4, gridCells * 4);
+      // cellParticles: one slot per particle (compact per-cell list)
+      const cellParticlesBytes = Math.max(4, particleCount * 4);
+      // neighborList: particleCount * maxNeighborsPerParticle u32
+      const neighborListBytes = Math.max(4, particleCount * maxNeighborsPerParticle * 4);
+      // neighborCount: u32 per particle
+      const neighborCountBytes = Math.max(4, particleCount * 4);
+      // constraints: 10 words = 40 bytes each
+      const constraintsBytes = Math.max(4, maxConstraints * 40);
+      // planes: 8 words = 32 bytes each
+      const planesBytes = Math.max(4, maxPlanes * 32);
+      // constraintCounter: 1 u32
+      const counterBytes = 4;
+      // M21Params uniform: 96 bytes (std140)
+      const paramsBytes = 96;
+
+      const sizes = [particleStateBytes, particleParamsBytes, posBytes, posBytes, cellBytes, cellBytes,
+        cellParticlesBytes, neighborListBytes, neighborCountBytes, constraintsBytes, planesBytes,
+        counterBytes, paramsBytes];
+      if (sizes.some((s) => s > limits.maxStorageBufferBindingSize || s > limits.maxBufferSize)) {
+        throw new RangeError("M21 particle buffers exceed adapter storage/buffer limits");
+      }
+
+      const particleStateBuffer = device.createBuffer({ size: particleStateBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const particleParamsBuffer = device.createBuffer({ size: particleParamsBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const posABuffer = device.createBuffer({ size: posBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const posBBuffer = device.createBuffer({ size: posBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const cellOffsetsBuffer = device.createBuffer({ size: cellBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const cellWritePosBuffer = device.createBuffer({ size: cellBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const cellParticlesBuffer = device.createBuffer({ size: cellParticlesBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const neighborListBuffer = device.createBuffer({ size: neighborListBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const neighborCountBuffer = device.createBuffer({ size: neighborCountBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const constraintsBuffer = device.createBuffer({ size: constraintsBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const planesBuffer = device.createBuffer({ size: planesBytes, usage: usage.STORAGE | usage.COPY_DST });
+      const constraintCounterBuffer = device.createBuffer({ size: counterBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const paramsBuffer = device.createBuffer({ size: paramsBytes, usage: usage.UNIFORM | usage.COPY_DST });
+      const particleStateReadback = device.createBuffer({ size: particleStateBytes, usage: usage.MAP_READ | usage.COPY_DST });
+
+      return {
+        particleCount, maxNeighborsPerParticle, maxConstraints, maxPlanes,
+        gridDimX, gridDimY, gridDimZ, gridCells,
+        particleStateBuffer, particleParamsBuffer,
+        posABuffer, posBBuffer,
+        cellOffsetsBuffer, cellWritePosBuffer, cellParticlesBuffer,
+        neighborListBuffer, neighborCountBuffer,
+        constraintsBuffer, planesBuffer, constraintCounterBuffer, paramsBuffer,
+        particleStateReadback,
+      };
+    },
+
+    /** Upload particle state + per-particle params. states: array of { pos[3], vel[3], prevPos[3], invMass, radius, restitution, friction, phase, flags, particleId }. */
+    async writeM21ParticleState(resources, states) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const particleCount = resources.particleCount;
+      if (!Array.isArray(states) || states.length !== particleCount) {
+        throw new TypeError("states must be an array of length particleCount");
+      }
+      const stateFloats = new Float32Array(particleCount * 12);
+      const paramsWords = new Uint32Array(particleCount * 8);
+      const paramsFloats = new Float32Array(paramsWords.buffer);
+      for (let i = 0; i < particleCount; i++) {
+        const s = states[i];
+        const so = i * 12;
+        const po = i * 8;
+        const pf = po * 4 / 4; // float offset within paramsFloats (8 floats per particle)
+        stateFloats[so] = Math.fround(s.pos[0]); stateFloats[so + 1] = Math.fround(s.pos[1]); stateFloats[so + 2] = Math.fround(s.pos[2]); stateFloats[so + 3] = 0;
+        stateFloats[so + 4] = Math.fround((s.prevPos ?? s.pos)[0]); stateFloats[so + 5] = Math.fround((s.prevPos ?? s.pos)[1]); stateFloats[so + 6] = Math.fround((s.prevPos ?? s.pos)[2]); stateFloats[so + 7] = 0;
+        stateFloats[so + 8] = Math.fround(s.vel[0]); stateFloats[so + 9] = Math.fround(s.vel[1]); stateFloats[so + 10] = Math.fround(s.vel[2]); stateFloats[so + 11] = 0;
+
+        paramsFloats[pf] = Math.fround(s.invMass ?? 1);
+        paramsFloats[pf + 1] = Math.fround(s.radius);
+        paramsFloats[pf + 2] = Math.fround(s.restitution ?? 0);
+        paramsFloats[pf + 3] = Math.fround(s.friction ?? 0);
+        paramsWords[po + 4] = (s.phase ?? 0) >>> 0;
+        paramsWords[po + 5] = (s.flags ?? 0) >>> 0;
+        paramsWords[po + 6] = (s.particleId ?? i) >>> 0;
+        paramsWords[po + 7] = 0;
+        // numerical safety: reject non-finite / degenerate
+        if (![s.invMass, s.radius, s.restitution, s.friction].every((v) => Number.isFinite(Math.fround(v)))) {
+          throw new TypeError(`particle ${i} has non-finite material param`);
+        }
+        if (s.radius < 0) throw new RangeError(`particle ${i} has negative radius`);
+      }
+      device.queue.writeBuffer(resources.particleStateBuffer, 0, stateFloats.buffer);
+      device.queue.writeBuffer(resources.particleParamsBuffer, 0, paramsWords.buffer);
+    },
+
+    /** Read back final GPU-resident particle state (pos, vel). Returns array of { pos[3], vel[3] }. */
+    async readM21ParticleState(resources) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const particleCount = resources.particleCount;
+      const bytes = particleCount * 48;
+      await device.queue.onSubmittedWorkDone();
+      const encoder = device.createCommandEncoder({ label: "physx-web-m21-read-particle-state" });
+      encoder.copyBufferToBuffer(resources.particleStateBuffer, 0, resources.particleStateReadback, 0, bytes);
+      device.queue.submit([encoder.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      await resources.particleStateReadback.mapAsync(globalThis.GPUMapMode.READ);
+      const data = new Float32Array(resources.particleStateReadback.getMappedRange().slice(0));
+      resources.particleStateReadback.unmap();
+      const out = [];
+      for (let i = 0; i < particleCount; i++) {
+        const o = i * 12;
+        out.push({ pos: [data[o], data[o + 1], data[o + 2]], vel: [data[o + 8], data[o + 9], data[o + 10]] });
+      }
+      return out;
+    },
+
+    /** Upload M21Params uniform (std140, 96 bytes). */
+    async writeM21Params(resources, {
+      dt, gravity = [0, -9.81, 0], contactDistance, damping = 0.99,
+      cellSize, totalIterations = 8, particleCount, maxNeighborsPerParticle, maxConstraints,
+      gridDimX, gridDimY, gridDimZ, solveIteration = 0, scanStep = 0, gridCells,
+      writeToParticleState = 0,
+    }) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      dt = Math.fround(dt);
+      if (!Number.isFinite(dt) || dt <= 0) throw new RangeError("dt must be finite and positive");
+      const invDt = 1 / dt;
+      const gx = Math.fround(gravity[0]), gy = Math.fround(gravity[1]), gz = Math.fround(gravity[2]);
+      const cd = Math.fround(contactDistance);
+      const damp = Math.fround(damping);
+      const cs = Math.fround(cellSize);
+      const ics = Math.fround(1 / cellSize);
+      const wminX = Math.fround(resources.worldMinX ?? -cs * gridDimX / 2);
+      const wminY = Math.fround(resources.worldMinY ?? -cs * gridDimY / 2);
+      const wminZ = Math.fround(resources.worldMinZ ?? -cs * gridDimZ / 2);
+      const words = new Uint32Array(24); // 96 bytes / 4
+      const floats = new Float32Array(words.buffer);
+      floats[0] = dt; floats[1] = invDt;
+      floats[2] = gx; floats[3] = gy; floats[4] = gz;
+      floats[5] = cd; floats[6] = damp; floats[7] = cs; floats[8] = ics;
+      words[9] = totalIterations >>> 0; words[10] = particleCount >>> 0;
+      words[11] = maxNeighborsPerParticle >>> 0; words[12] = maxConstraints >>> 0;
+      words[13] = gridDimX >>> 0; words[14] = gridDimY >>> 0; words[15] = gridDimZ >>> 0;
+      floats[16] = wminX; floats[17] = wminY; floats[18] = wminZ; floats[19] = 0;
+      words[20] = solveIteration >>> 0; words[21] = scanStep >>> 0; words[22] = gridCells >>> 0; words[23] = writeToParticleState >>> 0;
+      device.queue.writeBuffer(resources.paramsBuffer, 0, words.buffer);
+    },
+
+    /** Upload static-geometry planes (array of { normal[3], planeOffset, restitution, friction }). */
+    async writeM21Planes(resources, planes) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const maxPlanes = resources.maxPlanes;
+      if (!Array.isArray(planes) || planes.length > maxPlanes) throw new RangeError("planes exceed maxPlanes");
+      const data = new Uint32Array(maxPlanes * 8); // 8 words/plane, rest zero = invalid plane
+      const floats = new Float32Array(data.buffer);
+      for (let i = 0; i < planes.length; i++) {
+        const p = planes[i];
+        const o = i * 8;
+        const n = p.normal;
+        const len = Math.hypot(n[0], n[1], n[2]);
+        if (!Number.isFinite(len) || len < 1e-6) throw new RangeError(`plane ${i} normal is zero`);
+        floats[o] = n[0] / len; floats[o + 1] = n[1] / len; floats[o + 2] = n[2] / len;
+        floats[o + 3] = Math.fround(p.planeOffset);
+        floats[o + 4] = Math.fround(p.restitution ?? 0);
+        floats[o + 5] = Math.fround(p.friction ?? 0);
+        data[o + 6] = 0; data[o + 7] = 0;
+      }
+      device.queue.writeBuffer(resources.planesBuffer, 0, data.buffer);
+    },
+
+    async m21RunPipeline(entryPoint, label, workgroups, resources, bindings) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const valid = [
+        "m21IntegratePredictPipelinePromise", "m21ClearCellCountsPipelinePromise", "m21CellCountPipelinePromise", "m21PrefixScanStepPipelinePromise",
+        "m21FinalizeExclusivePipelinePromise", "m21ResetCellWritePosPipelinePromise", "m21CellFillPipelinePromise", "m21NeighborSearchPipelinePromise",
+        "m21ConstraintPrepPipelinePromise", "m21CopyPositionsPipelinePromise", "m21PbdSolvePipelinePromise", "m21VelocityReconstructPipelinePromise",
+        "m21ClearConstraintCounterPipelinePromise",
+      ];
+      if (!valid.includes(entryPoint)) throw new Error(`unknown M21 pipeline ${entryPoint}`);
+      let pipelinePromise = m21PipelineCache[entryPoint];
+      if (!pipelinePromise) {
+        const shader = device.createShaderModule({ label, code: M21_PARTICLES_WGSL });
+        const compilation = await shader.getCompilationInfo();
+        const errors = compilation.messages.filter((m) => m.type === "error");
+        if (errors.length) throw new Error(`${label} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
+        const wgslEntry = entryPoint.endsWith("PipelinePromise") ? entryPoint.slice(0, -"PipelinePromise".length) : entryPoint;
+        pipelinePromise = device.createComputePipelineAsync({ label, layout: "auto", compute: { module: shader, entryPoint: wgslEntry } });
+        m21PipelineCache[entryPoint] = pipelinePromise;
+      }
+      const pipeline = await pipelinePromise;
+      const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: bindings });
+      const encoder = device.createCommandEncoder({ label });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.dispatchWorkgroups(workgroups);
+      pass.end();
+      device.queue.submit([encoder.finish()]);
+      await device.queue.onSubmittedWorkDone();
+    },
+
+    /** Run one full M21 particle step on the GPU. Returns { synchronized: true }. */
+    async runM21Step(resources, {
+      dt, gravity = [0, -9.81, 0], contactDistance, damping = 0.99,
+      cellSize, iterations = 8,
+    }) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const particleCount = resources.particleCount;
+      const gridCells = resources.gridCells;
+      const gridDimX = resources.gridDimX, gridDimY = resources.gridDimY, gridDimZ = resources.gridDimZ;
+      const maxNeighborsPerParticle = resources.maxNeighborsPerParticle;
+      const maxConstraints = resources.maxConstraints;
+      if (!Number.isInteger(iterations) || iterations < 1 || iterations > 64) throw new RangeError("invalid iterations");
+      const maxWorkgroups = summary.limits.maxComputeWorkgroupsPerDimension;
+      const dispatch = (n) => Math.max(1, Math.ceil(Math.max(1, n) / 64));
+      if (dispatch(particleCount) > maxWorkgroups || dispatch(gridCells) > maxWorkgroups) {
+        throw new RangeError("M21 dispatch exceeds adapter workgroup limit");
+      }
+
+      const base = {
+        dt, gravity, contactDistance, damping, cellSize,
+        totalIterations: iterations, particleCount, maxNeighborsPerParticle, maxConstraints,
+        gridDimX, gridDimY, gridDimZ, gridCells,
+      };
+      const writeParams = (overrides = {}) => this.writeM21Params(resources, { ...base, ...overrides });
+      const P = (buf) => ({ buffer: buf });
+
+      // ---- 1. Integrate external forces + velocity prediction ---------------
+      // posA/posB = predicted positions; particleState.prevPos = step-start pos.
+      await writeParams({ solveIteration: 0, scanStep: 0, writeToParticleState: 0 });
+      await this.m21RunPipeline("m21IntegratePredictPipelinePromise", "physx-web-m21-integrate-predict",
+        dispatch(particleCount), resources, [
+          { binding: 0, resource: P(resources.particleStateBuffer) },
+          { binding: 1, resource: P(resources.particleParamsBuffer) },
+          { binding: 2, resource: P(resources.posABuffer) },
+          { binding: 3, resource: P(resources.posBBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+
+      // ---- 2. Clear constraint counter (start of frame) ---------------------
+      await writeParams({ solveIteration: 0, scanStep: 0, writeToParticleState: 0 });
+      await this.m21RunPipeline("m21ClearConstraintCounterPipelinePromise", "physx-web-m21-clear-constraint-counter",
+        1, resources, [
+          { binding: 11, resource: P(resources.constraintCounterBuffer) },
+        ]);
+
+      // ---- 3. Spatial acceleration structure (uniform grid + prefix scan) ---
+      await writeParams({ solveIteration: 0, scanStep: 0, writeToParticleState: 0 });
+      await this.m21RunPipeline("m21ClearCellCountsPipelinePromise", "physx-web-m21-clear-cell-counts",
+        dispatch(gridCells), resources, [
+          { binding: 4, resource: P(resources.cellOffsetsBuffer) },
+          { binding: 5, resource: P(resources.cellWritePosBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+      await this.m21RunPipeline("m21CellCountPipelinePromise", "physx-web-m21-cell-count",
+        dispatch(particleCount), resources, [
+          { binding: 1, resource: P(resources.particleParamsBuffer) },
+          { binding: 2, resource: P(resources.posABuffer) },
+          { binding: 4, resource: P(resources.cellOffsetsBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+
+      // Hillis-Steele inclusive prefix scan, ping-pong cellOffsets<->cellWritePos.
+      const scanSteps = Math.max(1, Math.ceil(Math.log2(gridCells)));
+      let scanSrc = resources.cellOffsetsBuffer;   // holds counts initially
+      let scanDst = resources.cellWritePosBuffer;  // scratch
+      for (let k = 0; k < scanSteps; k++) {
+        await writeParams({ solveIteration: 0, scanStep: k, writeToParticleState: 0 });
+        await this.m21RunPipeline("m21PrefixScanStepPipelinePromise", "physx-web-m21-prefix-scan-step",
+          dispatch(gridCells), resources, [
+            { binding: 4, resource: P(scanSrc) },
+            { binding: 5, resource: P(scanDst) },
+            { binding: 12, resource: P(resources.paramsBuffer) },
+          ]);
+        [scanSrc, scanDst] = [scanDst, scanSrc];  // result now in scanSrc
+      }
+      // After the loop, scanSrc holds the inclusive scan. Ensure it is cellWritePos
+      // so m21FinalizeExclusive (which reads binding 5) sees it.
+      if (scanSteps % 2 === 0) {
+        // even number of steps => inclusive result landed in cellOffsets; copy to cellWritePos.
+        await writeParams({ solveIteration: 0, scanStep: 0, writeToParticleState: 0 });
+        await this.m21RunPipeline("m21ResetCellWritePosPipelinePromise", "physx-web-m21-reset-cell-write-pos",
+          dispatch(gridCells), resources, [
+            { binding: 4, resource: P(resources.cellOffsetsBuffer) },
+            { binding: 5, resource: P(resources.cellWritePosBuffer) },
+            { binding: 12, resource: P(resources.paramsBuffer) },
+          ]);
+      }
+      // cellWritePos now holds inclusive scan -> exclusive start offsets into cellOffsets.
+      await writeParams({ solveIteration: 0, scanStep: 0, writeToParticleState: 0 });
+      await this.m21RunPipeline("m21FinalizeExclusivePipelinePromise", "physx-web-m21-finalize-exclusive",
+        dispatch(gridCells), resources, [
+          { binding: 4, resource: P(resources.cellOffsetsBuffer) },
+          { binding: 5, resource: P(resources.cellWritePosBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+      // cellWritePos = mutable write cursor initialized to exclusive cell starts.
+      await this.m21RunPipeline("m21ResetCellWritePosPipelinePromise", "physx-web-m21-reset-cell-write-pos-2",
+        dispatch(gridCells), resources, [
+          { binding: 4, resource: P(resources.cellOffsetsBuffer) },
+          { binding: 5, resource: P(resources.cellWritePosBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+      // Scatter particles into compact per-cell lists.
+      await this.m21RunPipeline("m21CellFillPipelinePromise", "physx-web-m21-cell-fill",
+        dispatch(particleCount), resources, [
+          { binding: 1, resource: P(resources.particleParamsBuffer) },
+          { binding: 2, resource: P(resources.posABuffer) },
+          { binding: 5, resource: P(resources.cellWritePosBuffer) },
+          { binding: 6, resource: P(resources.cellParticlesBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+
+      // ---- 4. Neighbor search (27-cell enumeration, distance + phase validated) --
+      await this.m21RunPipeline("m21NeighborSearchPipelinePromise", "physx-web-m21-neighbor-search",
+        dispatch(particleCount), resources, [
+          { binding: 1, resource: P(resources.particleParamsBuffer) },
+          { binding: 2, resource: P(resources.posABuffer) },
+          { binding: 4, resource: P(resources.cellOffsetsBuffer) },
+          { binding: 5, resource: P(resources.cellWritePosBuffer) },
+          { binding: 6, resource: P(resources.cellParticlesBuffer) },
+          { binding: 7, resource: P(resources.neighborListBuffer) },
+          { binding: 8, resource: P(resources.neighborCountBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+
+      // ---- 5. Constraint prep (particle/particle + particle/plane) -----------
+      await writeParams({ solveIteration: 0, scanStep: 0, writeToParticleState: 0 });
+      await this.m21RunPipeline("m21ConstraintPrepPipelinePromise", "physx-web-m21-constraint-prep",
+        dispatch(particleCount), resources, [
+          { binding: 1, resource: P(resources.particleParamsBuffer) },
+          { binding: 2, resource: P(resources.posABuffer) },
+          { binding: 7, resource: P(resources.neighborListBuffer) },
+          { binding: 8, resource: P(resources.neighborCountBuffer) },
+          { binding: 9, resource: P(resources.constraintsBuffer) },
+          { binding: 10, resource: P(resources.planesBuffer) },
+          { binding: 11, resource: P(resources.constraintCounterBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+
+      // ---- 6. Iterative PBD projection (Jacobi, posA/posB ping-pong) ---------
+      // Each iteration: copy readPos->writePos, then atomicAdd corrections into writePos.
+      // After all iterations, canonicalize final positions into posA.
+      for (let s = 0; s < iterations; s++) {
+        await writeParams({ solveIteration: s, scanStep: 0, writeToParticleState: 0 });
+        await this.m21RunPipeline("m21CopyPositionsPipelinePromise", "physx-web-m21-copy-positions",
+          dispatch(particleCount), resources, [
+            { binding: 1, resource: P(resources.particleParamsBuffer) },
+            { binding: 2, resource: P(resources.posABuffer) },
+            { binding: 3, resource: P(resources.posBBuffer) },
+            { binding: 12, resource: P(resources.paramsBuffer) },
+          ]);
+        await this.m21RunPipeline("m21PbdSolvePipelinePromise", "physx-web-m21-pbd-solve",
+          dispatch(maxConstraints), resources, [
+            { binding: 0, resource: P(resources.particleStateBuffer) },
+            { binding: 1, resource: P(resources.particleParamsBuffer) },
+            { binding: 2, resource: P(resources.posABuffer) },
+            { binding: 3, resource: P(resources.posBBuffer) },
+            { binding: 9, resource: P(resources.constraintsBuffer) },
+            { binding: 10, resource: P(resources.planesBuffer) },
+            { binding: 11, resource: P(resources.constraintCounterBuffer) },
+            { binding: 12, resource: P(resources.paramsBuffer) },
+          ]);
+      }
+      // Canonicalize: ensure posA holds the final positions (read by velocity reconstruct).
+      await writeParams({ solveIteration: iterations, scanStep: 0, writeToParticleState: 0 });
+      await this.m21RunPipeline("m21CopyPositionsPipelinePromise", "physx-web-m21-copy-positions-final",
+        dispatch(particleCount), resources, [
+          { binding: 1, resource: P(resources.particleParamsBuffer) },
+          { binding: 2, resource: P(resources.posABuffer) },
+          { binding: 3, resource: P(resources.posBBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+
+      // ---- 7. Velocity reconstruction: vel = (posA_final - prevPos) / dt -----
+      await writeParams({ solveIteration: 0, scanStep: 0, writeToParticleState: 0 });
+      await this.m21RunPipeline("m21VelocityReconstructPipelinePromise", "physx-web-m21-velocity-reconstruct",
+        dispatch(particleCount), resources, [
+          { binding: 0, resource: P(resources.particleStateBuffer) },
+          { binding: 1, resource: P(resources.particleParamsBuffer) },
+          { binding: 2, resource: P(resources.posABuffer) },
+          { binding: 7, resource: P(resources.neighborListBuffer) },
+          { binding: 8, resource: P(resources.neighborCountBuffer) },
+          { binding: 10, resource: P(resources.planesBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+
+      return { synchronized: true };
     },
 
     async destroy() {
