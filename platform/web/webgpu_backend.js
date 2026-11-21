@@ -6394,6 +6394,826 @@ async function withErrorScopes(device, operation) {
   return result;
 }
 
+// ============================================================================
+// M24 — Full physics state rollback engine.
+//
+// Checkpoint format (little-endian, versioned):
+//   [0,160)   fixed CheckpointHeader
+//   [160,end) payload = concatenated sections (registry, bodies, bodyAccums,
+//              solverConfig, particles, deformables), CRC32(stateChecksum)
+// The header carries magic/formatVersion/backendIdentifier/frame/time/timestep/
+// sceneGeneration/object counts/section table/payloadSize/stateChecksum.
+// Section payloads never contain raw pointers — only fixed-width fields.
+// ============================================================================
+
+const M24_MAGIC = 0x4d323443;            // "M24C" (little-endian u32)
+const M24_FORMAT_VERSION = 1;
+const M24_BACKEND_IDENTIFIER = 0x50574732; // "PWG2" (PhysX-Web GPU2)
+const M24_HEADER_BYTES = 160;
+const M24_MAX_SECTIONS = 8;
+const M24_SECTION = Object.freeze({
+  REGISTRY: 0,
+  BODIES: 1,
+  BODY_ACCUMS: 2,
+  SOLVER_CONFIG: 3,
+  PARTICLES: 4,
+  DEFORMABLES: 5,
+});
+// Registry row sizes (bytes).
+const M24_REGISTRY_HEADER_WORDS = 16;
+const M24_BODY_ROW_BYTES = 96;   // 24 u32
+const M24_JOINT_ROW_BYTES = 64;  // 16 u32
+const M24_PARTICLE_ROW_BYTES = 32; // 8 u32
+const M24_PLANE_ROW_BYTES = 32;  // 8 f32 (writeM21Planes layout)
+const M24_DEFORMABLE_RECORD_HEADER_WORDS = 9;
+const M24_TET_ROW_BYTES = 72;    // 18 u32 (indices4 + invDm9 + 4 params + flags)
+const M24_QUERY_SHAPE_WORDS = 20; // 80 B per query shape descriptor row
+const M24_BODY_STRIDE = 88;      // M20Body GPU row
+const M24_ACCUM_STRIDE = 24;     // M20BodyAccum GPU row
+const M24_PARTICLE_STATE_STRIDE = 48;  // M21 particle state row (12 f32)
+const M24_M20_PARAMS_BYTES = 40; // M20Params uniform (10 u32)
+const M24_JOINT_WORDS = 10;      // GPU joint record (bodyA, bodyB, localA3, localB3, restLength, beta)
+const M24_RECORD_WORDS = 8;      // GPU input record (op, body, force/impulse3, torque3)
+const M24_SHAPE_WORDS = 8;       // per-body contact shape (kind, radius, normal3, offset3)
+
+// CRC32 (IEEE 802.3, reflected) over checkpoint payload bytes.
+const M24_CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function m24Crc32(bytes) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = M24_CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+// FNV-1a (32-bit) over a JS string, hashing each UTF-16 code unit as two bytes.
+function m24Fnv1a32(str) {
+  let h = 0x811c9dc5 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h = Math.imul(h ^ (c & 0xff), 0x01000193) >>> 0;
+    h = Math.imul(h ^ ((c >>> 8) & 0xff), 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+// Deterministic stringify: object keys sorted recursively so configHash is
+// stable across engines and property-insertion orders.
+function m24StableStringify(value) {
+  if (value === null || typeof value !== "object") {
+    const s = JSON.stringify(value);
+    return s === undefined ? "null" : s;
+  }
+  if (Array.isArray(value)) return "[" + value.map(m24StableStringify).join(",") + "]";
+  const keys = Object.keys(value).sort();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + m24StableStringify(value[k])).join(",") + "}";
+}
+
+function m24ConfigHash(normalizedOptions) {
+  return m24Fnv1a32(m24StableStringify(normalizedOptions));
+}
+
+// Bounds-checked little-endian writer over a fixed-size ArrayBuffer.
+function m24Writer(byteLength) {
+  const buffer = new ArrayBuffer(byteLength);
+  const view = new DataView(buffer);
+  const bytes = new Uint8Array(buffer);
+  const w = {
+    buffer, view, bytes, offset: 0, length: byteLength,
+    u32(v) {
+      if (w.offset + 4 > byteLength) throw new RangeError("m24Writer: u32 overflow");
+      view.setUint32(w.offset, v >>> 0, true); w.offset += 4; return w;
+    },
+    f32(v) {
+      if (w.offset + 4 > byteLength) throw new RangeError("m24Writer: f32 overflow");
+      view.setFloat32(w.offset, Math.fround(v), true); w.offset += 4; return w;
+    },
+    f64(v) {
+      if (w.offset + 8 > byteLength) throw new RangeError("m24Writer: f64 overflow");
+      view.setFloat64(w.offset, v, true); w.offset += 8; return w;
+    },
+    raw(src) {
+      if (w.offset + src.length > byteLength) throw new RangeError("m24Writer: raw overflow");
+      bytes.set(src, w.offset); w.offset += src.length; return w;
+    },
+    zeros(n) {
+      if (w.offset + n > byteLength) throw new RangeError("m24Writer: zeros overflow");
+      w.offset += n; return w; // ArrayBuffer is zero-initialized
+    },
+    done() {
+      if (w.offset !== byteLength) throw new RangeError(`m24Writer: wrote ${w.offset} of ${byteLength} bytes`);
+      return buffer;
+    },
+  };
+  return w;
+}
+
+// Bounds-checked little-endian reader; every read throws RangeError when the
+// cursor would leave the buffer (no silent truncation).
+function m24Reader(buffer, label = "checkpoint") {
+  const view = new DataView(buffer);
+  const bytes = new Uint8Array(buffer);
+  let offset = 0;
+  const need = (n) => {
+    if (!Number.isInteger(offset) || offset < 0 || offset + n > buffer.byteLength) {
+      throw new RangeError(`${label}: truncated read of ${n} byte(s) at offset ${offset} (buffer ${buffer.byteLength} B)`);
+    }
+  };
+  return {
+    get offset() { return offset; },
+    get length() { return buffer.byteLength; },
+    seek(to) {
+      if (!Number.isInteger(to) || to < 0 || to > buffer.byteLength) {
+        throw new RangeError(`${label}: seek to ${to} outside buffer (${buffer.byteLength} B)`);
+      }
+      offset = to; return this;
+    },
+    u32() { need(4); const v = view.getUint32(offset, true); offset += 4; return v; },
+    f32() { need(4); const v = view.getFloat32(offset, true); offset += 4; return v; },
+    f64() { need(8); const v = view.getFloat64(offset, true); offset += 8; return v; },
+    raw(n) { need(n); const out = bytes.slice(offset, offset + n); offset += n; return out; },
+    sub(n) { need(n); const out = bytes.subarray(offset, offset + n); offset += n; return out; },
+    skip(n) { need(n); offset += n; return this; },
+  };
+}
+
+// Build the fixed 160-byte CheckpointHeader. sections: sparse array indexed by
+// M24_SECTION (missing entries become {offset:0,size:0}).
+function m24BuildHeader({
+  frame, time, timestep, sceneGeneration, configHash,
+  bodyCount, particleCount, deformableCount, jointCount, queryShapeCount,
+  maxContacts, payloadSize, stateChecksum, sections = [],
+}) {
+  const w = m24Writer(M24_HEADER_BYTES);
+  w.u32(M24_MAGIC);
+  w.u32(M24_FORMAT_VERSION);
+  w.u32(M24_BACKEND_IDENTIFIER);
+  w.u32(sections.filter((s) => s && s.offset > 0).length);
+  w.f64(time);
+  w.u32(frame);
+  w.u32(sceneGeneration);
+  w.f32(timestep);
+  w.u32(configHash);
+  w.u32(bodyCount);
+  w.u32(particleCount);
+  w.u32(deformableCount);
+  w.u32(jointCount);
+  w.u32(queryShapeCount);
+  w.u32(maxContacts);
+  w.u32(payloadSize);
+  w.u32(stateChecksum);
+  for (let i = 0; i < M24_MAX_SECTIONS; i++) {
+    const s = sections[i];
+    w.u32(s && s.offset > 0 ? s.offset : 0);
+    w.u32(s && s.offset > 0 ? s.size : 0);
+  }
+  w.zeros(24); // reserved for future format versions
+  return w.done();
+}
+
+// Parse + fully validate a checkpoint header and payload checksum. Returns a
+// descriptor; throws RangeError on any structural or integrity violation.
+function m24ParseCheckpoint(bytes, label = "checkpoint") {
+  if (!(bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(bytes)) {
+    throw new TypeError(`${label}: expected ArrayBuffer or typed-array view`);
+  }
+  const buffer = bytes instanceof ArrayBuffer ? bytes : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  if (buffer.byteLength < M24_HEADER_BYTES) {
+    throw new RangeError(`${label}: ${buffer.byteLength} B < ${M24_HEADER_BYTES} B header`);
+  }
+  const r = m24Reader(buffer, label);
+  const magic = r.u32();
+  if (magic !== M24_MAGIC) throw new RangeError(`${label}: bad magic 0x${magic.toString(16)} (expected 0x${M24_MAGIC.toString(16)})`);
+  const formatVersion = r.u32();
+  if (formatVersion !== M24_FORMAT_VERSION) {
+    throw new RangeError(`${label}: unsupported formatVersion ${formatVersion} (supported: ${M24_FORMAT_VERSION})`);
+  }
+  const backendIdentifier = r.u32();
+  if (backendIdentifier !== M24_BACKEND_IDENTIFIER) {
+    throw new RangeError(`${label}: backendIdentifier 0x${backendIdentifier.toString(16)} is not the PhysX-Web GPU backend`);
+  }
+  const sectionCount = r.u32();
+  if (sectionCount < 1 || sectionCount > M24_MAX_SECTIONS) {
+    throw new RangeError(`${label}: sectionCount ${sectionCount} outside 1..${M24_MAX_SECTIONS}`);
+  }
+  const time = r.f64();
+  const frame = r.u32();
+  const sceneGeneration = r.u32();
+  const timestep = r.f32();
+  const configHash = r.u32();
+  const bodyCount = r.u32();
+  const particleCount = r.u32();
+  const deformableCount = r.u32();
+  const jointCount = r.u32();
+  const queryShapeCount = r.u32();
+  const maxContacts = r.u32();
+  const payloadSize = r.u32();
+  const stateChecksum = r.u32();
+  if (!Number.isFinite(time) || time < 0) throw new RangeError(`${label}: simulationTime ${time} is not finite and >= 0`);
+  if (!Number.isFinite(timestep) || timestep <= 0) throw new RangeError(`${label}: timestep ${timestep} is not finite and > 0`);
+  if (payloadSize !== buffer.byteLength - M24_HEADER_BYTES) {
+    throw new RangeError(`${label}: payloadSize ${payloadSize} does not match buffer (${buffer.byteLength} - ${M24_HEADER_BYTES} payload bytes)`);
+  }
+  const sections = [];
+  for (let i = 0; i < M24_MAX_SECTIONS; i++) {
+    const offset = r.u32();
+    const size = r.u32();
+    if (size === 0 && offset === 0) { sections.push(null); continue; }
+    if (offset < M24_HEADER_BYTES) throw new RangeError(`${label}: section ${i} offset ${offset} inside header`);
+    if (offset > buffer.byteLength || size > buffer.byteLength - offset) {
+      throw new RangeError(`${label}: section ${i} [${offset}, ${offset}+${size}) exceeds ${buffer.byteLength} B buffer`);
+    }
+    sections.push({ offset, size });
+  }
+  // Checksum covers every payload byte.
+  const payload = new Uint8Array(buffer, M24_HEADER_BYTES, payloadSize);
+  const checksum = m24Crc32(payload);
+  if (checksum !== stateChecksum) {
+    throw new RangeError(`${label}: stateChecksum mismatch (computed 0x${checksum.toString(16)}, stored 0x${stateChecksum.toString(16)}) — corrupted or truncated checkpoint`);
+  }
+  return {
+    buffer, frame, time, timestep, sceneGeneration, configHash,
+    counts: { bodyCount, particleCount, deformableCount, jointCount, queryShapeCount, maxContacts },
+    payloadSize, stateChecksum, formatVersion, backendIdentifier, sections, payload,
+  };
+}
+
+// Slice one section out of a parsed checkpoint.
+function m24SectionBuffer(parsed, sectionId, label = "checkpoint") {
+  const entry = parsed.sections[sectionId];
+  if (!entry) throw new RangeError(`${label}: missing section ${sectionId}`);
+  return parsed.buffer.slice(entry.offset, entry.offset + entry.size);
+}
+
+// Compatibility gate: same format, same backend, same scene configuration.
+// Cross-scene restore (fork) requires identical configHash + timestep.
+function m24AssertCompatible(parsed, { configHash, timestep }, label = "checkpoint") {
+  if (parsed.configHash !== configHash) {
+    throw new RangeError(`${label}: configHash mismatch (checkpoint 0x${parsed.configHash.toString(16)}, scene 0x${configHash.toString(16)}) — incompatible scene configuration`);
+  }
+  if (Math.fround(parsed.timestep) !== Math.fround(timestep)) {
+    throw new RangeError(`${label}: timestep mismatch (${parsed.timestep} vs ${timestep})`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Registry section codec. The registry is the JS-authoritative object
+// bookkeeping: ids/generations, shape descriptors, logical mass properties,
+// joints, particle parameters, M21 planes, deformable topology descriptors
+// and M23 query-shape descriptors. It never stores GPU addresses.
+// ---------------------------------------------------------------------------
+
+function m24EncodeRegistry(reg) {
+  const bodies = reg.bodies;
+  const joints = reg.joints;
+  const particleParams = reg.particleParams;
+  const planes = reg.planes;
+  const deformables = reg.deformables;
+  const queryShapes = reg.queryShapes;
+  let bytes = M24_REGISTRY_HEADER_WORDS * 4;
+  bytes += bodies.length * M24_BODY_ROW_BYTES;
+  bytes += joints.length * M24_JOINT_ROW_BYTES;
+  bytes += particleParams.length * M24_PARTICLE_ROW_BYTES;
+  bytes += planes.length * M24_PLANE_ROW_BYTES;
+  for (const d of deformables) {
+    bytes += M24_DEFORMABLE_RECORD_HEADER_WORDS * 4 + 5 * 4;
+    bytes += d.tets.length * M24_TET_ROW_BYTES;
+    bytes += d.surfaceTris.length * 12;
+    bytes += d.collisionPlanes.length * 32;
+    bytes += d.collisionSpheres.length * 32;
+    bytes += d.collisionBoxes.length * 48;
+  }
+  bytes += queryShapes.length * M24_QUERY_SHAPE_WORDS * 4;
+  const w = m24Writer(bytes);
+  w.u32(bodies.length).u32(joints.length).u32(particleParams.length).u32(planes.length);
+  w.u32(deformables.length).u32(queryShapes.length);
+  w.u32(reg.nextBodyId).u32(reg.nextJointId).u32(reg.nextParticleId);
+  w.u32(reg.bodyCapacity).u32(reg.maxJoints).u32(reg.contactModeFlags);
+  w.u32(0).u32(0).u32(0).u32(0); // reserved
+  for (const b of bodies) {
+    w.u32(b.id).u32(b.generation).u32(b.slot).u32(b.gpuFlags);
+    w.u32(b.shapeKind);
+    w.f32(b.shapeRadius).f32(b.shapeNormal[0]).f32(b.shapeNormal[1]).f32(b.shapeNormal[2]);
+    w.f32(b.shapeOffset[0]).f32(b.shapeOffset[1]).f32(b.shapeOffset[2]);
+    w.u32(b.stateFlags);
+    w.f32(b.mass).f32(b.inertia[0]).f32(b.inertia[1]).f32(b.inertia[2]);
+    w.f32(b.staticFriction).f32(b.dynamicFriction).f32(b.restitution);
+    w.u32(0).u32(0).u32(0).u32(0);
+  }
+  for (const j of joints) {
+    w.u32(j.id).u32(j.generation).u32(j.bodyA_id).u32(j.bodyB_id);
+    w.f32(j.localA[0]).f32(j.localA[1]).f32(j.localA[2]);
+    w.f32(j.localB[0]).f32(j.localB[1]).f32(j.localB[2]);
+    w.f32(j.restLength).f32(j.beta);
+    w.u32(0).u32(0).u32(0).u32(0);
+  }
+  for (const p of particleParams) {
+    w.f32(p.invMass).f32(p.radius).f32(p.restitution).f32(p.friction);
+    w.u32(p.phase).u32(p.flags).u32(p.particleId).u32(0);
+  }
+  for (const pl of planes) {
+    w.f32(pl[0]).f32(pl[1]).f32(pl[2]).f32(pl[3]);
+    w.f32(pl[4]).f32(pl[5]).f32(0).f32(0);
+  }
+  for (const d of deformables) {
+    const recordStart = w.offset;
+    w.u32(d.deformableId).u32(d.vertexCount).u32(d.surfaceVertexCount);
+    w.u32(d.tets.length).u32(d.surfaceTris.length);
+    w.u32(d.collisionPlanes.length).u32(d.collisionSpheres.length).u32(d.collisionBoxes.length);
+    const lengthWordOffset = w.offset;
+    w.u32(0); // recordByteLength patched below
+    w.f32(d.gravity[0]).f32(d.gravity[1]).f32(d.gravity[2]);
+    w.f32(d.damping).f32(d.contactDistance);
+    for (const t of d.tets) {
+      w.u32(t.indices[0]).u32(t.indices[1]).u32(t.indices[2]).u32(t.indices[3]);
+      const invDm = t.invDm;
+      for (let i = 0; i < 9; i++) w.f32(invDm[i]);
+      w.f32(t.restVolume).f32(t.stiffness).f32(t.poisson).f32(t.damping);
+      w.u32(t.flags ?? 0);
+    }
+    for (const tri of d.surfaceTris) w.u32(tri.indices[0]).u32(tri.indices[1]).u32(tri.indices[2]);
+    for (const p of d.collisionPlanes) {
+      w.f32(p.normal[0]).f32(p.normal[1]).f32(p.normal[2]).f32(p.planeOffset);
+      w.f32(p.restitution ?? 0).f32(p.friction ?? 0).f32(0).f32(0);
+    }
+    for (const s of d.collisionSpheres) {
+      w.f32(s.center[0]).f32(s.center[1]).f32(s.center[2]).f32(s.radius);
+      w.f32(s.restitution ?? 0).f32(s.friction ?? 0).f32(0).f32(0);
+    }
+    for (const b of d.collisionBoxes) {
+      w.f32(b.center[0]).f32(b.center[1]).f32(b.center[2]);
+      w.f32(b.half[0]).f32(b.half[1]).f32(b.half[2]);
+      w.f32(b.rot[0]).f32(b.rot[1]).f32(b.rot[2]).f32(b.rot[3]);
+      w.f32(b.restitution ?? 0).f32(b.friction ?? 0);
+    }
+    w.view.setUint32(lengthWordOffset, w.offset - recordStart, true);
+  }
+  for (const q of queryShapes) {
+    w.u32(q.geomType).u32(q.bodyId);
+    w.f32(q.position[0]).f32(q.position[1]).f32(q.position[2]);
+    w.f32(q.rotation[0]).f32(q.rotation[1]).f32(q.rotation[2]).f32(q.rotation[3]);
+    w.f32(q.geom[0]).f32(q.geom[1]).f32(q.geom[2]).f32(q.geom[3]);
+    w.u32(q.actorType).u32(q.actorId).u32(q.flags);
+    w.u32(q.queryFilter[0]).u32(q.queryFilter[1]).u32(q.queryFilter[2]).u32(q.queryFilter[3]);
+  }
+  return w.done();
+}
+
+function m24DecodeRegistry(buffer, label = "checkpoint registry") {
+  const r = m24Reader(buffer, label);
+  const bodyCount = r.u32();
+  const jointCount = r.u32();
+  const particleCount = r.u32();
+  const planeCount = r.u32();
+  const deformableCount = r.u32();
+  const queryShapeCount = r.u32();
+  const nextBodyId = r.u32();
+  const nextJointId = r.u32();
+  const nextParticleId = r.u32();
+  const bodyCapacity = r.u32();
+  const maxJoints = r.u32();
+  const contactModeFlags = r.u32();
+  r.skip(16);
+  const maxRows = 1 << 24;
+  if (bodyCount > maxRows || jointCount > maxRows || particleCount > maxRows ||
+      planeCount > maxRows || deformableCount > maxRows || queryShapeCount > maxRows) {
+    throw new RangeError(`${label}: implausible object counts`);
+  }
+  const bodies = [];
+  for (let i = 0; i < bodyCount; i++) {
+    const id = r.u32(), generation = r.u32(), slot = r.u32(), gpuFlags = r.u32();
+    const shapeKind = r.u32();
+    const shapeRadius = r.f32();
+    const shapeNormal = [r.f32(), r.f32(), r.f32()];
+    const shapeOffset = [r.f32(), r.f32(), r.f32()];
+    const stateFlags = r.u32();
+    const mass = r.f32();
+    const inertia = [r.f32(), r.f32(), r.f32()];
+    const staticFriction = r.f32(), dynamicFriction = r.f32(), restitution = r.f32();
+    r.skip(16);
+    if (slot !== i) throw new RangeError(`${label}: body ${i} slot ${slot} != dense index (non-canonical registry)`);
+    if (![shapeRadius, mass, staticFriction, dynamicFriction, restitution, ...inertia].every(Number.isFinite)) {
+      throw new RangeError(`${label}: body ${id} has non-finite mass/shape data`);
+    }
+    bodies.push({ id, generation, slot, gpuFlags, shapeKind, shapeRadius, shapeNormal, shapeOffset,
+      stateFlags, mass, inertia, staticFriction, dynamicFriction, restitution });
+  }
+  const joints = [];
+  for (let i = 0; i < jointCount; i++) {
+    const id = r.u32(), generation = r.u32(), bodyA_id = r.u32(), bodyB_id = r.u32();
+    const localA = [r.f32(), r.f32(), r.f32()];
+    const localB = [r.f32(), r.f32(), r.f32()];
+    const restLength = r.f32(), beta = r.f32();
+    r.skip(16);
+    if (!Number.isFinite(restLength) || restLength < 0 || !Number.isFinite(beta)) {
+      throw new RangeError(`${label}: joint ${id} has non-finite restLength/beta`);
+    }
+    joints.push({ id, generation, bodyA_id, bodyB_id, localA, localB, restLength, beta });
+  }
+  const particleParams = [];
+  for (let i = 0; i < particleCount; i++) {
+    const invMass = r.f32(), radius = r.f32(), restitution = r.f32(), friction = r.f32();
+    const phase = r.u32(), flags = r.u32(), particleId = r.u32();
+    r.u32();
+    if (!Number.isFinite(invMass) || !Number.isFinite(radius) || radius <= 0) {
+      throw new RangeError(`${label}: particle ${particleId} has invalid invMass/radius`);
+    }
+    particleParams.push({ invMass, radius, restitution, friction, phase, flags, particleId });
+  }
+  const planes = [];
+  for (let i = 0; i < planeCount; i++) {
+    planes.push([r.f32(), r.f32(), r.f32(), r.f32(), r.f32(), r.f32()]);
+    r.skip(8);
+  }
+  const deformables = [];
+  for (let i = 0; i < deformableCount; i++) {
+    const recordStart = r.offset;
+    const deformableId = r.u32();
+    const vertexCount = r.u32();
+    const surfaceVertexCount = r.u32();
+    const tetCount = r.u32();
+    const surfaceTriCount = r.u32();
+    const planeCountD = r.u32();
+    const sphereCountD = r.u32();
+    const boxCountD = r.u32();
+    const recordByteLength = r.u32();
+    if (recordByteLength < M24_DEFORMABLE_RECORD_HEADER_WORDS * 4 + 20 || recordStart + recordByteLength > r.length) {
+      throw new RangeError(`${label}: deformable ${deformableId} record length ${recordByteLength} out of bounds`);
+    }
+    const gravity = [r.f32(), r.f32(), r.f32()];
+    const damping = r.f32(), contactDistance = r.f32();
+    const tets = [];
+    for (let t = 0; t < tetCount; t++) {
+      const indices = [r.u32(), r.u32(), r.u32(), r.u32()];
+      const invDm = [];
+      for (let k = 0; k < 9; k++) invDm.push(r.f32());
+      const restVolume = r.f32(), stiffness = r.f32(), poisson = r.f32(), tetDamping = r.f32();
+      const flags = r.u32();
+      tets.push({ indices, invDm, restVolume, stiffness, poisson, damping: tetDamping, flags });
+    }
+    const surfaceTris = [];
+    for (let t = 0; t < surfaceTriCount; t++) surfaceTris.push({ indices: [r.u32(), r.u32(), r.u32()] });
+    const collisionPlanes = [];
+    for (let p = 0; p < planeCountD; p++) {
+      const normal = [r.f32(), r.f32(), r.f32()];
+      const planeOffset = r.f32(), rest = r.f32(), fric = r.f32();
+      r.skip(8);
+      collisionPlanes.push({ normal, planeOffset, restitution: rest, friction: fric });
+    }
+    const collisionSpheres = [];
+    for (let s = 0; s < sphereCountD; s++) {
+      const center = [r.f32(), r.f32(), r.f32()];
+      const radius = r.f32(), rest = r.f32(), fric = r.f32();
+      r.skip(8);
+      collisionSpheres.push({ center, radius, restitution: rest, friction: fric });
+    }
+    const collisionBoxes = [];
+    for (let b = 0; b < boxCountD; b++) {
+      const center = [r.f32(), r.f32(), r.f32()];
+      const half = [r.f32(), r.f32(), r.f32()];
+      const rot = [r.f32(), r.f32(), r.f32(), r.f32()];
+      const rest = r.f32(), fric = r.f32();
+      collisionBoxes.push({ center, half, rot, restitution: rest, friction: fric });
+    }
+    if (r.offset !== recordStart + recordByteLength) {
+      throw new RangeError(`${label}: deformable ${deformableId} record consumed ${r.offset - recordStart} of ${recordByteLength} bytes`);
+    }
+    deformables.push({ deformableId, vertexCount, surfaceVertexCount, gravity, damping, contactDistance,
+      tets, surfaceTris, collisionPlanes, collisionSpheres, collisionBoxes });
+  }
+  const queryShapes = [];
+  for (let i = 0; i < queryShapeCount; i++) {
+    const geomType = r.u32();
+    const bodyId = r.u32();
+    const position = [r.f32(), r.f32(), r.f32()];
+    const rotation = [r.f32(), r.f32(), r.f32(), r.f32()];
+    const geom = [r.f32(), r.f32(), r.f32(), r.f32()];
+    const actorType = r.u32(), actorId = r.u32(), flags = r.u32();
+    const queryFilter = [r.u32(), r.u32(), r.u32(), r.u32()];
+    queryShapes.push({ geomType, bodyId, position, rotation, geom, actorType, actorId, flags, queryFilter });
+  }
+  return { bodies, joints, particleParams, planes, deformables, queryShapes,
+    nextBodyId, nextJointId, nextParticleId, bodyCapacity, maxJoints, contactModeFlags };
+}
+
+// ============================================================================
+// M24 rollback kernels. They operate on the same M20 body/accum/constraint
+// byte layout so the existing M20 prep/solver/integration kernels can be used
+// unchanged; the kernels below add sphere contacts, gravity, input records and
+// distance joints. All state is read from storage buffers — no CPU physics.
+// ============================================================================
+const M24_ROLLBACK_WGSL = `
+struct M24Body {
+  posX: f32, posY: f32, posZ: f32,
+  rotX: f32, rotY: f32, rotZ: f32, rotW: f32,
+  linVelX: f32, linVelY: f32, linVelZ: f32,
+  angVelX: f32, angVelY: f32, angVelZ: f32,
+  invMass: f32,
+  invInertiaXX: f32, invInertiaYY: f32, invInertiaZZ: f32,
+  staticFriction: f32, dynamicFriction: f32, restitution: f32,
+  flags: u32,
+  pad: u32,
+};
+
+struct M24Accum {
+  linImpulseX: atomic<u32>,
+  linImpulseY: atomic<u32>,
+  linImpulseZ: atomic<u32>,
+  angImpulseX: atomic<u32>,
+  angImpulseY: atomic<u32>,
+  angImpulseZ: atomic<u32>,
+};
+
+// Byte-identical to M20Constraint (31 scalars, 124 B stride).
+struct M24Constraint {
+  bodyA: u32, bodyB: u32,
+  normalX: f32, normalY: f32, normalZ: f32,
+  raXnSqrtInertiaX: f32, raXnSqrtInertiaY: f32, raXnSqrtInertiaZ: f32,
+  rbXnSqrtInertiaX: f32, rbXnSqrtInertiaY: f32, rbXnSqrtInertiaZ: f32,
+  velMultiplier: f32,
+  biasedErr: f32,
+  appliedForce: f32,
+  maxImpulse: f32,
+  separation: f32,
+  restitution: f32,
+  staticFriction: f32,
+  dynamicFriction: f32,
+  tangent1X: f32, tangent1Y: f32, tangent1Z: f32,
+  tangent2X: f32, tangent2Y: f32, tangent2Z: f32,
+  frictionAppliedForce1: f32,
+  frictionAppliedForce2: f32,
+  frictionMaxImpulse: f32,
+  flags: u32,
+  pad0: u32, pad1: u32,
+};
+
+struct M24Contact {
+  posX: f32, posY: f32, posZ: f32,
+  normalX: f32, normalY: f32, normalZ: f32,
+  separation: f32,
+  targetSeparation: f32,
+  flags: u32,
+  reserved: u32,
+};
+
+struct M24Params {
+  bodyCount: u32,
+  jointCount: u32,
+  recordCount: u32,
+  contactCapacity: u32,
+  dt: f32,
+  gravityX: f32,
+  gravityY: f32,
+  gravityZ: f32,
+  contactOffset: f32,
+  pad: u32,
+};
+
+struct M24Shape {
+  kind: u32,
+  radius: f32,
+  normalX: f32, normalY: f32, normalZ: f32,
+  offsetX: f32, offsetY: f32, offsetZ: f32,
+};
+
+struct M24Joint {
+  bodyA: u32, bodyB: u32,
+  localAX: f32, localAY: f32, localAZ: f32,
+  localBX: f32, localBY: f32, localBZ: f32,
+  restLength: f32, beta: f32,
+};
+
+struct M24Record {
+  op: u32, body: u32,
+  linX: f32, linY: f32, linZ: f32,
+  angX: f32, angY: f32, angZ: f32,
+};
+
+@group(0) @binding(0)  var<storage, read_write> bodies: array<M24Body>;
+@group(0) @binding(1)  var<storage, read_write> bodyAccums: array<M24Accum>;
+@group(0) @binding(2)  var<storage, read_write> contactBodyMap: array<atomic<u32>>;
+@group(0) @binding(3)  var<storage, read_write> contacts: array<M24Contact>;
+@group(0) @binding(4)  var<storage, read_write> counters: array<atomic<u32>>;
+@group(0) @binding(5)  var<storage, read> shapes: array<M24Shape>;
+@group(0) @binding(6)  var<storage, read> joints: array<M24Joint>;
+@group(0) @binding(7)  var<storage, read> records: array<M24Record>;
+@group(0) @binding(8)  var<uniform> m24p: M24Params;
+@group(0) @binding(9)  var<storage, read_write> constraints: array<M24Constraint>;
+
+fn m24AtomicAddF(ptr: ptr<storage, atomic<u32>, read_write>, value: f32) {
+  var bits = atomicLoad(ptr);
+  loop {
+    let current: f32 = bitcast<f32>(bits);
+    let updated: f32 = current + value;
+    let newBits: u32 = bitcast<u32>(updated);
+    let result = atomicCompareExchangeWeak(ptr, bits, newBits);
+    if (result.exchanged) { break; }
+    bits = result.old_value;
+  }
+}
+
+fn m24QRot(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+  let qxyz = q.xyz;
+  return v + 2.0 * cross(qxyz, cross(qxyz, v) + q.w * v);
+}
+
+// Zero every contact row, body map and the stale constraint guard fields
+// before contact generation. Thread 0 also resets the two atomic counters.
+@compute @workgroup_size(64)
+fn m24ClearContactState(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= m24p.contactCapacity) { return; }
+  atomicStore(&contactBodyMap[2u * i], 0u);
+  atomicStore(&contactBodyMap[2u * i + 1u], 0u);
+  contacts[i].posX = 0.0;
+  contacts[i].posY = 0.0;
+  contacts[i].posZ = 0.0;
+  contacts[i].normalX = 0.0;
+  contacts[i].normalY = 0.0;
+  contacts[i].normalZ = 0.0;
+  contacts[i].separation = 0.0;
+  contacts[i].targetSeparation = 0.0;
+  contacts[i].flags = 0u;
+  contacts[i].reserved = 0u;
+  constraints[i].bodyA = 0u;
+  constraints[i].bodyB = 0u;
+  if (i == 0u) {
+    atomicStore(&counters[0], 0u);
+    atomicStore(&counters[1], 0u);
+  }
+}
+
+// Enumerate each unordered body pair exactly once (upper triangle of the
+// n x n dispatch grid) and emit sphere-sphere / sphere-plane contacts.
+@compute @workgroup_size(8, 8)
+fn m24ContactGen(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let n = m24p.bodyCount;
+  let ia = gid.x;
+  let ib = gid.y;
+  if (ia >= n || ib >= n || ia >= ib) { return; }
+  let a = bodies[ia];
+  let b = bodies[ib];
+  if (a.invMass <= 0.0 && b.invMass <= 0.0) { return; }
+  let sa = shapes[ia];
+  let sb = shapes[ib];
+  var bodyA = ia;
+  var bodyB = ib;
+  var normal = vec3<f32>(0.0);
+  var point = vec3<f32>(0.0);
+  var separation = 0.0;
+  var valid = false;
+  if (sa.kind == 1u && sb.kind == 1u) {
+    let delta = vec3<f32>(a.posX, a.posY, a.posZ) - vec3<f32>(b.posX, b.posY, b.posZ);
+    let dist = length(delta);
+    normal = select(delta / max(dist, 1e-6), vec3<f32>(0.0, 1.0, 0.0), dist < 1e-6);
+    separation = dist - (sa.radius + sb.radius);
+    point = vec3<f32>(b.posX, b.posY, b.posZ) + normal * (sb.radius + separation * 0.5);
+    valid = true;
+  } else if (sa.kind == 1u && sb.kind == 2u) {
+    bodyA = ia; bodyB = ib;
+    normal = normalize(vec3<f32>(sb.normalX, sb.normalY, sb.normalZ));
+    let pa = vec3<f32>(a.posX, a.posY, a.posZ);
+    separation = dot(normal, pa - vec3<f32>(sb.offsetX, sb.offsetY, sb.offsetZ)) - sa.radius;
+    point = pa - normal * (sa.radius + separation * 0.5);
+    valid = true;
+  } else if (sa.kind == 2u && sb.kind == 1u) {
+    bodyA = ib; bodyB = ia;
+    normal = normalize(vec3<f32>(sa.normalX, sa.normalY, sa.normalZ));
+    let pb = vec3<f32>(b.posX, b.posY, b.posZ);
+    separation = dot(normal, pb - vec3<f32>(sa.offsetX, sa.offsetY, sa.offsetZ)) - sb.radius;
+    point = pb - normal * (sb.radius + separation * 0.5);
+    valid = true;
+  }
+  if (!valid || separation >= m24p.contactOffset) { return; }
+  let slot = atomicAdd(&counters[0], 1u);
+  if (slot >= m24p.contactCapacity) {
+    atomicStore(&counters[1], 1u);
+    return;
+  }
+  contacts[slot].posX = point.x;
+  contacts[slot].posY = point.y;
+  contacts[slot].posZ = point.z;
+  contacts[slot].normalX = normal.x;
+  contacts[slot].normalY = normal.y;
+  contacts[slot].normalZ = normal.z;
+  contacts[slot].separation = separation;
+  contacts[slot].targetSeparation = 0.0;
+  contacts[slot].flags = 1u;
+  contacts[slot].reserved = 0u;
+  atomicStore(&contactBodyMap[2u * slot], bodyA);
+  atomicStore(&contactBodyMap[2u * slot + 1u], bodyB);
+}
+
+@compute @workgroup_size(64)
+fn m24ApplyGravity(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= m24p.bodyCount) { return; }
+  let b = bodies[i];
+  if ((b.flags & 3u) != 0u || b.invMass <= 0.0) { return; }
+  bodies[i].linVelX = b.linVelX + m24p.gravityX * m24p.dt;
+  bodies[i].linVelY = b.linVelY + m24p.gravityY * m24p.dt;
+  bodies[i].linVelZ = b.linVelZ + m24p.gravityZ * m24p.dt;
+}
+
+// Input records are separate from checkpoint state: op 0 = impulse, 1 = force.
+@compute @workgroup_size(64)
+fn m24ApplyRecords(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= m24p.recordCount) { return; }
+  let rec = records[i];
+  if (rec.body >= m24p.bodyCount) { return; }
+  let b = bodies[rec.body];
+  if ((b.flags & 3u) != 0u || b.invMass <= 0.0) { return; }
+  var scale = 0.0;
+  if (rec.op == 0u) { scale = 1.0; }
+  else if (rec.op == 1u) { scale = m24p.dt; }
+  else { return; }
+  let lin = vec3<f32>(rec.linX, rec.linY, rec.linZ) * scale;
+  let ang = vec3<f32>(rec.angX, rec.angY, rec.angZ) * scale;
+  bodies[rec.body].linVelX = b.linVelX + lin.x * b.invMass;
+  bodies[rec.body].linVelY = b.linVelY + lin.y * b.invMass;
+  bodies[rec.body].linVelZ = b.linVelZ + lin.z * b.invMass;
+  bodies[rec.body].angVelX = b.angVelX + ang.x * b.invInertiaXX;
+  bodies[rec.body].angVelY = b.angVelY + ang.y * b.invInertiaYY;
+  bodies[rec.body].angVelZ = b.angVelZ + ang.z * b.invInertiaZZ;
+}
+
+// Persistent distance joint, solved inside the M20 iteration loop (right after
+// clearAccums so M20's Jacobi feedback sees the joint impulses).
+@compute @workgroup_size(64)
+fn m24SolveJoints(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let j = gid.x;
+  if (j >= m24p.jointCount) { return; }
+  let joint = joints[j];
+  if (joint.bodyA >= m24p.bodyCount || joint.bodyB >= m24p.bodyCount) { return; }
+  let a = bodies[joint.bodyA];
+  let b = bodies[joint.bodyB];
+  let pa = vec3<f32>(a.posX, a.posY, a.posZ);
+  let pb = vec3<f32>(b.posX, b.posY, b.posZ);
+  let qa = vec4<f32>(a.rotX, a.rotY, a.rotZ, a.rotW);
+  let qb = vec4<f32>(b.rotX, b.rotY, b.rotZ, b.rotW);
+  let ra = m24QRot(qa, vec3<f32>(joint.localAX, joint.localAY, joint.localAZ));
+  let rb = m24QRot(qb, vec3<f32>(joint.localBX, joint.localBY, joint.localBZ));
+  let d = pb + rb - pa - ra;
+  let dist = length(d);
+  if (dist < 1e-6) { return; }
+  let n = d / dist;
+  let C = dist - joint.restLength;
+  let va = vec3<f32>(a.linVelX, a.linVelY, a.linVelZ) + cross(vec3<f32>(a.angVelX, a.angVelY, a.angVelZ), ra);
+  let vb = vec3<f32>(b.linVelX, b.linVelY, b.linVelZ) + cross(vec3<f32>(b.angVelX, b.angVelY, b.angVelZ), rb);
+  let vrel = dot(n, vb - va);
+  let invIa = vec3<f32>(a.invInertiaXX, a.invInertiaYY, a.invInertiaZZ);
+  let invIb = vec3<f32>(b.invInertiaXX, b.invInertiaYY, b.invInertiaZZ);
+  let movableA = a.invMass > 0.0 || invIa.x > 0.0 || invIa.y > 0.0 || invIa.z > 0.0;
+  let movableB = b.invMass > 0.0 || invIb.x > 0.0 || invIb.y > 0.0 || invIb.z > 0.0;
+  var k = 0.0;
+  if (movableA) {
+    let rna = cross(ra, n);
+    k += a.invMass + dot(rna, invIa * rna);
+  }
+  if (movableB) {
+    let rnb = cross(rb, n);
+    k += b.invMass + dot(rnb, invIb * rnb);
+  }
+  if (k <= 1e-12) { return; }
+  let lambda = clamp(-(vrel + joint.beta * C / m24p.dt) / k, -10000.0, 10000.0);
+  let P = n * lambda;
+  let dwa = invIa * cross(ra, -P);
+  let dwb = invIb * cross(rb, P);
+  m24AtomicAddF(&bodyAccums[joint.bodyA].linImpulseX, -P.x);
+  m24AtomicAddF(&bodyAccums[joint.bodyA].linImpulseY, -P.y);
+  m24AtomicAddF(&bodyAccums[joint.bodyA].linImpulseZ, -P.z);
+  m24AtomicAddF(&bodyAccums[joint.bodyA].angImpulseX, dwa.x);
+  m24AtomicAddF(&bodyAccums[joint.bodyA].angImpulseY, dwa.y);
+  m24AtomicAddF(&bodyAccums[joint.bodyA].angImpulseZ, dwa.z);
+  m24AtomicAddF(&bodyAccums[joint.bodyB].linImpulseX, P.x);
+  m24AtomicAddF(&bodyAccums[joint.bodyB].linImpulseY, P.y);
+  m24AtomicAddF(&bodyAccums[joint.bodyB].linImpulseZ, P.z);
+  m24AtomicAddF(&bodyAccums[joint.bodyB].angImpulseX, dwb.x);
+  m24AtomicAddF(&bodyAccums[joint.bodyB].angImpulseY, dwb.y);
+  m24AtomicAddF(&bodyAccums[joint.bodyB].angImpulseZ, dwb.z);
+}
+`;
+
+// Per-entry-point binding subsets (auto layouts only expose statically used
+// bindings). Mirrors the M20 pattern in m20RunPipeline.
+const M24_ENTRY_BINDINGS = Object.freeze({
+  m24ClearContactState: [2, 3, 4, 8, 9],
+  m24ContactGen: [0, 2, 3, 4, 5, 8],
+  m24ApplyGravity: [0, 8],
+  m24ApplyRecords: [0, 7, 8],
+  m24SolveJoints: [0, 1, 6, 8],
+});
+
 export async function requestWebGPUBackend({ powerPreference = "high-performance" } = {}) {
   if (!globalThis.isSecureContext) {
     return { backend: "webgpu", available: false, physicsFeatures: [], supportsWebgpuBroadphase: false, computeFeatures: [], limits: {}, unavailableReason: "WebGPU requires a secure context (HTTPS or localhost)." };
@@ -6494,14 +7314,1135 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     return lost;
   });
 
+  // ==========================================================================
+  // M24 scene factory (full physics state rollback engine).
+  // ==========================================================================
+  const m24Scenes = new Set();
+  const m24PipelineCache = Object.create(null);
+
+  function m24NormalizeOptions(incoming = {}) {
+    if (incoming === null || typeof incoming !== "object" || Array.isArray(incoming)) {
+      throw new TypeError("M24 scene options must be an object");
+    }
+    const num = (v, d, name, min, max) => {
+      const n = Number(v ?? d);
+      if (!Number.isFinite(n) || n < min || n > max) throw new RangeError(`M24 invalid ${name}: ${v}`);
+      return n;
+    };
+    const int = (v, d, name, min, max) => {
+      const n = num(v, d, name, min, max);
+      if (!Number.isInteger(n)) throw new RangeError(`M24 ${name} must be an integer`);
+      return n;
+    };
+    const gravity = incoming.gravity ?? [0, -9.81, 0];
+    if (!Array.isArray(gravity) || gravity.length !== 3 || !gravity.every(Number.isFinite)) {
+      throw new RangeError("M24 gravity must be an array of 3 finite numbers");
+    }
+    const gridDim = incoming.gridDim ?? [32, 32, 32];
+    if (!Array.isArray(gridDim) || gridDim.length !== 3 ||
+        !gridDim.every((d) => Number.isInteger(d) && d >= 1 && d <= 1024)) {
+      throw new RangeError("M24 gridDim must be 3 integers in 1..1024");
+    }
+    const contactMode = incoming.contactMode ?? "spheres";
+    if (contactMode !== "spheres" && contactMode !== "none") {
+      throw new RangeError("M24 contactMode must be 'spheres' or 'none'");
+    }
+    return Object.freeze({
+      // Keep the exact JS number for the public scene.timestep getter and
+      // frame-accurate time accounting; the on-disk header stores it as f32
+      // and the compatibility gate compares f32-rounded values.
+      timestep: num(incoming.timestep, 1 / 60, "timestep", 1e-6, 10),
+      gravity: Object.freeze(gravity.map(Math.fround)),
+      contactMode,
+      maxContacts: int(incoming.maxContacts, 1024, "maxContacts", 0, 1 << 20),
+      maxBodies: int(incoming.maxBodies, 128, "maxBodies", 1, 1 << 20),
+      maxJoints: int(incoming.maxJoints, 64, "maxJoints", 1, 1 << 16),
+      maxRecords: int(incoming.maxRecords, 256, "maxRecords", 1, 1 << 16),
+      contactOffset: Math.fround(num(incoming.contactOffset, 0.02, "contactOffset", 0, 100)),
+      solverIterations: int(incoming.solverIterations, 8, "solverIterations", 1, 64),
+      biasCoefficient: Math.fround(num(incoming.biasCoefficient, 0.2, "biasCoefficient", 0, 10)),
+      bounceThreshold: Math.fround(num(incoming.bounceThreshold, 1, "bounceThreshold", 0, 1e6)),
+      particleCapacity: int(incoming.particleCapacity, 0, "particleCapacity", 0, 1 << 18),
+      maxNeighborsPerParticle: int(incoming.maxNeighborsPerParticle, 32, "maxNeighborsPerParticle", 1, 65535),
+      maxParticleConstraints: int(incoming.maxParticleConstraints, 1024, "maxParticleConstraints", 1, 1 << 18),
+      maxPlanes: int(incoming.maxPlanes, 8, "maxPlanes", 1, 256),
+      gridDim: Object.freeze([...gridDim]),
+      maxDeformables: int(incoming.maxDeformables, 8, "maxDeformables", 0, 256),
+      pairCapacity: int(incoming.pairCapacity, 65536, "pairCapacity", 1, 1 << 20),
+      hitCapacity: int(incoming.hitCapacity, 65536, "hitCapacity", 1, 1 << 20),
+      particleDamping: Math.fround(num(incoming.particleDamping, 0.99, "particleDamping", 0, 1)),
+      particleContactDistance: Math.fround(num(incoming.particleContactDistance, 0.02, "particleContactDistance", 0, 100)),
+      cellSize: Math.fround(num(incoming.cellSize, 0.1, "cellSize", 1e-4, 100)),
+    });
+  }
+
+  async function m24CreateScene(B, incoming = {}) {
+    if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+    const cfg = m24NormalizeOptions(incoming);
+    const configHash = m24ConfigHash(cfg);
+    const dt = cfg.timestep;
+    const usage = globalThis.GPUBufferUsage;
+    const mapMode = globalThis.GPUMapMode;
+
+    // ---- registry: the JS-authoritative object bookkeeping ------------------
+    const reg = {
+      bodies: [], joints: [], particleParams: [], planes: [], deformables: [], queryShapes: [],
+      nextBodyId: 1, nextJointId: 1, nextParticleId: 1,
+      bodyCapacity: cfg.maxBodies, maxJoints: cfg.maxJoints,
+      contactModeFlags: cfg.contactMode === "spheres" ? 1 : 0,
+    };
+    // Pre-size particle params so inactive slots round-trip with valid fields.
+    for (let i = 0; i < cfg.particleCapacity; i++) {
+      reg.particleParams.push({ invMass: 0, radius: 1, restitution: 0, friction: 0, phase: 0,
+        flags: 0, particleId: i + 1 });
+    }
+    const bodyById = new Map();       // id -> registry body row (dense slot == array index)
+    const jointById = new Map();      // id -> registry joint row
+    const deformableRuntime = new Map(); // id -> { res, desc }
+    const queryShapeById = new Map(); // id -> registry query-shape row (id stored in actorId)
+    let nextQueryShapeId = 1;
+    let nextDeformableId = 1;
+
+    let frame = 0;
+    let time = 0;
+    let sceneGeneration = 1;
+    let alive = true;
+    let dead = false;
+    let enqueue = Promise.resolve();
+    // Serialize all mutating operations. A rejected operation must not poison
+    // the chain: later calls (e.g. after an intentionally invalid restore)
+    // still execute against the unchanged world.
+    const submit = (task) => {
+      const result = enqueue.then(task);
+      enqueue = result.catch(() => {});
+      return result;
+    };
+    let memoryBudget = 512 * 1024 * 1024;
+    const stats = {
+      captures: 0, restores: 0, checksumFailures: 0, invalidRejections: 0,
+      bytesCaptured: 0, bytesRestored: 0, bytesReleased: 0,
+      resimSteps: 0, ringEvictions: 0, peakMemoryBytes: 0,
+      captureMs: 0, restoreMs: 0, copyMs: 0,
+    };
+    const checkpoints = []; // sorted by frame
+
+    // ---- GPU resources ------------------------------------------------------
+    const m20 = await B.createM20Resources({ bodyCount: cfg.maxBodies, maxContacts: cfg.maxContacts });
+    const m21 = cfg.particleCapacity > 0
+      ? await B.createM21Resources({
+          particleCount: cfg.particleCapacity,
+          maxNeighborsPerParticle: cfg.maxNeighborsPerParticle,
+          maxConstraints: cfg.maxParticleConstraints,
+          maxPlanes: cfg.maxPlanes,
+          gridDimX: cfg.gridDim[0], gridDimY: cfg.gridDim[1], gridDimZ: cfg.gridDim[2],
+        })
+      : null;
+    const m23Scene = B.createM23Scene({ pairCapacity: cfg.pairCapacity, hitCapacity: cfg.hitCapacity, shapes: [] });
+
+    const m24Contacts = device.createBuffer({
+      label: "physx-web-m24-contacts", size: Math.max(40, cfg.maxContacts * 40),
+      usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC,
+    });
+    const m24Counters = device.createBuffer({
+      label: "physx-web-m24-counters", size: 8,
+      usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC,
+    });
+    const m24Shapes = device.createBuffer({
+      label: "physx-web-m24-shapes", size: Math.max(32, cfg.maxBodies * 32),
+      usage: usage.STORAGE | usage.COPY_DST,
+    });
+    const m24Joints = device.createBuffer({
+      label: "physx-web-m24-joints", size: Math.max(40, cfg.maxJoints * 40),
+      usage: usage.STORAGE | usage.COPY_DST,
+    });
+    const m24Records = device.createBuffer({
+      label: "physx-web-m24-records", size: Math.max(32, cfg.maxRecords * 32),
+      usage: usage.STORAGE | usage.COPY_DST,
+    });
+    const m24Params = device.createBuffer({
+      label: "physx-web-m24-params", size: 40,
+      usage: usage.UNIFORM | usage.COPY_DST,
+    });
+
+    // Shared, grow-only MAP_READ staging buffer for capture + shadow capture.
+    let staging = null;
+    let stagingSize = 0;
+    const ensureStaging = (bytes) => {
+      const need = Math.max(64, bytes);
+      if (staging && stagingSize >= need) return staging;
+      if (staging) staging.destroy();
+      staging = device.createBuffer({ label: "physx-web-m24-staging", size: need,
+        usage: usage.MAP_READ | usage.COPY_DST });
+      stagingSize = need;
+      return staging;
+    };
+
+    // ---- M24 pipeline dispatcher -------------------------------------------
+    const m24RunPipeline = async (entryPoint, workgroups, resources) => {
+      if (dead || lost) throw new Error(`WebGPU device unavailable (${lost ? lost.message : "scene dead"})`);
+      let pipelinePromise = m24PipelineCache[entryPoint];
+      if (!pipelinePromise) {
+        const shader = device.createShaderModule({ label: `physx-web-${entryPoint}`, code: M24_ROLLBACK_WGSL });
+        const info = await shader.getCompilationInfo();
+        const errors = info.messages.filter((m) => m.type === "error");
+        if (errors.length) {
+          throw new Error(`${entryPoint} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
+        }
+        pipelinePromise = device.createComputePipelineAsync({
+          label: `physx-web-${entryPoint}`, layout: "auto", compute: { module: shader, entryPoint },
+        });
+        m24PipelineCache[entryPoint] = pipelinePromise;
+      }
+      const pipeline = await pipelinePromise;
+      const indices = M24_ENTRY_BINDINGS[entryPoint];
+      if (!indices) throw new Error(`M24 entry point ${entryPoint} has no binding map`);
+      const entries = indices.map((b) => ({ binding: b, resource: { buffer: resources[b] } }));
+      const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries });
+      const encoder = device.createCommandEncoder({ label: `physx-web-${entryPoint}` });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      const wg = Array.isArray(workgroups) ? workgroups : [workgroups, 1];
+      pass.dispatchWorkgroups(wg[0], wg[1], 1);
+      pass.end();
+      device.queue.submit([encoder.finish()]);
+    };
+
+    // ---- registry <-> GPU state helpers ------------------------------------
+    const liveBodies = () => reg.bodies.length;
+    const writeM24Params = (recordCount = 0) => {
+      const buf = new ArrayBuffer(40);
+      const u = new Uint32Array(buf), f = new Float32Array(buf);
+      u[0] = liveBodies(); u[1] = reg.joints.length; u[2] = recordCount; u[3] = cfg.maxContacts;
+      f[4] = dt; f[5] = cfg.gravity[0]; f[6] = cfg.gravity[1]; f[7] = cfg.gravity[2];
+      f[8] = cfg.contactOffset; u[9] = 0;
+      device.queue.writeBuffer(m24Params, 0, buf);
+    };
+    const rebuildShapes = () => {
+      const words = new Uint32Array(Math.max(8, cfg.maxBodies * 8));
+      const f32 = new Float32Array(words.buffer);
+      reg.bodies.forEach((b, slot) => {
+        const o = slot * 8;
+        words[o] = b.shapeKind;
+        f32[o + 1] = b.shapeRadius;
+        f32[o + 2] = b.shapeNormal[0]; f32[o + 3] = b.shapeNormal[1]; f32[o + 4] = b.shapeNormal[2];
+        f32[o + 5] = b.shapeOffset[0]; f32[o + 6] = b.shapeOffset[1]; f32[o + 7] = b.shapeOffset[2];
+      });
+      device.queue.writeBuffer(m24Shapes, 0, words);
+    };
+    const rebuildJoints = () => {
+      const words = new Uint32Array(Math.max(10, cfg.maxJoints * 10));
+      const f32 = new Float32Array(words.buffer);
+      reg.joints.forEach((j, i) => {
+        const a = bodyById.get(j.bodyA_id), b = bodyById.get(j.bodyB_id);
+        const o = i * 10;
+        words[o] = a ? a.slot : 0; words[o + 1] = b ? b.slot : 0;
+        f32[o + 2] = j.localA[0]; f32[o + 3] = j.localA[1]; f32[o + 4] = j.localA[2];
+        f32[o + 5] = j.localB[0]; f32[o + 6] = j.localB[1]; f32[o + 7] = j.localB[2];
+        f32[o + 8] = j.restLength; f32[o + 9] = j.beta;
+      });
+      device.queue.writeBuffer(m24Joints, 0, words);
+    };
+    const writeRecords = (records) => {
+      const words = new Uint32Array(Math.max(8, cfg.maxRecords * 8));
+      const f32 = new Float32Array(words.buffer);
+      records.forEach((r, i) => {
+        const o = i * 8;
+        words[o] = r.op; words[o + 1] = r.body;
+        f32[o + 2] = r.lin[0]; f32[o + 3] = r.lin[1]; f32[o + 4] = r.lin[2];
+        f32[o + 5] = r.ang[0]; f32[o + 6] = r.ang[1]; f32[o + 7] = r.ang[2];
+      });
+      device.queue.writeBuffer(m24Records, 0, words);
+      return records.length;
+    };
+    const rebuildM23 = () => {
+      const shapes = reg.queryShapes.map((q) => {
+        const type = q.geomType === 1 ? "sphere" : q.geomType === 2 ? "capsule"
+          : q.geomType === 3 ? "box" : "plane";
+        const out = {
+          type,
+          position: q.position, rotation: q.rotation,
+          actorType: q.actorType === M23_ACTOR_DYNAMIC ? "dynamic" : "static",
+          queryEnabled: (q.flags & M23_SNAPSHOT_QUERY) !== 0,
+          queryFilter: q.queryFilter,
+        };
+        if (type === "sphere") out.radius = q.geom[0];
+        else if (type === "capsule") { out.radius = q.geom[0]; out.halfHeight = q.geom[1]; }
+        else if (type === "box") out.halfExtents = [q.geom[0], q.geom[1], q.geom[2]];
+        return out;
+      });
+      B.updateM23Scene(m23Scene, { shapes });
+    };
+    const rebuildParticleParams = () => {
+      if (!m21) return;
+      const words = new Uint32Array(Math.max(32, cfg.particleCapacity * 8));
+      const f32 = new Float32Array(words.buffer);
+      reg.particleParams.forEach((p, i) => {
+        const o = i * 8;
+        f32[o] = p.invMass; f32[o + 1] = p.radius; f32[o + 2] = p.restitution; f32[o + 3] = p.friction;
+        words[o + 4] = p.phase >>> 0; words[o + 5] = p.flags >>> 0;
+        words[o + 6] = p.particleId >>> 0; words[o + 7] = 0;
+      });
+      device.queue.writeBuffer(m21.particleParamsBuffer, 0, words);
+    };
+    const rebuildPlanes = () => {
+      if (!m21) return;
+      const words = new Float32Array(Math.max(32, cfg.maxPlanes * 8));
+      for (let i = 0; i < reg.planes.length; i++) {
+        words.set(reg.planes[i].slice(0, 6), i * 8);
+      }
+      device.queue.writeBuffer(m21.planesBuffer, 0, words);
+    };
+
+    // ---- deferable creation from registry topology -------------------------
+    const createDeformableRuntime = (record) => {
+      const res = B.createM22Resources({
+        vertexCount: record.vertexCount,
+        tetCount: record.tets.length,
+        surfaceVertexCount: record.surfaceVertexCount,
+        surfaceTriCount: record.surfaceTris.length,
+        planeCount: record.collisionPlanes.length,
+        sphereCount: record.collisionSpheres.length,
+        boxCount: record.collisionBoxes.length,
+      });
+      // Topology: tet indices + tet data + surface triangles + collision shapes.
+      if (record.tets.length) {
+        const ti = new Uint32Array(record.tets.length * 4);
+        const td = new ArrayBuffer(record.tets.length * 56);
+        const dv = new DataView(td);
+        record.tets.forEach((t, i) => {
+          ti.set(t.indices, i * 4);
+          const o = i * 56;
+          for (let k = 0; k < 9; k++) dv.setFloat32(o + k * 4, t.invDm[k], true);
+          dv.setFloat32(o + 36, t.restVolume, true);
+          dv.setFloat32(o + 40, t.stiffness, true);
+          dv.setFloat32(o + 44, t.poisson, true);
+          dv.setFloat32(o + 48, t.damping, true);
+          dv.setUint32(o + 52, (t.flags ?? 0) >>> 0, true);
+        });
+        device.queue.writeBuffer(res.tetIndicesBuffer, 0, ti);
+        device.queue.writeBuffer(res.tetDataBuffer, 0, td);
+      }
+      if (record.surfaceTris.length) {
+        const st = new Uint32Array(record.surfaceTris.length * 3);
+        record.surfaceTris.forEach((t, i) => st.set(t.indices, i * 3));
+        device.queue.writeBuffer(res.surfaceTriIndicesBuffer, 0, st);
+      }
+      if (record.collisionPlanes.length) {
+        const words = new Float32Array(record.collisionPlanes.length * 8);
+        record.collisionPlanes.forEach((p, i) => words.set([...p.normal, p.planeOffset, p.restitution ?? 0, p.friction ?? 0, 0, 0], i * 8));
+        device.queue.writeBuffer(res.collisionPlanesBuffer, 0, words);
+      }
+      if (record.collisionSpheres.length) {
+        const words = new Float32Array(record.collisionSpheres.length * 8);
+        record.collisionSpheres.forEach((s, i) => words.set([...s.center, s.radius, s.restitution ?? 0, s.friction ?? 0, 0, 0], i * 8));
+        device.queue.writeBuffer(res.collisionSpheresBuffer, 0, words);
+      }
+      if (record.collisionBoxes.length) {
+        const words = new Float32Array(record.collisionBoxes.length * 12);
+        record.collisionBoxes.forEach((b, i) => words.set([...b.center, ...b.half, ...b.rot, b.restitution ?? 0, b.friction ?? 0], i * 12));
+        device.queue.writeBuffer(res.collisionBoxesBuffer, 0, words);
+      }
+      return res;
+    };
+
+    // ---- capture ------------------------------------------------------------
+    const captureRaw = async (labels) => {
+      // labels: [{buffer, bytes}] — copy all into staging, one submit, one map.
+      const total = labels.reduce((s, l) => s + l.bytes, 0);
+      const buf = ensureStaging(total);
+      const encoder = device.createCommandEncoder({ label: "physx-web-m24-capture-copy" });
+      let off = 0;
+      for (const l of labels) {
+        encoder.copyBufferToBuffer(l.buffer, 0, buf, off, l.bytes);
+        l.offset = off;
+        off += l.bytes;
+      }
+      device.queue.submit([encoder.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      await buf.mapAsync(mapMode.READ);
+      const base = buf.getMappedRange(0, total);
+      for (const l of labels) l.data = new Uint8Array(base, l.offset, l.bytes).slice();
+      buf.unmap();
+      return labels;
+    };
+
+    const buildCheckpointBytes = async () => {
+      if (dead || lost) throw new Error(`WebGPU device unavailable: ${lost ? lost.message : "scene dead"}`);
+      const started = performance.now();
+      await device.queue.onSubmittedWorkDone();
+      // Registry section.
+      const registryBytes = m24EncodeRegistry(reg);
+      // Raw GPU state sections.
+      const bodyBytes = cfg.maxBodies * 88;
+      const accumBytes = cfg.maxBodies * 24;
+      const particleBytes = m21 ? cfg.particleCapacity * 48 : 0;
+      const copies = [
+        { key: "bodies", buffer: m20.bodiesBuffer, bytes: bodyBytes },
+        { key: "accums", buffer: m20.bodyAccumsBuffer, bytes: accumBytes },
+      ];
+      if (m21) copies.push({ key: "particles", buffer: m21.particleStateBuffer, bytes: particleBytes });
+      for (const d of reg.deformables) {
+        const rt = deformableRuntime.get(d.deformableId);
+        if (rt) {
+          copies.push({ key: `dv${d.deformableId}`, buffer: rt.res.vertexStateBuffer, bytes: d.vertexCount * 36 });
+          copies.push({ key: `ds${d.deformableId}`, buffer: rt.res.surfaceVertexStateBuffer, bytes: d.surfaceVertexCount * 36 });
+        }
+      }
+      await captureRaw(copies);
+      const byKey = new Map(copies.map((c) => [c.key, c.data]));
+      // Solver configuration section: M20Params-compatible 40-byte uniform,
+      // rebuilt from JS values (M20 params buffer is not COPY_SRC).
+      const solver = new ArrayBuffer(40);
+      const su = new Uint32Array(solver), sf = new Float32Array(solver);
+      su[0] = liveBodies(); su[1] = cfg.maxContacts; su[2] = 0; su[3] = cfg.solverIterations;
+      sf[4] = dt; sf[5] = 1 / dt; sf[6] = cfg.biasCoefficient; sf[7] = cfg.bounceThreshold;
+      su[8] = 0; su[9] = 0;
+      // Deformable section: concatenated raw vertex + surface-vertex states.
+      let deformBytes = 0;
+      for (const d of reg.deformables) deformBytes += d.vertexCount * 36 + d.surfaceVertexCount * 36;
+      const deformSection = new Uint8Array(deformBytes);
+      let dp = 0;
+      for (const d of reg.deformables) {
+        const v = byKey.get(`dv${d.deformableId}`), s = byKey.get(`ds${d.deformableId}`);
+        if (v) { deformSection.set(v, dp); dp += v.length; }
+        if (s) { deformSection.set(s, dp); dp += s.length; }
+      }
+      const sections = [];
+      const payloads = [registryBytes, byKey.get("bodies"), byKey.get("accums"),
+        new Uint8Array(solver), byKey.get("particles") ?? new Uint8Array(0), deformSection];
+      let payloadSize = 0;
+      for (const p of payloads) {
+        sections.push({ offset: M24_HEADER_BYTES + payloadSize, size: p.byteLength });
+        payloadSize += p.byteLength;
+      }
+      const bytes = new Uint8Array(M24_HEADER_BYTES + payloadSize);
+      let q = M24_HEADER_BYTES;
+      for (const p of payloads) {
+        bytes.set(p instanceof ArrayBuffer ? new Uint8Array(p) : p, q);
+        q += p.byteLength;
+      }
+      const checksum = m24Crc32(bytes.subarray(M24_HEADER_BYTES));
+      const header = m24BuildHeader({
+        frame, time, timestep: dt, sceneGeneration, configHash,
+        bodyCount: liveBodies(), particleCount: reg.particleParams.filter((p) => p.flags & 1).length,
+        deformableCount: reg.deformables.length, jointCount: reg.joints.length,
+        queryShapeCount: reg.queryShapes.length, maxContacts: cfg.maxContacts,
+        payloadSize, stateChecksum: checksum, sections,
+      });
+      bytes.set(new Uint8Array(header), 0);
+      stats.captureMs = performance.now() - started;
+      return bytes.buffer;
+    };
+
+    // ---- transactional restore ---------------------------------------------
+    const restoreBytes = async (bytes, label = "checkpoint") => {
+      if (dead || lost) throw new Error(`WebGPU device unavailable: ${lost ? lost.message : "scene dead"}`);
+      const started = performance.now();
+      const parsed = m24ParseCheckpoint(bytes, label);
+      m24AssertCompatible(parsed, { configHash, timestep: dt }, label);
+      const c = parsed.counts;
+      if (c.bodyCount > cfg.maxBodies) throw new RangeError(`${label}: bodyCount ${c.bodyCount} exceeds scene capacity ${cfg.maxBodies}`);
+      if (c.jointCount > cfg.maxJoints) throw new RangeError(`${label}: jointCount ${c.jointCount} exceeds scene capacity ${cfg.maxJoints}`);
+      if (c.particleCount > cfg.particleCapacity) throw new RangeError(`${label}: particleCount ${c.particleCount} exceeds scene capacity ${cfg.particleCapacity}`);
+      if (c.deformableCount > cfg.maxDeformables) throw new RangeError(`${label}: deformableCount exceeds capacity`);
+      const newReg = m24DecodeRegistry(m24SectionBuffer(parsed, M24_SECTION.REGISTRY, label), label);
+      // Shadow capture of every writable GPU buffer (non-destructive).
+      const bodyBytes = cfg.maxBodies * 88;
+      const accumBytes = cfg.maxBodies * 24;
+      const particleBytes = m21 ? cfg.particleCapacity * 48 : 0;
+      const shadowCopies = [
+        { key: "bodies", buffer: m20.bodiesBuffer, bytes: bodyBytes },
+        { key: "accums", buffer: m20.bodyAccumsBuffer, bytes: accumBytes },
+      ];
+      if (m21) shadowCopies.push({ key: "particles", buffer: m21.particleStateBuffer, bytes: particleBytes });
+      for (const [, rt] of deformableRuntime) {
+        shadowCopies.push({ key: `dv${rt.desc.deformableId}`, buffer: rt.res.vertexStateBuffer, bytes: rt.desc.vertexCount * 36 });
+        shadowCopies.push({ key: `ds${rt.desc.deformableId}`, buffer: rt.res.surfaceVertexStateBuffer, bytes: rt.desc.surfaceVertexCount * 36 });
+      }
+      await captureRaw(shadowCopies);
+      const shadow = new Map(shadowCopies.map((s) => [s.key, s.data]));
+      const oldReg = reg;
+      const oldFrame = frame, oldTime = time, oldGen = sceneGeneration;
+      const oldRuntime = new Map(deformableRuntime);
+      const oldMaps = { bodyById: new Map(bodyById), jointById: new Map(jointById), queryShapeById: new Map(queryShapeById) };
+      const restoreState = async () => {
+        const back = shadowCopies.map((s) => ({ ...s, data: shadow.get(s.key) }));
+        for (const s of back) device.queue.writeBuffer(s.buffer, 0, s.data);
+        applyReg(oldReg, oldRuntime, oldMaps, oldFrame, oldTime, oldGen);
+      };
+      const applyReg = (sourceReg, runtime, maps, f, t, g) => {
+        reg.bodies = sourceReg.bodies;
+        reg.joints = sourceReg.joints;
+        reg.particleParams = sourceReg.particleParams;
+        reg.planes = sourceReg.planes;
+        reg.deformables = sourceReg.deformables;
+        reg.queryShapes = sourceReg.queryShapes;
+        reg.nextBodyId = sourceReg.nextBodyId;
+        reg.nextJointId = sourceReg.nextJointId;
+        reg.nextParticleId = sourceReg.nextParticleId;
+        bodyById.clear(); for (const b of reg.bodies) bodyById.set(b.id, b);
+        jointById.clear(); for (const j of reg.joints) jointById.set(j.id, j);
+        queryShapeById.clear(); for (const q of reg.queryShapes) queryShapeById.set(q.actorId, q);
+        deformableRuntime.clear(); for (const [k, v] of runtime) deformableRuntime.set(k, v);
+        frame = f; time = t; sceneGeneration = g;
+      };
+      let committed = false;
+      try {
+        // Remove runtime resources for deformables not in the checkpoint.
+        const keep = new Set(newReg.deformables.map((d) => d.deformableId));
+        for (const [id, rt] of deformableRuntime) {
+          if (!keep.has(id)) { B.destroyM22Resources(rt.res); deformableRuntime.delete(id); }
+        }
+        // Create runtime resources for new deformables (no destruction of old yet).
+        for (const d of newReg.deformables) {
+          if (!deformableRuntime.has(d.deformableId)) {
+            deformableRuntime.set(d.deformableId, { res: createDeformableRuntime(d), desc: d });
+          }
+        }
+        // Write raw state sections.
+        const bodies = new Uint8Array(m24SectionBuffer(parsed, M24_SECTION.BODIES, label));
+        const accums = new Uint8Array(m24SectionBuffer(parsed, M24_SECTION.BODY_ACCUMS, label));
+        if (bodies.byteLength !== bodyBytes || accums.byteLength !== accumBytes) {
+          throw new RangeError(`${label}: body/accum section size does not match scene capacity`);
+        }
+        device.queue.writeBuffer(m20.bodiesBuffer, 0, bodies);
+        device.queue.writeBuffer(m20.bodyAccumsBuffer, 0, accums);
+        const solver = new Uint8Array(m24SectionBuffer(parsed, M24_SECTION.SOLVER_CONFIG, label));
+        if (solver.byteLength === 40) device.queue.writeBuffer(m20.paramsBuffer, 0, solver);
+        if (m21) {
+          const particles = new Uint8Array(m24SectionBuffer(parsed, M24_SECTION.PARTICLES, label));
+          if (particles.byteLength !== particleBytes) throw new RangeError(`${label}: particle section size mismatch`);
+          device.queue.writeBuffer(m21.particleStateBuffer, 0, particles);
+        }
+        const defBytes = m24SectionBuffer(parsed, M24_SECTION.DEFORMABLES, label);
+        let p = 0;
+        for (const d of newReg.deformables) {
+          const rt = deformableRuntime.get(d.deformableId);
+          const vb = d.vertexCount * 36, sb = d.surfaceVertexCount * 36;
+          device.queue.writeBuffer(rt.res.vertexStateBuffer, 0, defBytes.slice(p, p + vb)); p += vb;
+          device.queue.writeBuffer(rt.res.surfaceVertexStateBuffer, 0, defBytes.slice(p, p + sb)); p += sb;
+        }
+        // Commit new registry state.
+        applyReg(newReg, new Map(deformableRuntime),
+          { bodyById, jointById, queryShapeById }, parsed.frame, parsed.time, parsed.sceneGeneration + 1);
+        // Rebuild derived GPU state (params, shapes, joints, records, particles, planes, queries).
+        writeM24Params(); rebuildShapes(); rebuildJoints(); rebuildParticleParams(); rebuildPlanes(); rebuildM23();
+        writeRecords([]);
+        await device.queue.onSubmittedWorkDone();
+        committed = true;
+        stats.restores++;
+        stats.bytesRestored += bytes.byteLength;
+        stats.restoreMs = performance.now() - started;
+        return {
+          restored: true, frame, time, sceneGeneration,
+          bodyCount: liveBodies(), jointCount: reg.joints.length,
+          particleCount: reg.particleParams.filter((x) => x.flags & 1).length,
+          deformableCount: reg.deformables.length,
+        };
+      } catch (error) {
+        if (!committed) {
+          try {
+            await restoreState();
+            rebuildShapes(); rebuildJoints(); rebuildParticleParams(); rebuildPlanes(); rebuildM23(); writeM24Params();
+            await device.queue.onSubmittedWorkDone();
+          } catch (restoreError) {
+            dead = true;
+          }
+        }
+        throw error;
+      }
+    };
+
+    // ---- one deterministic simulation step (single-flight via enqueue) -----
+    const stepLocked = async (inputs) => {
+      if (dead || lost) throw new Error(`WebGPU device unavailable (${lost ? lost.message : "scene dead"})`);
+      // Validate + pack inputs (separate from checkpoint state).
+      if (!Array.isArray(inputs)) throw new TypeError("simulate inputs must be an array");
+      const records = [];
+      for (const inp of inputs) {
+        if (!inp || typeof inp !== "object") throw new TypeError("each input must be an object");
+        const h = inp.body;
+        const body = h && bodyById.get(h.id);
+        if (!body || body.generation !== h.generation) throw new RangeError("input references unknown or stale body");
+        const lin = inp.impulse ?? inp.force ?? [0, 0, 0];
+        const ang = inp.angularImpulse ?? inp.torque ?? [0, 0, 0];
+        if (!Array.isArray(lin) || lin.length !== 3 || !lin.every(Number.isFinite)) throw new RangeError("input linear vector must be 3 finite numbers");
+        if (!Array.isArray(ang) || ang.length !== 3 || !ang.every(Number.isFinite)) throw new RangeError("input angular vector must be 3 finite numbers");
+        if (records.length >= cfg.maxRecords) throw new RangeError("M24 input record capacity exceeded");
+        records.push({ op: inp.impulse || inp.angularImpulse ? 0 : 1, body: body.slot,
+          lin: lin.map(Math.fround), ang: ang.map(Math.fround) });
+      }
+      const recordCount = writeRecords(records);
+      writeM24Params(recordCount);
+      rebuildShapes();
+      rebuildJoints();
+      await B.writeM20Params(m20, {
+        bodyCount: liveBodies(), constraintCount: cfg.maxContacts, iteration: 0,
+        maxIterations: cfg.solverIterations, dt, invDt: 1 / dt,
+        biasCoefficient: cfg.biasCoefficient, bounceThreshold: cfg.bounceThreshold,
+      });
+      const rb = { 0: m20.bodiesBuffer, 1: m20.bodyAccumsBuffer, 2: m20.contactBodyMapBuffer,
+        3: m24Contacts, 4: m24Counters, 5: m24Shapes,
+        6: m24Joints, 7: m24Records, 8: m24Params, 9: m20.constraintsBuffer };
+      if (cfg.contactMode === "spheres") {
+        await m24RunPipeline("m24ClearContactState", Math.ceil(cfg.maxContacts / 64), rb);
+        await m24RunPipeline("m24ContactGen", [Math.ceil(cfg.maxBodies / 8), Math.ceil(cfg.maxBodies / 8)], rb);
+      }
+      await m24RunPipeline("m24ApplyGravity", Math.ceil(Math.max(1, liveBodies()) / 64), rb);
+      if (recordCount > 0) await m24RunPipeline("m24ApplyRecords", Math.ceil(recordCount / 64), rb);
+      if (cfg.contactMode === "spheres") {
+        await B.m20ConstraintPrep({ resources: m20, contactsBuffer: m24Contacts,
+          contactBodyMapBuffer: m20.contactBodyMapBuffer, constraintCount: cfg.maxContacts });
+      }
+      for (let it = 0; it < cfg.solverIterations; it++) {
+        await B.m20ClearAccums({ resources: m20 });
+        if (reg.joints.length) await m24RunPipeline("m24SolveJoints", Math.ceil(reg.joints.length / 64), rb);
+        if (cfg.contactMode === "spheres") await B.m20IterativeSolver({ resources: m20 });
+        await B.m20ApplyAccums({ resources: m20 });
+      }
+      await B.m20BodyIntegration({ resources: m20, dt });
+      if (m21 && reg.particleParams.some((p) => p.flags & 1)) {
+        await B.runM21Step(m21, {
+          dt, gravity: cfg.gravity, contactDistance: cfg.particleContactDistance,
+          damping: cfg.particleDamping, cellSize: cfg.cellSize, iterations: cfg.solverIterations,
+        });
+      }
+      for (const [, rt] of deformableRuntime) {
+        await B.runM22Step(rt.res, { dt, gravity: rt.desc.gravity, damping: rt.desc.damping,
+          contactDistance: rt.desc.contactDistance, steps: 1 });
+      }
+      await device.queue.onSubmittedWorkDone();
+      frame++;
+      time = frame * dt;
+      stats.resimSteps++;
+    };
+
+    // ---- query pose synchronisation (only on explicit queries) -------------
+    const syncQueryPoses = async () => {
+      if (!reg.queryShapes.length) return;
+      const poseBytes = liveBodies() * 88;
+      const buf = ensureStaging(poseBytes);
+      const encoder = device.createCommandEncoder({ label: "physx-web-m24-query-sync" });
+      encoder.copyBufferToBuffer(m20.bodiesBuffer, 0, buf, 0, poseBytes);
+      device.queue.submit([encoder.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      await buf.mapAsync(mapMode.READ);
+      const data = new Float32Array(buf.getMappedRange(0, poseBytes).slice(0));
+      buf.unmap();
+      reg.queryShapes.forEach((q) => {
+        const b = bodyById.get(q.bodyId);
+        if (b && b.slot < liveBodies()) {
+          const o = b.slot * 22;
+          q.position = [data[o], data[o + 1], data[o + 2]];
+          q.rotation = [data[o + 3], data[o + 4], data[o + 5], data[o + 6]];
+        }
+      });
+      rebuildM23();
+    };
+
+    // ---- ring buffer --------------------------------------------------------
+    const ring = {
+      entries: [],
+      usedBytes() { return ring.entries.reduce((s, e) => s + e.cp.bytes.byteLength, 0); },
+      save(cp) {
+        ring.entries.push({ frame: cp.frame, cp });
+        ring.entries.sort((a, b) => a.frame - b.frame);
+        while (ring.usedBytes() > memoryBudget || ring.entries.length > 8) {
+          const oldest = ring.entries.shift();
+          if (oldest) { stats.ringEvictions++; if (!oldest.cp.released) releaseCheckpoint(oldest.cp); }
+        }
+        return cp;
+      },
+      restore(frame) {
+        let best = null;
+        for (const e of ring.entries) if (e.frame <= frame && (!best || e.frame > best.frame)) best = e;
+        if (!best) return null;
+        return best.cp;
+      },
+      findNearestCheckpoint(frame) { return ring.restore(frame); },
+      evictOldest() {
+        const e = ring.entries.shift();
+        if (e && !e.cp.released) releaseCheckpoint(e.cp);
+        return e ? e.frame : null;
+      },
+      getMemoryUsage() { return { bytes: ring.usedBytes(), count: ring.entries.length, budget: memoryBudget }; },
+      clear() { for (const e of ring.entries) if (!e.cp.released) releaseCheckpoint(e.cp); ring.entries.length = 0; },
+    };
+
+    const releaseCheckpoint = (cp) => {
+      assertCheckpoint(cp);
+      if (!cp.released) { cp.released = true; stats.bytesReleased += cp.bytes.byteLength; }
+      return { released: true, frame: cp.frame };
+    };
+    const assertCheckpoint = (cp) => {
+      if (!cp || cp.__m24Checkpoint !== true || cp.owner !== scene) {
+        throw new Error("checkpoint handle is foreign, released or not created by this scene");
+      }
+    };
+    const assertAlive = () => {
+      if (!alive || dead) throw new Error("M24 scene has been destroyed or lost");
+    };
+
+    // ---- the scene API ------------------------------------------------------
+    const scene = {
+      __m24Scene: true,
+      id: (m24Scenes.size + 1),
+      get frame() { return frame; },
+      get time() { return time; },
+      get timestep() { return dt; },
+      get sceneGeneration() { return sceneGeneration; },
+      get alive() { return alive; },
+      get dead() { return dead; },
+      get configHash() { return configHash; },
+      get options() { return cfg; },
+      get gpuDevice() { return device; },
+      get deviceInfo() { return { vendor: summary.vendor, architecture: summary.architecture,
+        device: summary.device, description: summary.description }; },
+      get m23Scene() { return m23Scene; },
+
+      async simulate(dtOverride, inputs = []) {
+        assertAlive();
+        const step = dtOverride === undefined ? dt : Number(dtOverride);
+        if (!Number.isFinite(step) || Math.fround(step) !== Math.fround(dt)) {
+          throw new RangeError(`M24 timestep is fixed at ${dt}; refusing to simulate with ${dtOverride}`);
+        }
+        return submit(async () => { await stepLocked(inputs); return { frame, time }; });
+      },
+
+      async createCheckpoint() {
+        assertAlive();
+        return submit(async () => {
+          const bytes = await buildCheckpointBytes();
+          const parsed = m24ParseCheckpoint(bytes);
+          const cp = { __m24Checkpoint: true, bytes, frame: parsed.frame,
+            time: parsed.time, released: false, owner: scene };
+          stats.captures++;
+          stats.bytesCaptured += bytes.byteLength;
+          ring.save(cp);
+          checkpoints.push(cp);
+          stats.peakMemoryBytes = Math.max(stats.peakMemoryBytes, ring.usedBytes());
+          return cp;
+        });
+      },
+
+      async restoreCheckpoint(cp) {
+        assertAlive();
+        assertCheckpoint(cp);
+        if (cp.released) throw new Error("checkpoint has been released");
+        return submit(async () => {
+          try { return await restoreBytes(cp.bytes); }
+          catch (e) { stats.invalidRejections++; throw e; }
+        });
+      },
+
+      releaseCheckpoint(cp) { assertAlive(); const r = releaseCheckpoint(cp);
+        const i = checkpoints.indexOf(cp); if (i >= 0) checkpoints.splice(i, 1);
+        for (const e of ring.entries) if (e.cp === cp) { ring.entries.splice(ring.entries.indexOf(e), 1); break; }
+        return r; },
+
+      async rollbackToFrame(targetFrame) {
+        assertAlive();
+        if (!Number.isInteger(targetFrame) || targetFrame < 0) throw new RangeError("targetFrame must be a non-negative integer");
+        let cp = null;
+        for (const c of checkpoints) if (!c.released && c.frame <= targetFrame && (!cp || c.frame > cp.frame)) cp = c;
+        if (!cp) cp = ring.findNearestCheckpoint(targetFrame);
+        if (!cp) throw new RangeError(`no checkpoint available at or before frame ${targetFrame}`);
+        const result = await this.restoreCheckpoint(cp);
+        const steps = targetFrame - cp.frame;
+        for (let i = 0; i < steps; i++) await this.simulate();
+        return { checkpointFrame: cp.frame, targetFrame, steps, ...result };
+      },
+
+      forkCheckpoint(cp) {
+        assertAlive();
+        assertCheckpoint(cp);
+        if (cp.released) throw new Error("checkpoint has been released");
+        const parsed = m24ParseCheckpoint(cp.bytes);
+        m24AssertCompatible(parsed, { configHash, timestep: dt });
+        return {
+          formatVersion: parsed.formatVersion, backendIdentifier: parsed.backendIdentifier,
+          frame: parsed.frame, time: parsed.time, timestep: parsed.timestep,
+          configHash: parsed.configHash, counts: parsed.counts, sceneGeneration: parsed.sceneGeneration,
+          byteLength: cp.bytes.byteLength,
+          bytes: cp.bytes.slice(0),
+        };
+      },
+
+      getCheckpointStats() {
+        return { ...stats, liveCheckpoints: checkpoints.length, ring: ring.getMemoryUsage(),
+          memoryBudget, bytesInUse: ring.usedBytes(), maxDeformables: cfg.maxDeformables };
+      },
+      setCheckpointMemoryBudget(bytes) {
+        if (!Number.isInteger(bytes) || bytes < 0) throw new RangeError("memory budget must be non-negative integer");
+        memoryBudget = bytes;
+        while (ring.usedBytes() > memoryBudget || ring.entries.length > 8) {
+          const e = ring.entries.shift();
+          if (e && !e.cp.released) releaseCheckpoint(e.cp);
+        }
+        return { memoryBudget };
+      },
+      get ringBuffer() { return ring; },
+
+      // ---- object lifecycle API --------------------------------------------
+      async createBody(desc = {}) {
+        assertAlive();
+        if (liveBodies() >= cfg.maxBodies) throw new RangeError("M24 body capacity exceeded");
+        const pos = desc.position ?? [0, 0, 0];
+        const rot = desc.rotation ?? [0, 0, 0, 1];
+        const linVel = desc.linearVelocity ?? [0, 0, 0];
+        const angVel = desc.angularVelocity ?? [0, 0, 0];
+        for (const v of [pos, rot, linVel, angVel]) if (!v.every(Number.isFinite)) throw new RangeError("body state must be finite");
+        const mass = desc.mass ?? 1;
+        if (!Number.isFinite(mass) || mass < 0) throw new RangeError("mass must be finite and >= 0");
+        const inertia = desc.inertia ?? [1, 1, 1];
+        if (!Array.isArray(inertia) || inertia.length !== 3 || !inertia.every((x) => Number.isFinite(x) && x >= 0)) throw new RangeError("invalid inertia");
+        const kindName = desc.shape?.type ?? "sphere";
+        const shapeKind = kindName === "sphere" ? 1 : kindName === "plane" ? 2 : 1;
+        const radius = desc.shape?.radius ?? 1;
+        const shapeNormal = (desc.shape?.normal ?? [0, 1, 0]).slice(0, 3);
+        const shapeOffset = (desc.shape?.offset ?? [0, 0, 0]).slice(0, 3);
+        const kinematic = desc.kinematic === true;
+        const staticBody = kinematic || mass === 0 || desc.static === true;
+        const invMass = staticBody ? 0 : 1 / mass;
+        const invI = inertia.map((x) => (x > 0 && !staticBody ? 1 / x : 0));
+        const row = { id: reg.nextBodyId++, generation: 1, slot: reg.bodies.length,
+          gpuFlags: kinematic ? 2 : staticBody ? 1 : 0, shapeKind, shapeRadius: radius,
+          shapeNormal, shapeOffset, stateFlags: kinematic ? 2 : 0,
+          mass, inertia, staticFriction: desc.staticFriction ?? 0.6,
+          dynamicFriction: desc.dynamicFriction ?? 0.5, restitution: desc.restitution ?? 0,
+          _initial: { pos, rot, linVel, angVel, invMass, invI } };
+        const gpu = {
+          posX: pos[0], posY: pos[1], posZ: pos[2], rotX: rot[0], rotY: rot[1], rotZ: rot[2], rotW: rot[3],
+          linVelX: linVel[0], linVelY: linVel[1], linVelZ: linVel[2],
+          angVelX: angVel[0], angVelY: angVel[1], angVelZ: angVel[2],
+          invMass, invInertiaXX: invI[0], invInertiaYY: invI[1], invInertiaZZ: invI[2],
+          staticFriction: row.staticFriction, dynamicFriction: row.dynamicFriction,
+          restitution: row.restitution, flags: row.gpuFlags,
+        };
+        return submit(async () => {
+          // Upload just this row at the correct slot.
+          const buf = new ArrayBuffer(88);
+          const f = new Float32Array(buf), u = new Uint32Array(buf);
+          const v = [gpu.posX,gpu.posY,gpu.posZ,gpu.rotX,gpu.rotY,gpu.rotZ,gpu.rotW,
+            gpu.linVelX,gpu.linVelY,gpu.linVelZ,gpu.angVelX,gpu.angVelY,gpu.angVelZ,
+            gpu.invMass,gpu.invInertiaXX,gpu.invInertiaYY,gpu.invInertiaZZ,
+            gpu.staticFriction,gpu.dynamicFriction,gpu.restitution];
+          for (let i = 0; i < v.length; i++) f[i] = Math.fround(v[i]);
+          u[20] = gpu.flags; u[21] = 0;
+          device.queue.writeBuffer(m20.bodiesBuffer, row.slot * 88, buf);
+          reg.bodies.push(row); bodyById.set(row.id, row);
+          rebuildShapes(); writeM24Params();
+          return { id: row.id, generation: row.generation };
+        });
+      },
+
+      async destroyBody(handle) {
+        assertAlive();
+        const row = handle && bodyById.get(handle.id);
+        if (!row || row.generation !== handle.generation) throw new RangeError("stale or foreign body handle");
+        return submit(async () => {
+          const slot = row.slot, last = reg.bodies.length - 1;
+          // Swap-with-last to keep slots dense.
+          const shadow = new Uint8Array(88);
+          const stagingBuf = ensureStaging(88);
+          const enc = device.createCommandEncoder({ label: "physx-web-m24-destroy-body" });
+          enc.copyBufferToBuffer(m20.bodiesBuffer, last * 88, stagingBuf, 0, 88);
+          device.queue.submit([enc.finish()]);
+          await device.queue.onSubmittedWorkDone();
+          await stagingBuf.mapAsync(mapMode.READ);
+          shadow.set(new Uint8Array(stagingBuf.getMappedRange(0, 88)));
+          stagingBuf.unmap();
+          device.queue.writeBuffer(m20.bodiesBuffer, slot * 88, shadow);
+          // Rewrite registry row that moved into this slot.
+          const moved = reg.bodies[last];
+          if (moved !== row) {
+            moved.slot = slot;
+            reg.bodies[slot] = moved;
+          }
+          reg.bodies.pop();
+          bodyById.delete(row.id);
+          // Remove joints bound to this body.
+          reg.joints = reg.joints.filter((j) => j.bodyA_id !== row.id && j.bodyB_id !== row.id);
+          for (const j of reg.joints) jointById.set(j.id, j);
+          // Remove query shapes bound to this body.
+          reg.queryShapes = reg.queryShapes.filter((q) => q.bodyId !== row.id);
+          for (const q of reg.queryShapes) queryShapeById.set(q.actorId, q);
+          rebuildShapes(); rebuildJoints(); rebuildM23(); writeM24Params();
+          return { destroyed: true, id: row.id };
+        });
+      },
+
+      sleepBody(handle) {
+        assertAlive();
+        const row = handle && bodyById.get(handle.id);
+        if (!row || row.generation !== handle.generation) throw new RangeError("stale body handle");
+        // Zero linVel, angVel, invMass, invInertia (bytes 28..68) on GPU.
+        device.queue.writeBuffer(m20.bodiesBuffer, row.slot * 88 + 28, new Uint32Array(10));
+        row.stateFlags |= 1;
+        return { sleeping: true };
+      },
+      wakeBody(handle) {
+        assertAlive();
+        const row = handle && bodyById.get(handle.id);
+        if (!row || row.generation !== handle.generation) throw new RangeError("stale body handle");
+        const initial = row._initial;
+        const buf = new ArrayBuffer(40);
+        const f = new Float32Array(buf);
+        f[6] = initial ? initial.invMass : (row.mass > 0 ? 1 / row.mass : 0);
+        const invI = initial ? initial.invI : row.inertia.map((x) => (x > 0 ? 1 / x : 0));
+        f[7] = invI[0]; f[8] = invI[1]; f[9] = invI[2];
+        device.queue.writeBuffer(m20.bodiesBuffer, row.slot * 88 + 52, buf, 24, 16);
+        row.stateFlags &= ~1;
+        return { sleeping: false };
+      },
+      setKinematic(handle, enabled) {
+        assertAlive();
+        const row = handle && bodyById.get(handle.id);
+        if (!row || row.generation !== handle.generation) throw new RangeError("stale body handle");
+        row.gpuFlags = enabled ? 2 : (row.mass === 0 ? 1 : 0);
+        if (enabled) { row.stateFlags |= 2; device.queue.writeBuffer(m20.bodiesBuffer, row.slot * 88 + 28, new Uint32Array(10)); }
+        else row.stateFlags &= ~2;
+        const flagsBuf = new Uint32Array([row.gpuFlags, 0]);
+        device.queue.writeBuffer(m20.bodiesBuffer, row.slot * 88 + 80, flagsBuf);
+        rebuildShapes();
+        return { kinematic: !!enabled };
+      },
+
+      createJoint(desc = {}) {
+        assertAlive();
+        if (reg.joints.length >= cfg.maxJoints) throw new RangeError("M24 joint capacity exceeded");
+        const a = desc.bodyA && bodyById.get(desc.bodyA.id);
+        const b = desc.bodyB && bodyById.get(desc.bodyB.id);
+        if (!a || !b) throw new RangeError("joint bodies must be live body handles");
+        const localA = desc.localA ?? [0, 0, 0], localB = desc.localB ?? [0, 0, 0];
+        const restLength = desc.restLength ?? 1;
+        const beta = desc.beta ?? 0.2;
+        if (![...localA, ...localB, restLength, beta].every(Number.isFinite)) throw new RangeError("joint parameters must be finite");
+        const row = { id: reg.nextJointId++, generation: 1, bodyA_id: a.id, bodyB_id: b.id,
+          localA, localB, restLength, beta };
+        reg.joints.push(row); jointById.set(row.id, row);
+        rebuildJoints(); writeM24Params();
+        return { id: row.id, generation: row.generation };
+      },
+      destroyJoint(handle) {
+        assertAlive();
+        const j = handle && jointById.get(handle.id);
+        if (!j || j.generation !== handle.generation) throw new RangeError("stale joint handle");
+        reg.joints = reg.joints.filter((x) => x !== j);
+        jointById.delete(j.id);
+        rebuildJoints(); writeM24Params();
+        return { destroyed: true };
+      },
+
+      spawnParticles(descs = []) {
+        assertAlive();
+        if (!m21) throw new Error("M24 scene has no particle subsystem (particleCapacity is 0)");
+        if (!Array.isArray(descs)) throw new TypeError("spawnParticles expects an array");
+        const handles = [];
+        const initial = [];
+        for (const d of descs) {
+          const slot = reg.particleParams.findIndex((p) => !(p.flags & 1));
+          if (slot < 0) throw new RangeError("M24 particle capacity exceeded");
+          const pos = d.position ?? [0, 0, 0], vel = d.velocity ?? [0, 0, 0];
+          if (![...pos, ...vel].every(Number.isFinite)) throw new RangeError("particle state must be finite");
+          const invMass = d.invMass ?? 1, radius = d.radius ?? 0.1;
+          if (!Number.isFinite(invMass) || !Number.isFinite(radius) || radius <= 0) throw new RangeError("invalid particle params");
+          const pid = reg.nextParticleId++;
+          const p = { invMass, radius, restitution: d.restitution ?? 0, friction: d.friction ?? 0,
+            phase: d.phase ?? 0, flags: 1, particleId: pid };
+          reg.particleParams[slot] = p;
+          handles.push({ id: pid, generation: 1, slot, particle: true });
+          initial.push({ slot, pos, vel });
+        }
+        rebuildParticleParams();
+        for (const it of initial) {
+          const buf = new Float32Array(12);
+          buf.set([...it.pos, 0, ...it.pos, 0, ...it.vel, 0]);
+          device.queue.writeBuffer(m21.particleStateBuffer, it.slot * 48, buf);
+        }
+        return handles;
+      },
+      despawnParticles(handles = []) {
+        assertAlive();
+        if (!m21) return { despawned: 0 };
+        let n = 0;
+        for (const h of handles) {
+          const p = reg.particleParams[h.slot];
+          if (p && (p.flags & 1) && p.particleId === h.id) {
+            p.flags &= ~1; p.invMass = 0; n++;
+          }
+        }
+        rebuildParticleParams();
+        return { despawned: n };
+      },
+
+      addDeformable(desc = {}) {
+        assertAlive();
+        if (reg.deformables.length >= cfg.maxDeformables) throw new RangeError("M24 deformable capacity exceeded");
+        const tets = desc.tets ?? [], surfaceTris = desc.surfaceTris ?? [];
+        const surfaceVertexCount = desc.surfaceVertexCount ?? desc.surfaceVertices?.length ?? 0;
+        const record = {
+          deformableId: nextDeformableId++, vertexCount: (desc.vertices ?? []).length, surfaceVertexCount,
+          gravity: desc.gravity ?? [0, -9.81, 0], damping: desc.damping ?? 0.99,
+          contactDistance: desc.contactDistance ?? 0.02, tets, surfaceTris,
+          collisionPlanes: desc.collisionPlanes ?? [], collisionSpheres: desc.collisionSpheres ?? [],
+          collisionBoxes: desc.collisionBoxes ?? [],
+        };
+        const res = createDeformableRuntime(record);
+        if (desc.vertices?.length) {
+          const vs = new ArrayBuffer(record.vertexCount * 36);
+          const dv = new DataView(vs);
+          desc.vertices.forEach((v, i) => {
+            const o = i * 36;
+            dv.setFloat32(o, v.pos[0], true); dv.setFloat32(o + 4, v.pos[1], true); dv.setFloat32(o + 8, v.pos[2], true);
+            dv.setFloat32(o + 12, v.vel[0], true); dv.setFloat32(o + 16, v.vel[1], true); dv.setFloat32(o + 20, v.vel[2], true);
+            dv.setFloat32(o + 24, v.invMass ?? 1, true); dv.setUint32(o + 28, (v.flags ?? 1) >>> 0, true);
+          });
+          device.queue.writeBuffer(res.vertexStateBuffer, 0, vs);
+        }
+        if (desc.surfaceVertices?.length) {
+          const vs = new ArrayBuffer(surfaceVertexCount * 36);
+          const dv = new DataView(vs);
+          desc.surfaceVertices.forEach((v, i) => {
+            const o = i * 36;
+            dv.setFloat32(o, v.pos[0], true); dv.setFloat32(o + 4, v.pos[1], true); dv.setFloat32(o + 8, v.pos[2], true);
+            dv.setFloat32(o + 12, v.vel[0], true); dv.setFloat32(o + 16, v.vel[1], true); dv.setFloat32(o + 20, v.vel[2], true);
+            dv.setFloat32(o + 24, v.invMass ?? 1, true); dv.setUint32(o + 28, (v.flags ?? 1) >>> 0, true);
+          });
+          device.queue.writeBuffer(res.surfaceVertexStateBuffer, 0, vs);
+        }
+        reg.deformables.push(record);
+        deformableRuntime.set(record.deformableId, { res, desc: record });
+        return { id: record.deformableId };
+      },
+      removeDeformable(handle) {
+        assertAlive();
+        const id = handle?.id;
+        const idx = reg.deformables.findIndex((d) => d.deformableId === id);
+        if (idx < 0) throw new RangeError("unknown deformable handle");
+        const rt = deformableRuntime.get(id);
+        if (rt) B.destroyM22Resources(rt.res);
+        deformableRuntime.delete(id);
+        reg.deformables.splice(idx, 1);
+        return { removed: true };
+      },
+      setPlanes(planes = []) {
+        assertAlive();
+        if (!Array.isArray(planes) || planes.length > cfg.maxPlanes) throw new RangeError("invalid planes array");
+        reg.planes = planes.map((p) => [...p.slice(0, 6)]);
+        rebuildPlanes();
+        return { planes: reg.planes.length };
+      },
+
+      attachQueryShape(desc = {}) {
+        assertAlive();
+        const geomType = desc.geomType ?? (desc.type === "sphere" ? 1 : desc.type === "capsule" ? 2 : desc.type === "box" ? 3 : 4);
+        const body = desc.body ? bodyById.get(desc.body.id) : null;
+        const geom = desc.geom ?? (desc.type === "sphere" ? [desc.radius, 0, 0, 0]
+          : desc.type === "capsule" ? [desc.radius, desc.halfHeight, 0, 0]
+          : [desc.halfExtents?.[0] ?? 1, desc.halfExtents?.[1] ?? 1, desc.halfExtents?.[2] ?? 1, 0]);
+        const row = { geomType, bodyId: body ? body.id : 0,
+          position: desc.position ?? (body ? [0, 0, 0] : [0, 0, 0]),
+          rotation: desc.rotation ?? [0, 0, 0, 1], geom,
+          actorType: body ? M23_ACTOR_DYNAMIC : (desc.actorType ?? M23_ACTOR_STATIC),
+          actorId: nextQueryShapeId++, flags: (desc.queryEnabled !== false ? M23_SNAPSHOT_QUERY : 0)
+            | (body ? M23_SNAPSHOT_DYNAMIC : 0) | (geomType !== 4 ? M23_SNAPSHOT_GEOMETRY_SUPPORTED : 0),
+          queryFilter: desc.queryFilter ?? [1, 1, 1, 1] };
+        reg.queryShapes.push(row);
+        queryShapeById.set(row.actorId, row);
+        rebuildM23();
+        return { id: row.actorId };
+      },
+      removeQueryShape(handle) {
+        assertAlive();
+        const q = handle && queryShapeById.get(handle.id);
+        if (!q) throw new RangeError("unknown query shape handle");
+        reg.queryShapes = reg.queryShapes.filter((x) => x !== q);
+        queryShapeById.delete(q.actorId);
+        rebuildM23();
+        return { removed: true };
+      },
+
+      // ---- CPU-visible state for verification (never used by the solver) ---
+      async getState() {
+        assertAlive();
+        const bodies = await B.readM20BodyState(m20);
+        let particles = [];
+        if (m21 && reg.particleParams.some((p) => p.flags & 1)) particles = await B.readM21ParticleState(m21);
+        let deformables = [];
+        for (const d of reg.deformables) {
+          const rt = deformableRuntime.get(d.deformableId);
+          if (!rt) continue;
+          const bytes = d.vertexCount * 36;
+          const buf = ensureStaging(bytes);
+          const enc = device.createCommandEncoder({ label: "physx-web-m24-read-deformable" });
+          enc.copyBufferToBuffer(rt.res.vertexStateBuffer, 0, buf, 0, bytes);
+          device.queue.submit([enc.finish()]);
+          await device.queue.onSubmittedWorkDone();
+          await buf.mapAsync(mapMode.READ);
+          const f = new Float32Array(buf.getMappedRange(0, bytes).slice(0));
+          buf.unmap();
+          const vertices = [];
+          for (let i = 0; i < d.vertexCount; i++) {
+            const o = i * 9;
+            vertices.push({ pos: [f[o], f[o + 1], f[o + 2]], vel: [f[o + 3], f[o + 4], f[o + 5]] });
+          }
+          deformables.push({ id: d.deformableId, vertices });
+        }
+        return { frame, time, sceneGeneration, timestep: dt,
+          bodies: bodies.slice(0, liveBodies()), particles,
+          joints: reg.joints.length, deformables,
+          queryShapes: reg.queryShapes.length };
+      },
+
+      // ---- M23 scene-query wrappers (pose-synchronised) --------------------
+      async raycast(descriptor) { assertAlive(); await syncQueryPoses(); return B.raycast(m23Scene, descriptor); },
+      async raycastBatch(descriptors) { assertAlive(); await syncQueryPoses(); return B.raycastBatch(m23Scene, descriptors); },
+      async sweep(descriptor) { assertAlive(); await syncQueryPoses(); return B.sweep(m23Scene, descriptor); },
+      async sweepBatch(descriptors) { assertAlive(); await syncQueryPoses(); return B.sweepBatch(m23Scene, descriptors); },
+      async overlap(descriptor) { assertAlive(); await syncQueryPoses(); return B.overlap(m23Scene, descriptor); },
+      async overlapBatch(descriptors) { assertAlive(); await syncQueryPoses(); return B.overlapBatch(m23Scene, descriptors); },
+
+      destroy() {
+        if (!alive) return { destroyed: true };
+        alive = false;
+        for (const e of ring.entries) if (!e.cp.released) e.cp.released = true;
+        for (const [, rt] of deformableRuntime) { try { B.destroyM22Resources(rt.res); } catch { /* best effort */ } }
+        deformableRuntime.clear();
+        try { B.destroyM20Resources(m20); } catch { /* best effort */ }
+        if (m21) { for (const k of Object.keys(m21)) if (m21[k] && typeof m21[k].destroy === "function") { try { m21[k].destroy(); } catch { /* best effort */ } } }
+        try { B.destroyM23Scene(m23Scene); } catch { /* best effort */ }
+        for (const buf of [m24Contacts, m24Counters, m24Shapes, m24Joints, m24Records, m24Params, staging]) {
+          if (buf) { try { buf.destroy(); } catch { /* best effort */ } }
+        }
+        m24Scenes.delete(scene);
+        return { destroyed: true, id: scene.id, frame };
+      },
+    };
+
+    // Initial GPU state: zero accum/contacts/counters, rebuild derived buffers.
+    device.queue.writeBuffer(m20.bodyAccumsBuffer, 0, new Uint8Array(accumBytesLocal()));
+    function accumBytesLocal() { return Math.max(24, cfg.maxBodies * 24); }
+    device.queue.writeBuffer(m24Contacts, 0, new Uint8Array(Math.max(40, cfg.maxContacts * 40)));
+    device.queue.writeBuffer(m24Counters, 0, new Uint32Array(2));
+    rebuildShapes(); rebuildJoints(); rebuildParticleParams(); rebuildPlanes(); rebuildM23(); writeM24Params();
+    writeRecords([]);
+    await device.queue.onSubmittedWorkDone();
+    m24Scenes.add(scene);
+    return scene;
+  }
+
   return {
     backend: "webgpu",
     available: true,
     physicsFeatures: ["aabb-broadphase", "px-default-simulation-filter-exact-probe", "sphere-sphere-penetration-probe",
       "sphere-sphere-contact-point-probe", "sphere-capsule-contact-point-probe", "sphere-box-contact-point-probe",
-      "sphere-box-penetration-probe", "box-box-penetration-probe", "sphere-capsule-penetration-probe", "capsule-capsule-penetration-probe"],
+      "sphere-box-penetration-probe", "box-box-penetration-probe", "sphere-capsule-penetration-probe", "capsule-capsule-penetration-probe",
+      "checkpoint-rollback", "versioned-binary-checkpoints", "gpu-state-snapshot-restore"],
     supportsWebgpuBroadphase: true,
     supportsWebgpuSceneQueries: true,
+    supportsWebgpuRollback: true,
     supportsWebgpuSphereSpherePenetrationProbe: true,
     supportsWebgpuDefaultSimulationFilterProbe: true,
     supportsWebgpuFilteredPrimitivePenetrationProbe: true,
@@ -6519,6 +8460,10 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     gpuDevice: device,
     adapter: summary,
     get lost() { return lost; },
+    /** M24: create a full rollback-capable physics scene bound to this device. */
+    createPhysicsScene(options = {}) { return m24CreateScene(this, options); },
+    /** M24: number of live rollback scenes currently owned by this backend. */
+    get physicsSceneCount() { return m24Scenes.size; },
     async probeValidationErrorScope() {
       device.pushErrorScope("validation");
       device.createBuffer({
@@ -9191,6 +11136,10 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     },
 
     async destroy() {
+      // Free every live M24 rollback scene first so no buffer leaks past device loss.
+      for (const scene of [...m24Scenes]) {
+        try { scene.destroy(); } catch { /* best effort */ }
+      }
       // Free every live M23 scene first so no buffer leaks past device loss.
       for (const scene of [...m23Scenes]) {
         try { this.destroyM23Scene(scene); } catch { /* best effort */ }
