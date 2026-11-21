@@ -203,7 +203,18 @@ unchanged (moved verbatim into the `else` branch). No High/Medium/Low findings.
   `M22_VERIFICATION_REPORT.md`, `examples/webgpu-m19-stage-b/`,
   `examples/webgpu-m19-stage-c/`, `query`, `scripts/m19_probes/*`) were left
   untouched. No `git reset --hard`, `git clean -fd` or `git add -A` was used.
-- Clean detached worktree gate on committed source: _pending — see final update._
+- **Clean detached worktree gate on committed source: PASS.** Created a clean
+  detached worktree at the M25 commit (`15c5116d019ba93c5b46bb44cadcdfdbf918f789`)
+  outside the repository (`D:\TEMP\opencode\m25-clean-15c5116`) with an empty
+  `git status`, then ran `node scripts/m25_headless.mjs` there. The gate derives
+  `repoRoot` from its own script location, so it served the worktree's committed
+  files, not the dirty working tree. Result:
+  `M25_WEBGPU_DETERMINISM_PASS`, `Scenarios: 33 / Passed: 33 / Failed: 0`,
+  `PASS in 159.4s`, exit 0, real `intel/gen-12lp` adapter, no FAIL marker.
+  Tier A frame 60/240/600/1200 = `f1f72ec4`/`72785596`/`1084af0d`/`12783e62`;
+  checkpoint A == restore→resim B == `1084af0d`; debugger, input trace, fork,
+  destroy/recreate and 12-contact/9847a108 constraint evidence all reproduced.
+  (Performance reported only: FAST=6054.4 ms, DETERMINISTIC=1217.7 ms, 0.20×.)
 
 ---
 
@@ -234,7 +245,7 @@ M26: NOT STARTED
 | Browser demo + headless gate + marker + nonzero exit on failure | **PASS** |
 | Full regressions M0, M4, M19–M25 | **PASS** |
 | Independent verifier lane | **PASS** — fresh run, exit 0, 33/33, all claims confirmed, no findings |
-| Source-control safety + clean detached worktree gate | **PENDING** — source-control discipline confirmed; clean gate pending |
+| Source-control safety + clean detached worktree gate | **PASS** — explicit-path staging, pre-existing changes preserved, clean detached-worktree gate 33/33 |
 
 M25 is complete on top of `eb1c434c8d670e63eb883c9e8b652cb00841af42`. No
 M25.1 / M25.2 / M25.A sub-milestones were created, and M26 was not started.
