@@ -6418,6 +6418,17 @@ const M24_SECTION = Object.freeze({
   SOLVER_CONFIG: 3,
   PARTICLES: 4,
   DEFORMABLES: 5,
+  // M25: the full authoritative M20 constraint buffer. In the deterministic
+  // profile, invalid contact slots retain history-dependent stale fields that
+  // the canonical hash reads, so a checkpoint must preserve them for
+  // restore→resim to be bitwise identical. Optional: older M24 checkpoints do
+  // not have this section and remain fully portable.
+  M25_CONSTRAINTS: 6,
+  // M25: body-map + atomic counters + contact rows. These are authoritative
+  // (hashed) state even though contact generation rewrites them each frame —
+  // a checkpoint taken mid-trajectory must preserve them for the hash taken
+  // immediately after restore to match the forward trajectory.
+  M25_CONTACT_STATE: 7,
 });
 // Registry row sizes (bytes).
 const M24_REGISTRY_HEADER_WORDS = 16;
@@ -7214,6 +7225,558 @@ const M24_ENTRY_BINDINGS = Object.freeze({
   m24SolveJoints: [0, 1, 6, 8],
 });
 
+// ============================================================================
+// M25 — Deterministic-oriented physics backend (WGSL).
+//
+// The FAST profile keeps every pre-M25 kernel byte-for-byte unchanged.  This
+// module adds a *real* deterministic forward-execution path for the rigid /
+// contact / joint physics: every physics-affecting float accumulation is
+// rewritten from an order-dependent compare-exchange loop into (1) a scatter
+// of uniquely-owned contribution records and (2) a fixed-order per-body
+// gather.  Contact slots are derived from the pair ordinal instead of an
+// atomic counter, so contact order is a pure function of the scene.  Joint
+// impulses use the same contribution-record mechanism.  No physics is
+// disabled, no friction term is removed, and no f32 "precision trick" is
+// substituted for ordering discipline.
+// ============================================================================
+
+const M25_DETERMINISTIC_WGSL = `
+struct M25Body {
+  posX: f32, posY: f32, posZ: f32,
+  rotX: f32, rotY: f32, rotZ: f32, rotW: f32,
+  linVelX: f32, linVelY: f32, linVelZ: f32,
+  angVelX: f32, angVelY: f32, angVelZ: f32,
+  invMass: f32,
+  invInertiaXX: f32, invInertiaYY: f32, invInertiaZZ: f32,
+  staticFriction: f32, dynamicFriction: f32, restitution: f32,
+  flags: u32,
+  pad: u32,
+};
+
+struct M25Constraint {
+  bodyA: u32, bodyB: u32,
+  normalX: f32, normalY: f32, normalZ: f32,
+  raXnSqrtInertiaX: f32, raXnSqrtInertiaY: f32, raXnSqrtInertiaZ: f32,
+  rbXnSqrtInertiaX: f32, rbXnSqrtInertiaY: f32, rbXnSqrtInertiaZ: f32,
+  velMultiplier: f32,
+  biasedErr: f32,
+  appliedForce: f32,
+  maxImpulse: f32,
+  separation: f32,
+  restitution: f32,
+  staticFriction: f32,
+  dynamicFriction: f32,
+  tangent1X: f32, tangent1Y: f32, tangent1Z: f32,
+  tangent2X: f32, tangent2Y: f32, tangent2Z: f32,
+  frictionAppliedForce1: f32,
+  frictionAppliedForce2: f32,
+  frictionMaxImpulse: f32,
+  flags: u32,
+  pad0: u32, pad1: u32,
+};
+
+// Six plain f32 impulses per body — written exactly once by the gather.
+struct M25Accum {
+  x: f32, y: f32, z: f32,
+  ax: f32, ay: f32, az: f32,
+};
+
+// One uniquely-owned contribution record per (constraint | joint).
+// v0 = [A.linX, A.linY, A.linZ, A.angX]
+// v1 = [A.angY, A.angZ, B.linX, B.linY]
+// v2 = [B.linZ, B.angX, B.angY, B.angZ]
+struct M25Contrib {
+  v0: vec4<f32>,
+  v1: vec4<f32>,
+  v2: vec4<f32>,
+  bodyA: u32,
+  bodyB: u32,
+  valid: u32,
+  pad: u32,
+};
+
+struct M25M20Params {
+  bodyCount: u32,
+  constraintCount: u32,
+  iteration: u32,
+  maxIterations: u32,
+  dt: f32,
+  invDt: f32,
+  biasCoefficient: f32,
+  bounceThreshold: f32,
+  pad0: u32,
+  pad1: u32,
+};
+
+struct M25M24Params {
+  bodyCount: u32,
+  jointCount: u32,
+  recordCount: u32,
+  contactCapacity: u32,
+  dt: f32,
+  gravityX: f32,
+  gravityY: f32,
+  gravityZ: f32,
+  contactOffset: f32,
+  pad: u32,
+};
+
+struct M25Contact {
+  posX: f32, posY: f32, posZ: f32,
+  normalX: f32, normalY: f32, normalZ: f32,
+  separation: f32,
+  targetSeparation: f32,
+  flags: u32,
+  reserved: u32,
+};
+
+struct M25Shape {
+  kind: u32,
+  radius: f32,
+  normalX: f32, normalY: f32, normalZ: f32,
+  offsetX: f32, offsetY: f32, offsetZ: f32,
+};
+
+struct M25Joint {
+  bodyA: u32, bodyB: u32,
+  localAX: f32, localAY: f32, localAZ: f32,
+  localBX: f32, localBY: f32, localBZ: f32,
+  restLength: f32, beta: f32,
+};
+
+@group(0) @binding(0)  var<storage, read_write> bodies: array<M25Body>;
+@group(0) @binding(1)  var<storage, read_write> constraints: array<M25Constraint>;
+@group(0) @binding(2)  var<storage, read_write> contrib: array<M25Contrib>;
+@group(0) @binding(3)  var<storage, read_write> bodyAccums: array<M25Accum>;
+@group(0) @binding(4)  var<uniform> params: M25M20Params;
+@group(0) @binding(5)  var<uniform> m24p: M25M24Params;
+@group(0) @binding(6)  var<storage, read_write> contactBodyMap: array<atomic<u32>>;
+@group(0) @binding(7)  var<storage, read_write> contacts: array<M25Contact>;
+@group(0) @binding(8)  var<storage, read_write> counters: array<atomic<u32>>;
+@group(0) @binding(9)  var<storage, read> shapes: array<M25Shape>;
+@group(0) @binding(10) var<storage, read> joints: array<M25Joint>;
+
+fn m25QRot(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+  let qxyz = q.xyz;
+  return v + 2.0 * cross(qxyz, cross(qxyz, v) + q.w * v);
+}
+
+// ---- Clear contribution records -------------------------------------------
+// Integer/memset-style clear: every record is written to a known zero value.
+@compute @workgroup_size(64)
+fn m25ClearContrib(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.constraintCount + m24p.jointCount) { return; }
+  contrib[i].v0 = vec4<f32>(0.0);
+  contrib[i].v1 = vec4<f32>(0.0);
+  contrib[i].v2 = vec4<f32>(0.0);
+  contrib[i].bodyA = 0u;
+  contrib[i].bodyB = 0u;
+  contrib[i].valid = 0u;
+  contrib[i].pad = 0u;
+}
+
+// ---- Constraint impulse scatter -------------------------------------------
+// Mechanically derived from m20IterativeSolver: the 24 compare-exchange
+// accumulator blocks (normal + 2 friction tangents x 2 bodies x 6 components)
+// are replaced by local accumulators with *identical arithmetic expressions*,
+// then written to this constraint's uniquely-owned contribution record.
+@compute @workgroup_size(64)
+fn m25ScatterImpulses(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let constraintIndex = gid.x;
+  if (constraintIndex >= params.constraintCount) { return; }
+
+  let c = constraints[constraintIndex];
+
+  var A0: f32 = 0.0; var A1: f32 = 0.0; var A2: f32 = 0.0;
+  var A3: f32 = 0.0; var A4: f32 = 0.0; var A5: f32 = 0.0;
+  var B0: f32 = 0.0; var B1: f32 = 0.0; var B2: f32 = 0.0;
+  var B3: f32 = 0.0; var B4: f32 = 0.0; var B5: f32 = 0.0;
+
+  let bodyA = c.bodyA;
+  let bodyB = c.bodyB;
+  if (bodyA == bodyB) { return; }
+
+  let isStaticA = (bodies[bodyA].flags & 1u) != 0u;
+  let isStaticB = (bodies[bodyB].flags & 1u) != 0u;
+  let isKinematicA = (bodies[bodyA].flags & 2u) != 0u;
+  let isKinematicB = (bodies[bodyB].flags & 2u) != 0u;
+  if ((isStaticA || isKinematicA) && (isStaticB || isKinematicB)) { return; }
+
+  if (c.separation >= 0.0) { return; }
+
+  let bodyAInvMass = bodies[bodyA].invMass;
+  let bodyBInvMass = bodies[bodyB].invMass;
+
+  let linVelA = vec3<f32>(bodies[bodyA].linVelX, bodies[bodyA].linVelY, bodies[bodyA].linVelZ);
+  let angVelA = vec3<f32>(bodies[bodyA].angVelX, bodies[bodyA].angVelY, bodies[bodyA].angVelZ);
+  let linVelB = vec3<f32>(bodies[bodyB].linVelX, bodies[bodyB].linVelY, bodies[bodyB].linVelZ);
+  let angVelB = vec3<f32>(bodies[bodyB].angVelX, bodies[bodyB].angVelY, bodies[bodyB].angVelZ);
+
+  let normal = vec3<f32>(c.normalX, c.normalY, c.normalZ);
+  let raXnSqrtInertia = vec3<f32>(c.raXnSqrtInertiaX, c.raXnSqrtInertiaY, c.raXnSqrtInertiaZ);
+  let rbXnSqrtInertia = vec3<f32>(c.rbXnSqrtInertiaX, c.rbXnSqrtInertiaY, c.rbXnSqrtInertiaZ);
+  let velMultiplier = c.velMultiplier;
+  let biasedErr = c.biasedErr;
+  var appliedForce = c.appliedForce;
+  let maxImpulse = c.maxImpulse;
+
+  let raXnApprox = select(raXnSqrtInertia / bodies[bodyA].invInertiaXX, vec3<f32>(0.0), bodyAInvMass <= 0.0);
+  let rbXnApprox = select(rbXnSqrtInertia / bodies[bodyB].invInertiaXX, vec3<f32>(0.0), bodyBInvMass <= 0.0);
+
+  let vrelLinear = dot(normal, linVelA - linVelB);
+  let vrelAngular = dot(normal, cross(angVelA, raXnApprox) - cross(angVelB, rbXnApprox));
+  let vrel = vrelLinear + vrelAngular;
+
+  let restitution = c.restitution;
+  let bounceThreshold = params.bounceThreshold;
+  let isColliding = restitution > 0.0 && bounceThreshold > -vrel;
+  let targetVelocity = select(0.0, -vrel * restitution, isColliding);
+
+  var deltaF = (targetVelocity - vrel - biasedErr) * velMultiplier;
+  deltaF = max(deltaF, -appliedForce);
+  deltaF = min(deltaF, maxImpulse - appliedForce);
+  appliedForce = appliedForce + deltaF;
+
+  if (bodyAInvMass > 0.0) {
+    let invMassA = bodies[bodyA].invMass;
+    A0 = A0 + (normal.x * deltaF * invMassA);
+    A1 = A1 + (normal.y * deltaF * invMassA);
+    A2 = A2 + (normal.z * deltaF * invMassA);
+    A3 = A3 + (raXnSqrtInertia.x * deltaF);
+    A4 = A4 + (raXnSqrtInertia.y * deltaF);
+    A5 = A5 + (raXnSqrtInertia.z * deltaF);
+  }
+  if (bodyBInvMass > 0.0) {
+    let invMassB = bodies[bodyB].invMass;
+    B0 = B0 + (-normal.x * deltaF * invMassB);
+    B1 = B1 + (-normal.y * deltaF * invMassB);
+    B2 = B2 + (-normal.z * deltaF * invMassB);
+    B3 = B3 + (-rbXnSqrtInertia.x * deltaF);
+    B4 = B4 + (-rbXnSqrtInertia.y * deltaF);
+    B5 = B5 + (-rbXnSqrtInertia.z * deltaF);
+  }
+
+  let normalImpulse = appliedForce;
+  let dynamicFriction = c.dynamicFriction;
+  let staticFriction = c.staticFriction;
+  let frictionMaxImpulse = dynamicFriction * normalImpulse;
+
+  var frictionAppliedForce1 = c.frictionAppliedForce1;
+  var frictionAppliedForce2 = c.frictionAppliedForce2;
+
+  let tangent1 = vec3<f32>(c.tangent1X, c.tangent1Y, c.tangent1Z);
+  let tangent2 = vec3<f32>(c.tangent2X, c.tangent2Y, c.tangent2Z);
+
+  for (var t = 0u; t < 2u; t++) {
+    let tangent = select(tangent2, tangent1, t == 0u);
+    var frictionApplied = select(frictionAppliedForce2, frictionAppliedForce1, t == 0u);
+
+    let tvelLinear = dot(tangent, linVelA - linVelB);
+    let tvelAngular = dot(tangent, cross(angVelA, raXnApprox) - cross(angVelB, rbXnApprox));
+    let tvel = tvelLinear + tvelAngular;
+
+    var frictionDeltaF = max(-tvel * velMultiplier - frictionApplied, -frictionMaxImpulse - frictionApplied);
+    frictionDeltaF = min(frictionDeltaF, frictionMaxImpulse - frictionApplied);
+    frictionApplied = frictionApplied + frictionDeltaF;
+
+    if (bodyAInvMass > 0.0) {
+      let invMassA = bodies[bodyA].invMass;
+      A0 = A0 + (tangent.x * frictionDeltaF * invMassA);
+      A1 = A1 + (tangent.y * frictionDeltaF * invMassA);
+      A2 = A2 + (tangent.z * frictionDeltaF * invMassA);
+      A3 = A3 + (raXnSqrtInertia.x * frictionDeltaF);
+      A4 = A4 + (raXnSqrtInertia.y * frictionDeltaF);
+      A5 = A5 + (raXnSqrtInertia.z * frictionDeltaF);
+    }
+    if (bodyBInvMass > 0.0) {
+      let invMassB = bodies[bodyB].invMass;
+      B0 = B0 + (-tangent.x * frictionDeltaF * invMassB);
+      B1 = B1 + (-tangent.y * frictionDeltaF * invMassB);
+      B2 = B2 + (-tangent.z * frictionDeltaF * invMassB);
+      B3 = B3 + (-rbXnSqrtInertia.x * frictionDeltaF);
+      B4 = B4 + (-rbXnSqrtInertia.y * frictionDeltaF);
+      B5 = B5 + (-rbXnSqrtInertia.z * frictionDeltaF);
+    }
+
+    if (t == 0u) {
+      constraints[constraintIndex].frictionAppliedForce1 = frictionApplied;
+    } else {
+      constraints[constraintIndex].frictionAppliedForce2 = frictionApplied;
+    }
+  }
+
+  constraints[constraintIndex].appliedForce = appliedForce;
+  constraints[constraintIndex].frictionMaxImpulse = frictionMaxImpulse;
+
+  let k = constraintIndex;
+  contrib[k].v0 = vec4<f32>(A0, A1, A2, A3);
+  contrib[k].v1 = vec4<f32>(A4, A5, B0, B1);
+  contrib[k].v2 = vec4<f32>(B2, B3, B4, B5);
+  contrib[k].bodyA = bodyA;
+  contrib[k].bodyB = bodyB;
+  contrib[k].valid = 1u;
+  contrib[k].pad = 0u;
+}
+
+// ---- Joint impulse scatter -------------------------------------------------
+// Same contribution-record discipline as contacts; replaces m24SolveJoints'
+// twelve order-dependent atomic float adds.
+@compute @workgroup_size(64)
+fn m25SolveJoints(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let j = gid.x;
+  if (j >= m24p.jointCount) { return; }
+  let joint = joints[j];
+  if (joint.bodyA >= m24p.bodyCount || joint.bodyB >= m24p.bodyCount) { return; }
+  let a = bodies[joint.bodyA];
+  let b = bodies[joint.bodyB];
+  let pa = vec3<f32>(a.posX, a.posY, a.posZ);
+  let pb = vec3<f32>(b.posX, b.posY, b.posZ);
+  let qa = vec4<f32>(a.rotX, a.rotY, a.rotZ, a.rotW);
+  let qb = vec4<f32>(b.rotX, b.rotY, b.rotZ, b.rotW);
+  let ra = m25QRot(qa, vec3<f32>(joint.localAX, joint.localAY, joint.localAZ));
+  let rb = m25QRot(qb, vec3<f32>(joint.localBX, joint.localBY, joint.localBZ));
+  let d = pb + rb - pa - ra;
+  let dist = length(d);
+  if (dist < 1e-6) { return; }
+  let n = d / dist;
+  let C = dist - joint.restLength;
+  let va = vec3<f32>(a.linVelX, a.linVelY, a.linVelZ) + cross(vec3<f32>(a.angVelX, a.angVelY, a.angVelZ), ra);
+  let vb = vec3<f32>(b.linVelX, b.linVelY, b.linVelZ) + cross(vec3<f32>(b.angVelX, b.angVelY, b.angVelZ), rb);
+  let vrel = dot(n, vb - va);
+  let invIa = vec3<f32>(a.invInertiaXX, a.invInertiaYY, a.invInertiaZZ);
+  let invIb = vec3<f32>(b.invInertiaXX, b.invInertiaYY, b.invInertiaZZ);
+  let movableA = a.invMass > 0.0 || invIa.x > 0.0 || invIa.y > 0.0 || invIa.z > 0.0;
+  let movableB = b.invMass > 0.0 || invIb.x > 0.0 || invIb.y > 0.0 || invIb.z > 0.0;
+  var k = 0.0;
+  if (movableA) {
+    let rna = cross(ra, n);
+    k += a.invMass + dot(rna, invIa * rna);
+  }
+  if (movableB) {
+    let rnb = cross(rb, n);
+    k += b.invMass + dot(rnb, invIb * rnb);
+  }
+  if (k <= 1e-12) { return; }
+  let lambda = clamp(-(vrel + joint.beta * C / m24p.dt) / k, -10000.0, 10000.0);
+  let P = n * lambda;
+  let dwa = invIa * cross(ra, -P);
+  let dwb = invIb * cross(rb, P);
+  let rec = params.constraintCount + j;
+  contrib[rec].v0 = vec4<f32>(-P.x, -P.y, -P.z, dwa.x);
+  contrib[rec].v1 = vec4<f32>(dwa.y, dwa.z, P.x, P.y);
+  contrib[rec].v2 = vec4<f32>(P.z, dwb.x, dwb.y, dwb.z);
+  contrib[rec].bodyA = joint.bodyA;
+  contrib[rec].bodyB = joint.bodyB;
+  contrib[rec].valid = 1u;
+  contrib[rec].pad = 0u;
+}
+
+// ---- Fixed-order gather ----------------------------------------------------
+// One thread per body; every contribution is visited in record-index order.
+// This is the only f32 summation in the deterministic solver, and its order is
+// a pure function of the scene (never of scheduling).
+@compute @workgroup_size(64)
+fn m25GatherAccums(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let bodyIndex = gid.x;
+  if (bodyIndex >= params.bodyCount) { return; }
+  var lin = vec3<f32>(0.0);
+  var ang = vec3<f32>(0.0);
+  let n = params.constraintCount + m24p.jointCount;
+  for (var c = 0u; c < n; c = c + 1u) {
+    let k = contrib[c];
+    if (k.valid == 0u) { continue; }
+    if (k.bodyA == bodyIndex) {
+      lin = lin + k.v0.xyz;
+      ang = ang + vec3<f32>(k.v0.w, k.v1.x, k.v1.y);
+    }
+    if (k.bodyB == bodyIndex) {
+      lin = lin + vec3<f32>(k.v1.z, k.v1.w, k.v2.x);
+      ang = ang + k.v2.yzw;
+    }
+  }
+  bodyAccums[bodyIndex].x = lin.x;
+  bodyAccums[bodyIndex].y = lin.y;
+  bodyAccums[bodyIndex].z = lin.z;
+  bodyAccums[bodyIndex].ax = ang.x;
+  bodyAccums[bodyIndex].ay = ang.y;
+  bodyAccums[bodyIndex].az = ang.z;
+}
+
+// ---- Apply -----------------------------------------------------------------
+// Byte-equivalent velocity update to m20ApplyAccums, reading the deterministic
+// (plain f32, single-writer) accumulator instead of the atomic one.
+@compute @workgroup_size(64)
+fn m25ApplyAccums(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let bodyIndex = gid.x;
+  if (bodyIndex >= params.bodyCount) { return; }
+  let invMass = bodies[bodyIndex].invMass;
+  if (invMass <= 0.0) { return; }
+  let acc = bodyAccums[bodyIndex];
+  let linImpulse = vec3<f32>(acc.x, acc.y, acc.z);
+  let angImpulse = vec3<f32>(acc.ax, acc.ay, acc.az);
+  bodies[bodyIndex].linVelX = bodies[bodyIndex].linVelX + linImpulse.x * invMass;
+  bodies[bodyIndex].linVelY = bodies[bodyIndex].linVelY + linImpulse.y * invMass;
+  bodies[bodyIndex].linVelZ = bodies[bodyIndex].linVelZ + linImpulse.z * invMass;
+  bodies[bodyIndex].angVelX = bodies[bodyIndex].angVelX + angImpulse.x;
+  bodies[bodyIndex].angVelY = bodies[bodyIndex].angVelY + angImpulse.y;
+  bodies[bodyIndex].angVelZ = bodies[bodyIndex].angVelZ + angImpulse.z;
+}
+
+// ---- Stable contact generation ---------------------------------------------
+// Identical physics to m24ContactGen, but the contact slot is the upper-
+// triangle pair ordinal (a total order over actor ids) instead of an atomic
+// increment.  atomicMax is used only for the *count* / overflow flags, whose
+// final value is order-independent.
+@compute @workgroup_size(8, 8)
+fn m25ContactGen(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let n = m24p.bodyCount;
+  let ia = gid.x;
+  let ib = gid.y;
+  if (ia >= n || ib >= n || ia >= ib) { return; }
+  let a = bodies[ia];
+  let b = bodies[ib];
+  if (a.invMass <= 0.0 && b.invMass <= 0.0) { return; }
+  let sa = shapes[ia];
+  let sb = shapes[ib];
+  var bodyA = ia;
+  var bodyB = ib;
+  var normal = vec3<f32>(0.0);
+  var point = vec3<f32>(0.0);
+  var separation = 0.0;
+  var valid = false;
+  if (sa.kind == 1u && sb.kind == 1u) {
+    let delta = vec3<f32>(a.posX, a.posY, a.posZ) - vec3<f32>(b.posX, b.posY, b.posZ);
+    let dist = length(delta);
+    normal = select(delta / max(dist, 1e-6), vec3<f32>(0.0, 1.0, 0.0), dist < 1e-6);
+    separation = dist - (sa.radius + sb.radius);
+    point = vec3<f32>(b.posX, b.posY, b.posZ) + normal * (sb.radius + separation * 0.5);
+    valid = true;
+  } else if (sa.kind == 1u && sb.kind == 2u) {
+    bodyA = ia; bodyB = ib;
+    normal = normalize(vec3<f32>(sb.normalX, sb.normalY, sb.normalZ));
+    let pa = vec3<f32>(a.posX, a.posY, a.posZ);
+    separation = dot(normal, pa - vec3<f32>(sb.offsetX, sb.offsetY, sb.offsetZ)) - sa.radius;
+    point = pa - normal * (sa.radius + separation * 0.5);
+    valid = true;
+  } else if (sa.kind == 2u && sb.kind == 1u) {
+    bodyA = ib; bodyB = ia;
+    normal = normalize(vec3<f32>(sa.normalX, sa.normalY, sa.normalZ));
+    let pb = vec3<f32>(b.posX, b.posY, b.posZ);
+    separation = dot(normal, pb - vec3<f32>(sa.offsetX, sa.offsetY, sa.offsetZ)) - sb.radius;
+    point = pb - normal * (sb.radius + separation * 0.5);
+    valid = true;
+  }
+  if (!valid || separation >= m24p.contactOffset) { return; }
+  let base = ia * (n - 1u) - (ia * (ia - 1u)) / 2u;
+  let slot = base + (ib - ia - 1u);
+  if (slot >= m24p.contactCapacity) {
+    atomicMax(&counters[1], 1u);
+    return;
+  }
+  contacts[slot].posX = point.x;
+  contacts[slot].posY = point.y;
+  contacts[slot].posZ = point.z;
+  contacts[slot].normalX = normal.x;
+  contacts[slot].normalY = normal.y;
+  contacts[slot].normalZ = normal.z;
+  contacts[slot].separation = separation;
+  contacts[slot].targetSeparation = 0.0;
+  contacts[slot].flags = 1u;
+  contacts[slot].reserved = 0u;
+  atomicStore(&contactBodyMap[2u * slot], bodyA);
+  atomicStore(&contactBodyMap[2u * slot + 1u], bodyB);
+  atomicMax(&counters[0], slot + 1u);
+}
+`;
+
+const M25_ENTRY_BINDINGS = Object.freeze({
+  m25ClearContrib: [2, 4, 5],
+  m25ScatterImpulses: [0, 1, 2, 4],
+  m25GatherAccums: [2, 3, 4, 5],
+  m25ApplyAccums: [0, 3, 4],
+  m25ContactGen: [0, 5, 6, 7, 8, 9],
+  m25SolveJoints: [0, 2, 4, 5, 10],
+});
+
+// ---- Canonical state hashing helpers (FNV-1a / avalanche combine) ----------
+// The hash is purely bitwise/exact. It is intentionally *not* a physical or
+// numerical comparison: two states with tiny float differences may hash
+// differently while remaining physically equivalent. Physical/numerical
+// comparison is reported separately by m25CompareSnapshots.
+function m25Fnv1a(bytes, seed = 0x811c9dc5) {
+  let h = seed >>> 0;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i] | 0;
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+function m25HashCombine(a, b) {
+  let h = (a ^ Math.imul(b >>> 0, 0x9e3779b1)) >>> 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0;
+  return (h ^ (h >>> 16)) >>> 0;
+}
+function m25HashHex(h) { return (h >>> 0).toString(16).padStart(8, "0"); }
+// Fold one little-endian u32 into an in-progress FNV-1a hash.
+function m25HashU32(h, v) {
+  v = v >>> 0;
+  h ^= v & 0xff; h = Math.imul(h, 0x01000193) >>> 0;
+  h ^= (v >>> 8) & 0xff; h = Math.imul(h, 0x01000193) >>> 0;
+  h ^= (v >>> 16) & 0xff; h = Math.imul(h, 0x01000193) >>> 0;
+  h ^= (v >>> 24) & 0xff; h = Math.imul(h, 0x01000193) >>> 0;
+  return h >>> 0;
+}
+// Hash a fixed-stride array of u32 words, skipping padding word indices.
+function m25HashWords(data, records, wordsPerRecord, skipWords) {
+  const u = new Uint32Array(data.buffer, data.byteOffset, Math.floor(data.byteLength / 4));
+  let h = 0x811c9dc5;
+  for (let r = 0; r < records; r++) {
+    const base = r * wordsPerRecord;
+    for (let w = 0; w < wordsPerRecord; w++) {
+      if (skipWords && skipWords.has(w)) continue;
+      h = m25HashU32(h, u[base + w] >>> 0);
+    }
+  }
+  return h >>> 0;
+}
+function m25F32Bytes(f) {
+  const b = new ArrayBuffer(4);
+  new DataView(b).setFloat32(0, f, true);
+  return new Uint8Array(b);
+}
+
+// A stateless, seed-derived PRNG. randomAt(seed, index) is a pure function of
+// its inputs, so trace-driven RNG is reproducible without Math.random() or any
+// wall-clock source. (mulberry32 finalizer applied to a mixed seed/index.)
+function m25RandomAt(seed, index) {
+  let t = (seed ^ Math.imul((index + 1) >>> 0, 0x9e3779b1)) >>> 0;
+  t = Math.imul(t ^ (t >>> 16), 0x21f0aaad) >>> 0;
+  t = Math.imul(t ^ (t >>> 15), 0x735a2d97) >>> 0;
+  t = (t ^ (t >>> 15)) >>> 0;
+  return t / 4294967296;
+}
+
+// Bit-exact field schemas. Word indices map directly onto the u32 words of
+// each GPU record; padding/scratch words are deliberately excluded from both
+// canonical hashes and divergence reporting.
+const M25_BODY_FIELDS = ["posX", "posY", "posZ", "rotX", "rotY", "rotZ", "rotW",
+  "linVelX", "linVelY", "linVelZ", "angVelX", "angVelY", "angVelZ", "invMass",
+  "invInertiaXX", "invInertiaYY", "invInertiaZZ", "staticFriction",
+  "dynamicFriction", "restitution", "flags"]; // words 0..20; word 21 is padding
+const M25_CONSTRAINT_FIELDS = ["bodyA", "bodyB", "normalX", "normalY", "normalZ",
+  "raXnSqrtInertiaX", "raXnSqrtInertiaY", "raXnSqrtInertiaZ",
+  "rbXnSqrtInertiaX", "rbXnSqrtInertiaY", "rbXnSqrtInertiaZ",
+  "velMultiplier", "biasedErr", "appliedForce", "maxImpulse", "separation",
+  "restitution", "staticFriction", "dynamicFriction",
+  "tangent1X", "tangent1Y", "tangent1Z", "tangent2X", "tangent2Y", "tangent2Z",
+  "frictionAppliedForce1", "frictionAppliedForce2", "frictionMaxImpulse",
+  "flags"]; // words 0..28; words 29..30 are padding
+const M25_CONSTRAINT_U32_WORDS = new Set([0, 1, 28]);
+const M25_U32_TO_F32 = (u) => { const b = new ArrayBuffer(4); new Uint32Array(b)[0] = u >>> 0; return new Float32Array(b)[0]; };
+const M25_F32_TO_U32 = (f) => { const b = new ArrayBuffer(4); new Float32Array(b)[0] = Math.fround(f); return new Uint32Array(b)[0] >>> 0; };
+
 export async function requestWebGPUBackend({ powerPreference = "high-performance" } = {}) {
   if (!globalThis.isSecureContext) {
     return { backend: "webgpu", available: false, physicsFeatures: [], supportsWebgpuBroadphase: false, computeFeatures: [], limits: {}, unavailableReason: "WebGPU requires a secure context (HTTPS or localhost)." };
@@ -7319,6 +7882,34 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
   // ==========================================================================
   const m24Scenes = new Set();
   const m24PipelineCache = Object.create(null);
+  const m25PipelineCache = Object.create(null);
+
+  // M25 production profiles.  FAST is the untouched pre-M25 execution path.
+  // DETERMINISTIC selects the race-free scatter/gather path.  Config is
+  // normalized separately from cfg so the M24 config hash (and therefore
+  // checkpoint compatibility) is unchanged when the profile is not requested.
+  function m25NormalizeProfile(incoming = {}) {
+    const mode = incoming.physicsMode ?? "fast";
+    if (mode !== "fast" && mode !== "deterministic") {
+      throw new RangeError(`M25 physicsMode must be 'fast' or 'deterministic', got ${mode}`);
+    }
+    const fixedTimeStep = incoming.fixedTimeStep ?? true;
+    if (typeof fixedTimeStep !== "boolean") {
+      throw new TypeError("M25 fixedTimeStep must be a boolean");
+    }
+    const seedRaw = incoming.seed ?? 0x1a2b3c4d;
+    const seedNum = Number(seedRaw);
+    if (!Number.isFinite(seedNum) || (typeof seedRaw === "string" && seedRaw.trim() === "")) {
+      throw new RangeError(`M25 seed must be a finite number, got ${seedRaw}`);
+    }
+    const seed = seedNum >>> 0;
+    // A deterministic profile must pin the timestep: variable dt makes frame
+    // numbering and therefore hashing/trace sequencing meaningless.
+    if (mode === "deterministic" && !fixedTimeStep) {
+      throw new RangeError("M25 deterministic profile requires fixedTimeStep:true");
+    }
+    return Object.freeze({ mode, fixedTimeStep, seed });
+  }
 
   function m24NormalizeOptions(incoming = {}) {
     if (incoming === null || typeof incoming !== "object" || Array.isArray(incoming)) {
@@ -7380,6 +7971,18 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
     const cfg = m24NormalizeOptions(incoming);
     const configHash = m24ConfigHash(cfg);
+    const profile = m25NormalizeProfile(incoming);
+    // No silent fallback: a deterministic scene refuses subsystems whose GPU
+    // pipelines still contain order-dependent float atomics.  They remain fully
+    // available in the FAST profile.
+    if (profile.mode === "deterministic") {
+      if (cfg.particleCapacity > 0) {
+        throw new RangeError("M25 deterministic profile does not support M21 particles (explicitly unsupported; no silent fallback)");
+      }
+      if (cfg.maxDeformables > 0) {
+        throw new RangeError("M25 deterministic profile does not support M22 deformables (explicitly unsupported; no silent fallback)");
+      }
+    }
     const dt = cfg.timestep;
     const usage = globalThis.GPUBufferUsage;
     const mapMode = globalThis.GPUMapMode;
@@ -7464,6 +8067,22 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       usage: usage.UNIFORM | usage.COPY_DST,
     });
 
+    // ---- M25 deterministic resources (allocated only for the profile) ------
+    // Contribution records are uniquely owned: slot i is written only by
+    // constraint i (0..maxContacts-1) or joint i-maxContacts.  bodyAccums are
+    // single-writer (the fixed-order gather), so no atomic<u32> f32 CAS exists
+    // anywhere in the deterministic forward path.
+    const m25 = profile.mode === "deterministic" ? {
+      contribBuffer: device.createBuffer({
+        label: "physx-web-m25-contrib", size: Math.max(64, (cfg.maxContacts + cfg.maxJoints) * 64),
+        usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC,
+      }),
+      bodyAccumsBuffer: device.createBuffer({
+        label: "physx-web-m25-body-accums", size: Math.max(24, cfg.maxBodies * 24),
+        usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC,
+      }),
+    } : null;
+
     // Shared, grow-only MAP_READ staging buffer for capture + shadow capture.
     let staging = null;
     let stagingSize = 0;
@@ -7496,6 +8115,45 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       const pipeline = await pipelinePromise;
       const indices = M24_ENTRY_BINDINGS[entryPoint];
       if (!indices) throw new Error(`M24 entry point ${entryPoint} has no binding map`);
+      const entries = indices.map((b) => ({ binding: b, resource: { buffer: resources[b] } }));
+      const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries });
+      const encoder = device.createCommandEncoder({ label: `physx-web-${entryPoint}` });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      const wg = Array.isArray(workgroups) ? workgroups : [workgroups, 1];
+      pass.dispatchWorkgroups(wg[0], wg[1], 1);
+      pass.end();
+      device.queue.submit([encoder.finish()]);
+    };
+
+    // ---- M25 deterministic pipeline dispatcher -----------------------------
+    const m25Resources = () => ({
+      0: m20.bodiesBuffer, 1: m20.constraintsBuffer, 2: m25.contribBuffer,
+      3: m25.bodyAccumsBuffer, 4: m20.paramsBuffer, 5: m24Params,
+      6: m20.contactBodyMapBuffer, 7: m24Contacts, 8: m24Counters,
+      9: m24Shapes, 10: m24Joints,
+    });
+    const m25RunPipeline = async (entryPoint, workgroups) => {
+      if (dead || lost) throw new Error(`WebGPU device unavailable (${lost ? lost.message : "scene dead"})`);
+      if (!m25) throw new Error("M25 deterministic pipelines requested on a FAST scene");
+      let pipelinePromise = m25PipelineCache[entryPoint];
+      if (!pipelinePromise) {
+        const shader = device.createShaderModule({ label: `physx-web-${entryPoint}`, code: M25_DETERMINISTIC_WGSL });
+        const info = await shader.getCompilationInfo();
+        const errors = info.messages.filter((m) => m.type === "error");
+        if (errors.length) {
+          throw new Error(`${entryPoint} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
+        }
+        pipelinePromise = device.createComputePipelineAsync({
+          label: `physx-web-${entryPoint}`, layout: "auto", compute: { module: shader, entryPoint },
+        });
+        m25PipelineCache[entryPoint] = pipelinePromise;
+      }
+      const pipeline = await pipelinePromise;
+      const indices = M25_ENTRY_BINDINGS[entryPoint];
+      if (!indices) throw new Error(`M25 entry point ${entryPoint} has no binding map`);
+      const resources = m25Resources();
       const entries = indices.map((b) => ({ binding: b, resource: { buffer: resources[b] } }));
       const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries });
       const encoder = device.createCommandEncoder({ label: `physx-web-${entryPoint}` });
@@ -7667,6 +8325,59 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       return labels;
     };
 
+    // ---- M25 canonical-state capture + hashing ------------------------------
+    // Read only authoritative physics buffers. Contribution records and the
+    // body accumulator scratch buffer are never included in the hash.
+    const m25CaptureRaw = async () => {
+      await device.queue.onSubmittedWorkDone();
+      const copies = [
+        { key: "bodies", buffer: m20.bodiesBuffer, bytes: Math.max(4, cfg.maxBodies * 88) },
+      ];
+      if (cfg.maxContacts > 0) {
+        copies.push({ key: "constraints", buffer: m20.constraintsBuffer, bytes: cfg.maxContacts * 124 });
+        copies.push({ key: "bodyMap", buffer: m20.contactBodyMapBuffer, bytes: cfg.maxContacts * 8 });
+      }
+      copies.push({ key: "counters", buffer: m24Counters, bytes: 8 });
+      await captureRaw(copies);
+      const byKey = new Map(copies.map((c) => [c.key, c.data]));
+      const words = (u8) => u8 ? new Uint32Array(u8.buffer, u8.byteOffset, Math.floor(u8.byteLength / 4))
+        : new Uint32Array(0);
+      return {
+        bodies: words(byKey.get("bodies")),
+        constraints: words(byKey.get("constraints")),
+        bodyMap: words(byKey.get("bodyMap")),
+        counters: words(byKey.get("counters")),
+        frame, time, sceneGeneration,
+      };
+    };
+    const m25StateHashes = (raw) => {
+      const rigid = m25HashWords(raw.bodies, liveBodies(), 22, new Set([21]));
+      const contact = m25HashWords(raw.constraints, cfg.maxContacts, 31, new Set([29, 30]));
+      const bodyMap = m25HashWords(raw.bodyMap, cfg.maxContacts * 2, 1);
+      const counters = m25HashWords(raw.counters, 2, 1);
+      const constraint = m25HashCombine(m25HashCombine(contact, bodyMap), counters);
+      // The canonical scene hash represents simulation progress plus the stable
+      // profile seed — NOT sceneGeneration. sceneGeneration is a handle-safety
+      // nonce that M24 intentionally increments on every checkpoint restore;
+      // including it would make forward vs restore→resim bitwise equality
+      // impossible by construction and would conflate a safety counter with
+      // physics state.
+      let scene = 0x811c9dc5;
+      scene = m25HashU32(scene, raw.frame >>> 0);
+      scene = m25HashU32(scene, M25_F32_TO_U32(raw.time));
+      scene = m25HashU32(scene, profile.seed >>> 0);
+      scene = scene >>> 0;
+      const total = m25HashCombine(m25HashCombine(rigid, constraint), scene);
+      return {
+        rigidHash: m25HashHex(rigid),
+        particleHash: null,
+        femHash: null,
+        constraintHash: m25HashHex(constraint),
+        sceneHash: m25HashHex(scene),
+        totalStateHash: m25HashHex(total),
+      };
+    };
+
     const buildCheckpointBytes = async () => {
       if (dead || lost) throw new Error(`WebGPU device unavailable: ${lost ? lost.message : "scene dead"}`);
       const started = performance.now();
@@ -7677,11 +8388,18 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       const bodyBytes = cfg.maxBodies * 88;
       const accumBytes = cfg.maxBodies * 24;
       const particleBytes = m21 ? cfg.particleCapacity * 48 : 0;
+      const constraintBytes = cfg.maxContacts > 0 ? cfg.maxContacts * 124 : 0;
       const copies = [
         { key: "bodies", buffer: m20.bodiesBuffer, bytes: bodyBytes },
         { key: "accums", buffer: m20.bodyAccumsBuffer, bytes: accumBytes },
       ];
       if (m21) copies.push({ key: "particles", buffer: m21.particleStateBuffer, bytes: particleBytes });
+      if (constraintBytes > 0) {
+        copies.push({ key: "m25Constraints", buffer: m20.constraintsBuffer, bytes: constraintBytes });
+        copies.push({ key: "m25BodyMap", buffer: m20.contactBodyMapBuffer, bytes: cfg.maxContacts * 8 });
+        copies.push({ key: "m25Counters", buffer: m24Counters, bytes: 8 });
+        copies.push({ key: "m25Contacts", buffer: m24Contacts, bytes: cfg.maxContacts * 40 });
+      }
       for (const d of reg.deformables) {
         const rt = deformableRuntime.get(d.deformableId);
         if (rt) {
@@ -7711,6 +8429,19 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       const sections = [];
       const payloads = [registryBytes, byKey.get("bodies"), byKey.get("accums"),
         new Uint8Array(solver), byKey.get("particles") ?? new Uint8Array(0), deformSection];
+      if (constraintBytes > 0) {
+        payloads.push(byKey.get("m25Constraints"));
+        // Combined authoritative contact state: bodyMap || counters || contacts.
+        // These are read by the canonical hash and must survive a checkpoint.
+        const bm = byKey.get("m25BodyMap");
+        const ct = byKey.get("m25Counters");
+        const co = byKey.get("m25Contacts");
+        const contactState = new Uint8Array(bm.byteLength + ct.byteLength + co.byteLength);
+        contactState.set(bm, 0);
+        contactState.set(ct, bm.byteLength);
+        contactState.set(co, bm.byteLength + ct.byteLength);
+        payloads.push(contactState);
+      }
       let payloadSize = 0;
       for (const p of payloads) {
         sections.push({ offset: M24_HEADER_BYTES + payloadSize, size: p.byteLength });
@@ -7751,11 +8482,18 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       const bodyBytes = cfg.maxBodies * 88;
       const accumBytes = cfg.maxBodies * 24;
       const particleBytes = m21 ? cfg.particleCapacity * 48 : 0;
+      const constraintBytes = cfg.maxContacts > 0 ? cfg.maxContacts * 124 : 0;
       const shadowCopies = [
         { key: "bodies", buffer: m20.bodiesBuffer, bytes: bodyBytes },
         { key: "accums", buffer: m20.bodyAccumsBuffer, bytes: accumBytes },
       ];
       if (m21) shadowCopies.push({ key: "particles", buffer: m21.particleStateBuffer, bytes: particleBytes });
+      if (constraintBytes > 0) {
+        shadowCopies.push({ key: "m25Constraints", buffer: m20.constraintsBuffer, bytes: constraintBytes });
+        shadowCopies.push({ key: "m25BodyMap", buffer: m20.contactBodyMapBuffer, bytes: cfg.maxContacts * 8 });
+        shadowCopies.push({ key: "m25Counters", buffer: m24Counters, bytes: 8 });
+        shadowCopies.push({ key: "m25Contacts", buffer: m24Contacts, bytes: cfg.maxContacts * 40 });
+      }
       for (const [, rt] of deformableRuntime) {
         shadowCopies.push({ key: `dv${rt.desc.deformableId}`, buffer: rt.res.vertexStateBuffer, bytes: rt.desc.vertexCount * 36 });
         shadowCopies.push({ key: `ds${rt.desc.deformableId}`, buffer: rt.res.surfaceVertexStateBuffer, bytes: rt.desc.surfaceVertexCount * 36 });
@@ -7823,6 +8561,37 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
           device.queue.writeBuffer(rt.res.vertexStateBuffer, 0, defBytes.slice(p, p + vb)); p += vb;
           device.queue.writeBuffer(rt.res.surfaceVertexStateBuffer, 0, defBytes.slice(p, p + sb)); p += sb;
         }
+        // M25: restore the full authoritative constraint buffer. In the
+        // deterministic profile, invalid contact slots retain history-dependent
+        // stale fields that the canonical hash reads; restoring them is required
+        // for restore→resim to reproduce the forward trajectory bitwise. Older
+        // M24 checkpoints lack this optional section — zero the buffer in that
+        // case so deterministic mode starts from a clean, history-free base.
+        if (constraintBytes > 0) {
+          if (parsed.sections[M24_SECTION.M25_CONSTRAINTS]) {
+            const constraints = new Uint8Array(m24SectionBuffer(parsed, M24_SECTION.M25_CONSTRAINTS, label));
+            if (constraints.byteLength !== constraintBytes) {
+              throw new RangeError(`${label}: M25 constraint section size mismatch`);
+            }
+            device.queue.writeBuffer(m20.constraintsBuffer, 0, constraints);
+          } else {
+            device.queue.writeBuffer(m20.constraintsBuffer, 0, new Uint8Array(constraintBytes));
+          }
+          // Authoritative contact state (bodyMap || counters || contacts). Older
+          // M24 checkpoints lack this optional section — zero it so a
+          // deterministic restore starts from a clean, history-free base.
+          const bmBytes = cfg.maxContacts * 8, ctBytes = 8, coBytes = cfg.maxContacts * 40;
+          const expectedBytes = bmBytes + ctBytes + coBytes;
+          const state = parsed.sections[M24_SECTION.M25_CONTACT_STATE]
+            ? new Uint8Array(m24SectionBuffer(parsed, M24_SECTION.M25_CONTACT_STATE, label))
+            : new Uint8Array(expectedBytes);
+          if (state.byteLength !== expectedBytes) {
+            throw new RangeError(`${label}: M25 contact-state section size mismatch`);
+          }
+          device.queue.writeBuffer(m20.contactBodyMapBuffer, 0, state.subarray(0, bmBytes));
+          device.queue.writeBuffer(m24Counters, 0, state.subarray(bmBytes, bmBytes + ctBytes));
+          device.queue.writeBuffer(m24Contacts, 0, state.subarray(bmBytes + ctBytes));
+        }
         // Commit new registry state.
         applyReg(newReg, new Map(deformableRuntime),
           { bodyById, jointById, queryShapeById }, parsed.frame, parsed.time, parsed.sceneGeneration + 1);
@@ -7885,23 +8654,53 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       const rb = { 0: m20.bodiesBuffer, 1: m20.bodyAccumsBuffer, 2: m20.contactBodyMapBuffer,
         3: m24Contacts, 4: m24Counters, 5: m24Shapes,
         6: m24Joints, 7: m24Records, 8: m24Params, 9: m20.constraintsBuffer };
-      if (cfg.contactMode === "spheres") {
-        await m24RunPipeline("m24ClearContactState", Math.ceil(cfg.maxContacts / 64), rb);
-        await m24RunPipeline("m24ContactGen", [Math.ceil(cfg.maxBodies / 8), Math.ceil(cfg.maxBodies / 8)], rb);
+      if (profile.mode === "deterministic") {
+        // ---- M25 DETERMINISTIC forward path ---------------------------------
+        // Stable contact slots (upper-triangle pair ordinal), race-free
+        // scatter of uniquely-owned contribution records, and a fixed-order
+        // per-body f32 gather. Real physics is preserved: gravity, records,
+        // normal impulses, Coulomb friction and joints all execute with the
+        // same arithmetic as the FAST kernels. Only the *accumulation order*
+        // is made independent of GPU scheduling.
+        if (cfg.contactMode === "spheres") {
+          await m24RunPipeline("m24ClearContactState", Math.ceil(cfg.maxContacts / 64), rb);
+          await m25RunPipeline("m25ContactGen", [Math.ceil(cfg.maxBodies / 8), Math.ceil(cfg.maxBodies / 8)]);
+        }
+        await m24RunPipeline("m24ApplyGravity", Math.ceil(Math.max(1, liveBodies()) / 64), rb);
+        if (recordCount > 0) await m24RunPipeline("m24ApplyRecords", Math.ceil(recordCount / 64), rb);
+        if (cfg.contactMode === "spheres") {
+          await B.m20ConstraintPrep({ resources: m20, contactsBuffer: m24Contacts,
+            contactBodyMapBuffer: m20.contactBodyMapBuffer, constraintCount: cfg.maxContacts });
+        }
+        const recordTotal = cfg.maxContacts + reg.joints.length;
+        for (let it = 0; it < cfg.solverIterations; it++) {
+          await m25RunPipeline("m25ClearContrib", Math.ceil(Math.max(1, recordTotal) / 64));
+          if (reg.joints.length) await m25RunPipeline("m25SolveJoints", Math.ceil(reg.joints.length / 64));
+          if (cfg.contactMode === "spheres") await m25RunPipeline("m25ScatterImpulses", Math.ceil(cfg.maxContacts / 64));
+          await m25RunPipeline("m25GatherAccums", Math.ceil(Math.max(1, liveBodies()) / 64));
+          await m25RunPipeline("m25ApplyAccums", Math.ceil(Math.max(1, liveBodies()) / 64));
+        }
+        await B.m20BodyIntegration({ resources: m20, dt });
+      } else {
+        // ---- FAST path (pre-M25, byte-for-byte unchanged) -------------------
+        if (cfg.contactMode === "spheres") {
+          await m24RunPipeline("m24ClearContactState", Math.ceil(cfg.maxContacts / 64), rb);
+          await m24RunPipeline("m24ContactGen", [Math.ceil(cfg.maxBodies / 8), Math.ceil(cfg.maxBodies / 8)], rb);
+        }
+        await m24RunPipeline("m24ApplyGravity", Math.ceil(Math.max(1, liveBodies()) / 64), rb);
+        if (recordCount > 0) await m24RunPipeline("m24ApplyRecords", Math.ceil(recordCount / 64), rb);
+        if (cfg.contactMode === "spheres") {
+          await B.m20ConstraintPrep({ resources: m20, contactsBuffer: m24Contacts,
+            contactBodyMapBuffer: m20.contactBodyMapBuffer, constraintCount: cfg.maxContacts });
+        }
+        for (let it = 0; it < cfg.solverIterations; it++) {
+          await B.m20ClearAccums({ resources: m20 });
+          if (reg.joints.length) await m24RunPipeline("m24SolveJoints", Math.ceil(reg.joints.length / 64), rb);
+          if (cfg.contactMode === "spheres") await B.m20IterativeSolver({ resources: m20 });
+          await B.m20ApplyAccums({ resources: m20 });
+        }
+        await B.m20BodyIntegration({ resources: m20, dt });
       }
-      await m24RunPipeline("m24ApplyGravity", Math.ceil(Math.max(1, liveBodies()) / 64), rb);
-      if (recordCount > 0) await m24RunPipeline("m24ApplyRecords", Math.ceil(recordCount / 64), rb);
-      if (cfg.contactMode === "spheres") {
-        await B.m20ConstraintPrep({ resources: m20, contactsBuffer: m24Contacts,
-          contactBodyMapBuffer: m20.contactBodyMapBuffer, constraintCount: cfg.maxContacts });
-      }
-      for (let it = 0; it < cfg.solverIterations; it++) {
-        await B.m20ClearAccums({ resources: m20 });
-        if (reg.joints.length) await m24RunPipeline("m24SolveJoints", Math.ceil(reg.joints.length / 64), rb);
-        if (cfg.contactMode === "spheres") await B.m20IterativeSolver({ resources: m20 });
-        await B.m20ApplyAccums({ resources: m20 });
-      }
-      await B.m20BodyIntegration({ resources: m20, dt });
       if (m21 && reg.particleParams.some((p) => p.flags & 1)) {
         await B.runM21Step(m21, {
           dt, gravity: cfg.gravity, contactDistance: cfg.particleContactDistance,
@@ -8396,6 +9195,257 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
           queryShapes: reg.queryShapes.length };
       },
 
+      // ---- M25 determinism API ---------------------------------------------
+      // Hash the GPU state that actually drives physics. Padding (body word
+      // 21, constraint words 29..30) and scratch (contribution records /
+      // accumulator buffers) are intentionally excluded: only authoritative
+      // physics state feeds the canonical hash.
+      getDeterminismProfile() {
+        assertAlive();
+        return { ...profile, configHash, timestep: dt };
+      },
+
+      getDeterminismCapabilities() {
+        assertAlive();
+        const det = profile.mode === "deterministic";
+        const unsupportedReasons = [];
+        if (cfg.particleCapacity > 0) unsupportedReasons.push("M21 particle pipelines use order-dependent atomic float accumulation; explicitly unsupported in the deterministic profile (no silent fallback)");
+        if (cfg.maxDeformables > 0) unsupportedReasons.push("M22 deformable force assembly uses order-dependent atomic float accumulation; explicitly unsupported in the deterministic profile (no silent fallback)");
+        return {
+          physicsMode: profile.mode,
+          fixedTimeStep: profile.fixedTimeStep,
+          seed: profile.seed,
+          deterministicForwardPath: det,
+          tiers: {
+            A_sameDeviceBitwise: det ? "SUPPORTED_REQUIRED" : "FAST_PROFILE_NOT_BITWISE",
+            B_crossDeviceNumerical: "INVESTIGATED_NOT_GUARANTEED",
+            C_crossBackend: "REPORTED_ONLY_NOT_COMPARABLE",
+          },
+          subsystems: {
+            rigidBodies: det ? "DETERMINISTIC" : "FAST",
+            contacts: det ? "DETERMINISTIC_STABLE_ORDER" : "FAST",
+            joints: det ? "DETERMINISTIC_STABLE_ORDER" : "FAST",
+            m20Solver: det ? "DETERMINISTIC_FIXED_ORDER_GATHER" : "FAST_ATOMIC",
+            m21Particles: cfg.particleCapacity > 0 ? (det ? "UNSUPPORTED" : "FAST_ONLY") : "NOT_PRESENT",
+            m22Deformables: cfg.maxDeformables > 0 ? (det ? "UNSUPPORTED" : "FAST_ONLY") : "NOT_PRESENT",
+          },
+          unsupportedReasons,
+          device: { vendor: summary.vendor, architecture: summary.architecture,
+            device: summary.device, description: summary.description },
+        };
+      },
+
+      async hashState() {
+        assertAlive();
+        return submit(async () => {
+          const raw = await m25CaptureRaw();
+          return m25StateHashes(raw);
+        });
+      },
+
+      async captureDeterminismSnapshot() {
+        assertAlive();
+        return submit(async () => {
+          const raw = await m25CaptureRaw();
+          const hashes = m25StateHashes(raw);
+          const nBodies = liveBodies();
+          const nContacts = cfg.maxContacts;
+          const bits = {
+            scene: [raw.frame >>> 0, M25_F32_TO_U32(raw.time), raw.sceneGeneration >>> 0],
+            bodies: [], constraints: [], bodyMap: [], counters: [raw.counters[0] >>> 0, raw.counters[1] >>> 0],
+          };
+          const values = {
+            scene: { frame: raw.frame, time: raw.time, sceneGeneration: raw.sceneGeneration },
+            bodies: [], constraints: [], bodyMap: [], counters: [raw.counters[0], raw.counters[1]],
+          };
+          const identities = { bodies: [], constraints: [], bodyMap: [] };
+          for (let s = 0; s < nBodies; s++) {
+            const base = s * 22;
+            const rowBits = [];
+            const rowVals = {};
+            for (let w = 0; w < 21; w++) {
+              const word = raw.bodies[base + w] >>> 0;
+              rowBits.push(word);
+              rowVals[M25_BODY_FIELDS[w]] = w === 20 ? word : M25_U32_TO_F32(word);
+            }
+            bits.bodies.push(rowBits);
+            values.bodies.push(rowVals);
+            const regRow = reg.bodies[s];
+            identities.bodies.push(regRow ? `body[id=${regRow.id},gen=${regRow.generation},slot=${s}]` : `body[slot=${s}]`);
+          }
+          for (let c = 0; c < nContacts; c++) {
+            const base = c * 31;
+            const rowBits = [];
+            const rowVals = {};
+            for (let w = 0; w < 29; w++) {
+              const word = raw.constraints[base + w] >>> 0;
+              rowBits.push(word);
+              rowVals[M25_CONSTRAINT_FIELDS[w]] = M25_CONSTRAINT_U32_WORDS.has(w) ? word : M25_U32_TO_F32(word);
+            }
+            bits.constraints.push(rowBits);
+            values.constraints.push(rowVals);
+            identities.constraints.push(`constraint[contact=${c}]`);
+            bits.bodyMap.push([raw.bodyMap[c * 2] >>> 0, raw.bodyMap[c * 2 + 1] >>> 0]);
+            values.bodyMap.push([raw.bodyMap[c * 2], raw.bodyMap[c * 2 + 1]]);
+            identities.bodyMap.push(`contactBodyMap[contact=${c}]`);
+          }
+          return { frame: raw.frame, time: raw.time, sceneGeneration: raw.sceneGeneration,
+            timestep: dt, seed: profile.seed, physicsMode: profile.mode,
+            hashes, bits, values, identities };
+        });
+      },
+
+      // Pure JS comparison of two snapshots captured with
+      // captureDeterminismSnapshot(). Reports the earliest mismatch in scene,
+      // body, constraint, contact-map, then counter order with byte-, absolute-
+      // and relative-difference information. It is an exact (bitwise) check,
+      // deliberately distinct from any physical/numerical equivalence test.
+      findFirstDivergence(expected, actual) {
+        if (!expected || !actual || !expected.bits || !actual.bits) {
+          throw new TypeError("findFirstDivergence requires two captureDeterminismSnapshot() results");
+        }
+        const e = expected.bits, a = actual.bits;
+        const evalOne = (subsystem, identity, fieldName, eWord, aWord, eVal, aVal, eFrame) => {
+          const eb = eWord >>> 0, ab = aWord >>> 0;
+          if (eb === ab) return null;
+          const xor = (eb ^ ab) >>> 0;
+          let byteDiff = 0;
+          for (let b = 0; b < 4; b++) if ((xor >>> (b * 8)) & 0xff) byteDiff++;
+          const en = Number(eVal), an = Number(aVal);
+          const abs = Math.abs(en - an);
+          const rel = abs / Math.max(Math.abs(en), Math.abs(an), 1e-12);
+          return { found: true, frame: eFrame, subsystem, identity, field: fieldName,
+            expected: eVal, actual: aVal, byteDiff, absoluteDiff: abs, relativeDiff: rel,
+            expectedBits: m25HashHex(eb), actualBits: m25HashHex(ab) };
+        };
+        const frame = actual.frame;
+        // Scene fields.
+        const sceneFields = ["frame", "time", "sceneGeneration"];
+        for (let i = 0; i < 3; i++) {
+          const d = evalOne("scene", "scene", sceneFields[i], e.scene[i], a.scene[i],
+            [expected.frame, expected.time, expected.sceneGeneration][i],
+            [actual.frame, actual.time, actual.sceneGeneration][i], frame);
+          if (d) return d;
+        }
+        // Rigid bodies: slot-major, field-minor.
+        const nb = Math.min(e.bodies.length, a.bodies.length);
+        for (let s = 0; s < nb; s++) {
+          const id = (actual.identities?.bodies?.[s]) ?? `body[slot=${s}]`;
+          for (let w = 0; w < M25_BODY_FIELDS.length; w++) {
+            const d = evalOne("bodies", id, M25_BODY_FIELDS[w], e.bodies[s][w], a.bodies[s][w],
+              expected.values.bodies[s][M25_BODY_FIELDS[w]], actual.values.bodies[s][M25_BODY_FIELDS[w]], frame);
+            if (d) return d;
+          }
+        }
+        if (e.bodies.length !== a.bodies.length) {
+          return { found: true, frame, subsystem: "bodies", identity: "bodyCount", field: "count",
+            expected: e.bodies.length, actual: a.bodies.length, byteDiff: 4,
+            absoluteDiff: Math.abs(e.bodies.length - a.bodies.length), relativeDiff: 1,
+            expectedBits: m25HashHex(e.bodies.length), actualBits: m25HashHex(a.bodies.length) };
+        }
+        // Constraints: slot-major, field-minor.
+        const nc = Math.min(e.constraints.length, a.constraints.length);
+        for (let c = 0; c < nc; c++) {
+          const id = (actual.identities?.constraints?.[c]) ?? `constraint[contact=${c}]`;
+          for (let w = 0; w < M25_CONSTRAINT_FIELDS.length; w++) {
+            const d = evalOne("constraints", id, M25_CONSTRAINT_FIELDS[w], e.constraints[c][w], a.constraints[c][w],
+              expected.values.constraints[c][M25_CONSTRAINT_FIELDS[w]], actual.values.constraints[c][M25_CONSTRAINT_FIELDS[w]], frame);
+            if (d) return d;
+          }
+        }
+        // Stable contact body map.
+        const nm = Math.min(e.bodyMap.length, a.bodyMap.length);
+        for (let c = 0; c < nm; c++) {
+          const id = (actual.identities?.bodyMap?.[c]) ?? `contactBodyMap[contact=${c}]`;
+          for (let w = 0; w < 2; w++) {
+            const d = evalOne("contactBodyMap", id, w === 0 ? "bodyA" : "bodyB", e.bodyMap[c][w], a.bodyMap[c][w],
+              expected.values.bodyMap[c][w], actual.values.bodyMap[c][w], frame);
+            if (d) return d;
+          }
+        }
+        // Counters.
+        for (let i = 0; i < 2; i++) {
+          const d = evalOne("counters", "counters", i === 0 ? "counter0" : "counter1",
+            e.counters[i], a.counters[i], expected.values.counters[i], actual.values.counters[i], frame);
+          if (d) return d;
+        }
+        return { found: false, frame, note: "no exact divergence found" };
+      },
+
+      // Restore a checkpoint, advance to startFrame, then resimulate one frame
+      // at a time up to endFrame, comparing each canonical TotalStateHash with
+      // expectedHashes. Returns the first mismatching frame (or a clean result).
+      async bisectFirstDivergence(opts = {}) {
+        assertAlive();
+        const { checkpoint, startFrame, endFrame, expectedHashes } = opts;
+        if (!Number.isInteger(startFrame) || !Number.isInteger(endFrame) || startFrame < 0 || startFrame > endFrame) {
+          throw new RangeError("bisectFirstDivergence requires 0 <= startFrame <= endFrame (integers)");
+        }
+        if (checkpoint) await this.restoreCheckpoint(checkpoint);
+        while (frame < startFrame) await this.simulate();
+        const checks = [];
+        for (let f = startFrame; f <= endFrame; f++) {
+          while (frame < f) await this.simulate();
+          const actualHash = (await this.hashState()).totalStateHash;
+          const expectedHash = Array.isArray(expectedHashes) ? expectedHashes[f]
+            : (expectedHashes && (expectedHashes[String(f)] ?? expectedHashes[f]));
+          if (expectedHash !== undefined && expectedHash !== actualHash) {
+            return { found: true, frame: f, expected: expectedHash, actual: actualHash };
+          }
+          checks.push({ frame: f, hash: actualHash });
+        }
+        return { found: false, framesChecked: checks.length, hashes: checks };
+      },
+
+      // Validate a deterministic input trace. Every event must carry a unique,
+      // strictly increasing (frame, sequence) key, a live/stale-checked body
+      // handle, finite 3-vectors, and no conflicting operation pairs. No
+      // Math.random() or wall-clock source is consulted.
+      validateInputTrace(trace) {
+        if (!Array.isArray(trace)) throw new TypeError("input trace must be an array");
+        const seen = new Set();
+        let lastFrame = -1, lastSeq = -1;
+        const events = [];
+        for (const ev of trace) {
+          if (!ev || typeof ev !== "object") throw new TypeError("each trace event must be an object");
+          const f = ev.frame, s = ev.sequence, h = ev.body;
+          if (!Number.isInteger(f) || f < 0) throw new RangeError(`trace frame must be a non-negative integer, got ${f}`);
+          if (!Number.isInteger(s) || s < 0) throw new RangeError(`trace sequence must be a non-negative integer, got ${s}`);
+          const key = `${f}:${s}`;
+          if (seen.has(key)) throw new RangeError(`duplicate trace key ${key}`);
+          seen.add(key);
+          if (f < lastFrame || (f === lastFrame && s <= lastSeq)) throw new RangeError(`out-of-order trace event ${key}`);
+          lastFrame = f; lastSeq = s;
+          const row = h && bodyById.get(h.id);
+          if (!row || row.generation !== h.generation) throw new RangeError(`trace references unknown or stale body at ${key}`);
+          if (ev.impulse !== undefined && ev.force !== undefined) throw new RangeError(`conflicting impulse+force at ${key}`);
+          if (ev.angularImpulse !== undefined && ev.torque !== undefined) throw new RangeError(`conflicting angularImpulse+torque at ${key}`);
+          const lin = ev.impulse ?? ev.force ?? [0, 0, 0];
+          const ang = ev.angularImpulse ?? ev.torque ?? [0, 0, 0];
+          if (!Array.isArray(lin) || lin.length !== 3 || !lin.every(Number.isFinite)) throw new RangeError(`trace linear vector must be 3 finite numbers at ${key}`);
+          if (!Array.isArray(ang) || ang.length !== 3 || !ang.every(Number.isFinite)) throw new RangeError(`trace angular vector must be 3 finite numbers at ${key}`);
+          events.push({ frame: f, sequence: s, body: { id: h.id, generation: h.generation },
+            impulse: lin.slice(), angularImpulse: ang.slice() });
+        }
+        return { valid: true, count: events.length, events };
+      },
+
+      // Stateless, seed-derived RNG helpers (no Math.random / wall clock).
+      seededRandomAt(index) {
+        if (!Number.isInteger(index) || index < 0) throw new RangeError("RNG index must be a non-negative integer");
+        return m25RandomAt(profile.seed, index >>> 0);
+      },
+      createSeededRng(startIndex = 0) {
+        if (!Number.isInteger(startIndex) || startIndex < 0) throw new RangeError("RNG start index must be a non-negative integer");
+        let i = startIndex >>> 0;
+        const base = i;
+        return {
+          next() { return m25RandomAt(profile.seed, i++ >>> 0); },
+          get index() { return i; },
+          reset(j = base) { if (!Number.isInteger(j) || j < 0) throw new RangeError("RNG reset index must be non-negative"); i = j >>> 0; return this; },
+        };
+      },
+
       // ---- M23 scene-query wrappers (pose-synchronised) --------------------
       async raycast(descriptor) { assertAlive(); await syncQueryPoses(); return B.raycast(m23Scene, descriptor); },
       async raycastBatch(descriptors) { assertAlive(); await syncQueryPoses(); return B.raycastBatch(m23Scene, descriptors); },
@@ -8415,6 +9465,11 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         try { B.destroyM23Scene(m23Scene); } catch { /* best effort */ }
         for (const buf of [m24Contacts, m24Counters, m24Shapes, m24Joints, m24Records, m24Params, staging]) {
           if (buf) { try { buf.destroy(); } catch { /* best effort */ } }
+        }
+        if (m25) {
+          for (const buf of [m25.contribBuffer, m25.bodyAccumsBuffer]) {
+            if (buf) { try { buf.destroy(); } catch { /* best effort */ } }
+          }
         }
         m24Scenes.delete(scene);
         return { destroyed: true, id: scene.id, frame };
@@ -8439,10 +9494,12 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     physicsFeatures: ["aabb-broadphase", "px-default-simulation-filter-exact-probe", "sphere-sphere-penetration-probe",
       "sphere-sphere-contact-point-probe", "sphere-capsule-contact-point-probe", "sphere-box-contact-point-probe",
       "sphere-box-penetration-probe", "box-box-penetration-probe", "sphere-capsule-penetration-probe", "capsule-capsule-penetration-probe",
-      "checkpoint-rollback", "versioned-binary-checkpoints", "gpu-state-snapshot-restore"],
+      "checkpoint-rollback", "versioned-binary-checkpoints", "gpu-state-snapshot-restore",
+      "deterministic-forward-path", "canonical-state-hashing", "deterministic-input-trace"],
     supportsWebgpuBroadphase: true,
     supportsWebgpuSceneQueries: true,
     supportsWebgpuRollback: true,
+    supportsWebgpuDeterminism: true,
     supportsWebgpuSphereSpherePenetrationProbe: true,
     supportsWebgpuDefaultSimulationFilterProbe: true,
     supportsWebgpuFilteredPrimitivePenetrationProbe: true,
