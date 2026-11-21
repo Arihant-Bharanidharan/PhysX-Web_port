@@ -4868,6 +4868,1502 @@ fn m22CollideSurfaceSpheres(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 }
 `;
+
+// ===========================================================================
+// M23 — WebGPU scene queries (raycast / sweep / overlap).
+//
+// Five entry points share one scene/query buffer set. Each entry point uses
+// layout:auto, so its bind group must contain exactly the bindings that are
+// statically reachable from that entry point; every helper below is therefore
+// a pure function of its arguments and touches no module-scope binding.
+//
+//   m23Broadphase  per query: shape filtering + query-AABB vs shape-AABB,
+//                  appends (queryId, shapeIndex) through an atomic slot
+//                  allocator (also the pair-overflow guard).
+//   m23Count       per pair: deterministic narrowphase -> atomicAdd of
+//                  queryCount[qi] and state[0] (requiredHitCount).
+//   m23Scan        inclusive prefix of per-query counts -> queryOffset[qi],
+//                  so query qi's chunk-local exclusive base is
+//                  queryOffset[qi] - queryCount[qi].
+//   m23Write       re-runs the identical narrowphase, compacts the versioned
+//                  hit record through hitsBase + (offset - count) + cursor
+//                  (M19 count -> scan -> compact pattern).
+//   m23UpdateBase  hitsBase += queryOffset[last] (this chunk's required
+//                  total); zero counts/cursors/pairCount for the next chunk.
+//
+// Geometry semantics are direct ports of PhysX (see M23_VERIFICATION_REPORT).
+// ===========================================================================
+
+const M23_QUERY_WGSL = `
+struct M23Params {
+  shapeCount: u32,
+  queryStart: u32,
+  chunkQueryCount: u32,
+  pairCapacity: u32,
+  hitCapacity: u32,
+  pad0: u32,
+  pad1: u32,
+  pad2: u32,
+};
+
+// 30 x 4-byte words (120 bytes) per shape. All members are scalars so the WGSL
+// layout matches the host packing exactly (no implicit vec3 padding).
+// queryWord0..3 are the shape's PxFilterData query_filter words (snapshot
+// offset 48): the hardcoded filter equation in the broadphase consumes all
+// four, exactly like PhysX Sq::applyFilterEquation.
+struct M23Shape {
+  aabbMinX: f32, aabbMinY: f32, aabbMinZ: f32,
+  aabbMaxX: f32, aabbMaxY: f32, aabbMaxZ: f32,
+  geomType: u32, actorId: u32, flags: u32, queryWord0: u32,
+  queryWord1: u32, queryWord2: u32, queryWord3: u32, actorType: u32,
+  quatX: f32, quatY: f32, quatZ: f32, quatW: f32,
+  posX: f32, posY: f32, posZ: f32, reserved0: u32,
+  geom0: f32, geom1: f32, geom2: f32, geom3: f32,
+  pad0: u32, pad1: u32, pad2: u32, pad3: u32,
+};
+
+// 28 x 4-byte words (112 bytes) per query. word0..3 are the query's
+// PxQueryFilterData.data words (PxQueryFilterData::data.word0..word3); the
+// broadphase applies the same hardcoded equation PhysX uses.
+struct M23Query {
+  kind: u32, geom: u32, hitFlags: u32, queryFlags: u32,
+  maxDist: f32,
+  originX: f32, originY: f32, originZ: f32,
+  dirX: f32, dirY: f32, dirZ: f32,
+  quatX: f32, quatY: f32, quatZ: f32, quatW: f32,
+  radius: f32, halfHeight: f32,
+  halfExtX: f32, halfExtY: f32, halfExtZ: f32,
+  word0: u32, word1: u32, word2: u32, word3: u32,
+  ignoreActor: u32, maxHits: u32, pad0: u32, pad1: u32,
+};
+
+// 16 x 4-byte words (64 bytes) per hit record.
+struct M23Hit {
+  version: u32, queryId: u32, actorId: u32, shapeId: u32,
+  hitType: u32, faceIndex: u32, validity: u32, distance: f32,
+  posX: f32, posY: f32, posZ: f32,
+  nrmX: f32, nrmY: f32, nrmZ: f32,
+  status: u32, pad0: u32,
+};
+
+struct M23N {
+  hit: u32, dist: f32,
+  px: f32, py: f32, pz: f32,
+  nx: f32, ny: f32, nz: f32,
+  valid: u32, status: u32,
+};
+
+struct M23Gap {
+  gap: f32,
+  wx: f32, wy: f32, wz: f32,
+  px: f32, py: f32, pz: f32,
+};
+
+struct M23Box { mn: vec3<f32>, mx: vec3<f32> };
+struct M23Pair { ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32 };
+struct M23AABBRes { rval: u32, t: f32, cx: f32, cy: f32, cz: f32 };
+struct M23RayCap { count: u32, t: f32 };
+
+@group(0) @binding(0) var<uniform> m23p: M23Params;
+@group(0) @binding(1) var<storage, read> m23shapes: array<M23Shape>;
+@group(0) @binding(2) var<storage, read> m23queries: array<M23Query>;
+@group(0) @binding(3) var<storage, read_write> m23pairs: array<u32>;
+@group(0) @binding(4) var<storage, read_write> m23state: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> m23qcount: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> m23qoffset: array<u32>;
+@group(0) @binding(7) var<storage, read_write> m23hitsBase: atomic<u32>;
+@group(0) @binding(8) var<storage, read_write> m23qcursor: array<atomic<u32>>;
+@group(0) @binding(9) var<storage, read_write> m23hits: array<M23Hit>;
+@group(0) @binding(10) var<storage, read_write> m23pairCount: atomic<u32>;
+
+// ------------------------------------------------------------------ helpers
+
+fn m23QRot(qx: f32, qy: f32, qz: f32, qw: f32, v: vec3<f32>) -> vec3<f32> {
+  let qv = vec3<f32>(qx, qy, qz);
+  let tt = 2.0 * cross(qv, v);
+  return v + qw * tt + cross(qv, tt);
+}
+
+// PhysX PxQuat::rotateInv rotates by the conjugate (quaternions are unit by
+// contract); we mirror that exactly instead of dividing by |q|^2.
+fn m23QRotInv(qx: f32, qy: f32, qz: f32, qw: f32, v: vec3<f32>) -> vec3<f32> {
+  return m23QRot(-qx, -qy, -qz, qw, v);
+}
+
+fn m23Miss() -> M23N {
+  var r: M23N;
+  r.hit = 0u;
+  r.dist = 0.0;
+  r.px = 0.0; r.py = 0.0; r.pz = 0.0;
+  r.nx = 0.0; r.ny = 0.0; r.nz = 0.0;
+  r.valid = 0u;
+  r.status = 0u;
+  return r;
+}
+
+// Unit witness direction pointing from the target core to the query core.
+// PhysX reports the target->sweeper normal for sweeps; degenerate witness
+// pairs only occur for initially-overlapping or zero-clearance contacts,
+// where the caller overrides the normal with -unitDir anyway.
+fn m23SafeW(diff: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+  let ll = length(diff);
+  if (ll > 1e-12) { return diff / ll; }
+  if (dot(dir, dir) > 1e-12) { return -dir; }
+  return vec3<f32>(0.0, 0.0, 1.0);
+}
+
+fn m23BoxClamp(cx: f32, cy: f32, cz: f32,
+               qx: f32, qy: f32, qz: f32, qw: f32,
+               hex: f32, hey: f32, hez: f32,
+               p: vec3<f32>) -> vec3<f32> {
+  let c = vec3<f32>(cx, cy, cz);
+  let lp = m23QRotInv(qx, qy, qz, qw, p - c);
+  let cl = clamp(lp, vec3<f32>(-hex, -hey, -hez), vec3<f32>(hex, hey, hez));
+  return c + m23QRot(qx, qy, qz, qw, cl);
+}
+
+fn m23BoxSupport(qx: f32, qy: f32, qz: f32, qw: f32,
+                 hex: f32, hey: f32, hez: f32, u: vec3<f32>) -> f32 {
+  let a0 = m23QRot(qx, qy, qz, qw, vec3<f32>(1.0, 0.0, 0.0));
+  let a1 = m23QRot(qx, qy, qz, qw, vec3<f32>(0.0, 1.0, 0.0));
+  let a2 = m23QRot(qx, qy, qz, qw, vec3<f32>(0.0, 0.0, 1.0));
+  return hex * abs(dot(u, a0)) + hey * abs(dot(u, a1)) + hez * abs(dot(u, a2));
+}
+
+// GuDistancePointSegment.h:distancePointSegmentSquaredInternal — squared
+// distance plus the clamped segment parameter.
+fn m23DistSegSq(p0: vec3<f32>, p1: vec3<f32>, point: vec3<f32>) -> vec2<f32> {
+  let sd = p1 - p0;
+  let diff = point - p0;
+  var ft = dot(diff, sd);
+  var d2 = diff;
+  if (ft <= 0.0) {
+    ft = 0.0;
+  } else {
+    let sqrLen = dot(sd, sd);
+    if (ft >= sqrLen) {
+      ft = 1.0;
+      d2 = diff - sd;
+    } else {
+      ft = ft / sqrLen;
+      d2 = diff - ft * sd;
+    }
+  }
+  return vec2<f32>(dot(d2, d2), ft);
+}
+
+// Ericson, Real-Time Collision Detection — closest points of two segments.
+fn m23SegSeg(p0: vec3<f32>, p1: vec3<f32>, q0: vec3<f32>, q1: vec3<f32>) -> M23Pair {
+  let d1 = p1 - p0;
+  let d2 = q1 - q0;
+  let rr = p0 - q0;
+  let a = dot(d1, d1);
+  let e = dot(d2, d2);
+  let f = dot(d2, rr);
+  var s = 0.0;
+  var t = 0.0;
+  if (a <= 1e-20 && e <= 1e-20) {
+    s = 0.0; t = 0.0;
+  } else if (a <= 1e-20) {
+    s = 0.0; t = clamp(f / e, 0.0, 1.0);
+  } else if (e <= 1e-20) {
+    t = 0.0; s = clamp(-dot(d1, rr) / a, 0.0, 1.0);
+  } else {
+    let c = dot(d1, rr);
+    let b = dot(d1, d2);
+    let denom = a * e - b * b;
+    if (denom != 0.0) {
+      s = clamp((b * f - c * e) / denom, 0.0, 1.0);
+    } else {
+      s = 0.0;
+    }
+    t = (b * s + f) / e;
+    if (t < 0.0) {
+      t = 0.0; s = clamp(-c / a, 0.0, 1.0);
+    } else if (t > 1.0) {
+      t = 1.0; s = clamp((b - c) / a, 0.0, 1.0);
+    }
+  }
+  var res: M23Pair;
+  let pa = p0 + d1 * s;
+  let pb = q0 + d2 * t;
+  res.ax = pa.x; res.ay = pa.y; res.az = pa.z;
+  res.bx = pb.x; res.by = pb.y; res.bz = pb.z;
+  return res;
+}
+
+// Golden-section minimisation of |x(l) - clampBox(x(l))| over the segment.
+// f(l) is convex (distance from a point moving on a line to a fixed convex
+// set), 48 iterations resolve l to ~3.3e-10 of the parameter range.
+// Returns (segment point, box point).
+fn m23SegBox(s0: vec3<f32>, s1: vec3<f32>,
+             cx: f32, cy: f32, cz: f32,
+             qx: f32, qy: f32, qz: f32, qw: f32,
+             hex: f32, hey: f32, hez: f32) -> M23Pair {
+  let seg = s1 - s0;
+  var lo = 0.0;
+  var hi = 1.0;
+  let phi = 0.6180339887;
+  var x1 = lo + (1.0 - phi) * (hi - lo);
+  var x2 = lo + phi * (hi - lo);
+  var p1 = s0 + seg * x1;
+  var f1 = length(p1 - m23BoxClamp(cx, cy, cz, qx, qy, qz, qw, hex, hey, hez, p1));
+  var p2 = s0 + seg * x2;
+  var f2 = length(p2 - m23BoxClamp(cx, cy, cz, qx, qy, qz, qw, hex, hey, hez, p2));
+  for (var i = 0u; i < 48u; i = i + 1u) {
+    if (f1 < f2) {
+      hi = x2;
+      x2 = x1;
+      p2 = p1;
+      f2 = f1;
+      x1 = lo + (1.0 - phi) * (hi - lo);
+      p1 = s0 + seg * x1;
+      f1 = length(p1 - m23BoxClamp(cx, cy, cz, qx, qy, qz, qw, hex, hey, hez, p1));
+    } else {
+      lo = x1;
+      x1 = x2;
+      p1 = p2;
+      f1 = f2;
+      x2 = lo + phi * (hi - lo);
+      p2 = s0 + seg * x2;
+      f2 = length(p2 - m23BoxClamp(cx, cy, cz, qx, qy, qz, qw, hex, hey, hez, p2));
+    }
+  }
+  var res: M23Pair;
+  var best = p2;
+  if (f1 <= f2) { best = p1; }
+  let bp = m23BoxClamp(cx, cy, cz, qx, qy, qz, qw, hex, hey, hez, best);
+  res.ax = best.x; res.ay = best.y; res.az = best.z;
+  res.bx = bp.x; res.by = bp.y; res.bz = bp.z;
+  return res;
+}
+
+// Exact port of Gu::rayAABBIntersect2 (RAYAABB_EPSILON = 1e-5).
+// rval 0 = miss, 1 = origin inside, 1 + faceIndex otherwise.
+fn m23RayAABB2(mn: vec3<f32>, mx: vec3<f32>, org: vec3<f32>, dv: vec3<f32>) -> M23AABBRes {
+  var res: M23AABBRes;
+  res.rval = 0u;
+  res.t = 0.0;
+  res.cx = org.x; res.cy = org.y; res.cz = org.z;
+  var inside = true;
+  var mt = vec3<f32>(-1.0, -1.0, -1.0);
+  var co = org;
+  if (org.x < mn.x) {
+    co = vec3<f32>(mn.x, co.y, co.z);
+    inside = false;
+    if (dv.x != 0.0) { mt = vec3<f32>((mn.x - org.x) / dv.x, mt.y, mt.z); }
+  } else if (org.x > mx.x) {
+    co = vec3<f32>(mx.x, co.y, co.z);
+    inside = false;
+    if (dv.x != 0.0) { mt = vec3<f32>((mx.x - org.x) / dv.x, mt.y, mt.z); }
+  }
+  if (org.y < mn.y) {
+    co = vec3<f32>(co.x, mn.y, co.z);
+    inside = false;
+    if (dv.y != 0.0) { mt = vec3<f32>(mt.x, (mn.y - org.y) / dv.y, mt.z); }
+  } else if (org.y > mx.y) {
+    co = vec3<f32>(co.x, mx.y, co.z);
+    inside = false;
+    if (dv.y != 0.0) { mt = vec3<f32>(mt.x, (mx.y - org.y) / dv.y, mt.z); }
+  }
+  if (org.z < mn.z) {
+    co = vec3<f32>(co.x, co.y, mn.z);
+    inside = false;
+    if (dv.z != 0.0) { mt = vec3<f32>(mt.x, mt.y, (mn.z - org.z) / dv.z); }
+  } else if (org.z > mx.z) {
+    co = vec3<f32>(co.x, co.y, mx.z);
+    inside = false;
+    if (dv.z != 0.0) { mt = vec3<f32>(mt.x, mt.y, (mx.z - org.z) / dv.z); }
+  }
+  if (inside) {
+    res.rval = 1u;
+    res.t = 0.0;
+    res.cx = org.x; res.cy = org.y; res.cz = org.z;
+    return res;
+  }
+  var which = 0u;
+  var best = mt.x;
+  if (mt.y > best) { which = 1u; best = mt.y; }
+  if (mt.z > best) { which = 2u; best = mt.z; }
+  if (best < 0.0) { return res; }
+  var cc = co;
+  if (which != 0u) { cc = vec3<f32>(org.x + best * dv.x, cc.y, cc.z); }
+  if (which != 1u) { cc = vec3<f32>(cc.x, org.y + best * dv.y, cc.z); }
+  if (which != 2u) { cc = vec3<f32>(cc.x, cc.y, org.z + best * dv.z); }
+  if (cc.x < mn.x - 0.00001 || cc.x > mx.x + 0.00001) { return res; }
+  if (cc.y < mn.y - 0.00001 || cc.y > mx.y + 0.00001) { return res; }
+  if (cc.z < mn.z - 0.00001 || cc.z > mx.z + 0.00001) { return res; }
+  res.rval = 1u + which;
+  res.t = best;
+  res.cx = cc.x; res.cy = cc.y; res.cz = cc.z;
+  return res;
+}
+
+// ------------------------------------------------------- raycast primitives
+
+// GuIntersectionRayCapsule.cpp static intersectRaySphere (tmin only).
+fn m23RaySphereT(ro: vec3<f32>, rd: vec3<f32>, center: vec3<f32>, rad2: f32) -> M23RayCap {
+  var res: M23RayCap;
+  res.count = 0u;
+  res.t = 0.0;
+  let co = ro - center;
+  let a = dot(rd, rd);
+  let b = 2.0 * dot(co, rd);
+  let c = dot(co, co) - rad2;
+  let disc = b * b - 4.0 * a * c;
+  if (disc < 0.0) { return res; }
+  let inv2a = 1.0 / (2.0 * a);
+  let sq = sqrt(disc);
+  var tmin = (-b - sq) * inv2a;
+  var tmax = (-b + sq) * inv2a;
+  if (tmin > tmax) { let tmp = tmin; tmin = tmax; tmax = tmp; }
+  res.count = 1u;
+  res.t = tmin;
+  return res;
+}
+
+// Exact port of Gu::intersectRayCapsuleInternal (count is always 0 or 1).
+fn m23RayCapsuleInternal(ro: vec3<f32>, rd: vec3<f32>,
+                         p0: vec3<f32>, p1: vec3<f32>, rad: f32) -> M23RayCap {
+  var res: M23RayCap;
+  res.count = 0u;
+  res.t = 0.0;
+  let rad2 = rad * rad;
+  let ab = p1 - p0;
+  let ao = ro - p0;
+  let abd = dot(ab, rd);
+  let aba = dot(ab, ao);
+  let abab = dot(ab, ab);
+  var inv = 0.0;
+  if (abab != 0.0) { inv = 1.0 / abab; }
+  let m = abd * inv;
+  let n = aba * inv;
+  let qq = rd - ab * m;
+  let rr = ao - ab * n;
+  let a = dot(qq, qq);
+  let b = 2.0 * dot(qq, rr);
+  let c = dot(rr, rr) - rad2;
+  if (a == 0.0) {
+    let s0 = m23RaySphereT(ro, rd, p0, rad2);
+    let s1 = m23RaySphereT(ro, rd, p1, rad2);
+    if (s0.count == 0u || s1.count == 0u) { return res; }
+    res.count = 1u;
+    res.t = min(s0.t, s1.t);
+    return res;
+  }
+  let disc = b * b - 4.0 * a * c;
+  if (disc < 0.0) { return res; }
+  let inv2a = 1.0 / (2.0 * a);
+  let sq = sqrt(disc);
+  var tmin = (-b - sq) * inv2a;
+  var tmax = (-b + sq) * inv2a;
+  if (tmin > tmax) { let tmp = tmin; tmin = tmax; tmax = tmp; }
+  let tk1 = tmin * m + n;
+  if (tk1 < 0.0) {
+    let s = m23RaySphereT(ro, rd, p0, rad2);
+    if (s.count == 0u) { return res; }
+    res.count = 1u; res.t = s.t;
+    return res;
+  }
+  if (tk1 > 1.0) {
+    let s = m23RaySphereT(ro, rd, p1, rad2);
+    if (s.count == 0u) { return res; }
+    res.count = 1u; res.t = s.t;
+    return res;
+  }
+  res.count = 1u;
+  res.t = tmin;
+  return res;
+}
+
+// GuRaycastTests.cpp ports. hitFlags is PxHitFlag: bit0 ePOSITION, bit1 eNORMAL.
+fn m23Raycast(q: M23Query, sh: M23Shape) -> M23N {
+  var r = m23Miss();
+  let o = vec3<f32>(q.originX, q.originY, q.originZ);
+  let d = vec3<f32>(q.dirX, q.dirY, q.dirZ);
+  let maxD = q.maxDist;
+  let hf = q.hitFlags;
+  let gt = sh.geomType;
+  let c = vec3<f32>(sh.posX, sh.posY, sh.posZ);
+
+  if (gt == 1u) {
+    // raycast_sphere: intersectRaySphere wrapper + basic, GU_RAY_SURFACE_OFFSET 10.
+    let rad = sh.geom0;
+    var l = max(0.0, length(o - c) - rad - 10.0);
+    let o2 = o + d * l;
+    let len2 = maxD - l;
+    var dist = 0.0;
+    var hp = o2;
+    var ok = false;
+    let offset = c - o2;
+    let rayDist = dot(d, offset);
+    let off2 = dot(offset, offset);
+    let rad2 = rad * rad;
+    if (off2 <= rad2) {
+      hp = o2;
+      dist = 0.0;
+      ok = true;
+    } else if (!(rayDist <= 0.0 || (rayDist - len2) > rad)) {
+      let dd = rad2 - (off2 - rayDist * rayDist);
+      if (dd >= 0.0) {
+        let dd0 = rayDist - sqrt(dd);
+        if (dd0 <= len2) {
+          dist = dd0;
+          hp = o2 + d * dist;
+          ok = true;
+        }
+      }
+    }
+    if (!ok) { return r; }
+    dist = dist + l;
+    r.hit = 1u;
+    r.dist = dist;
+    r.px = hp.x; r.py = hp.y; r.pz = hp.z;
+    r.valid = 1u;
+    if ((hf & 2u) != 0u) {
+      if (dist == 0.0) {
+        r.nx = -d.x; r.ny = -d.y; r.nz = -d.z;
+      } else {
+        let n = normalize(hp - c);
+        r.nx = n.x; r.ny = n.y; r.nz = n.z;
+      }
+      r.valid = 3u;
+    }
+    return r;
+  }
+
+  if (gt == 2u) {
+    // raycast_capsule: getCapsuleSegment + intersectRayCapsule wrapper.
+    let rad = sh.geom0;
+    let axis = m23QRot(sh.quatX, sh.quatY, sh.quatZ, sh.quatW,
+                       vec3<f32>(1.0, 0.0, 0.0)) * sh.geom1;
+    let p0 = c + axis;
+    let p1 = c - axis;
+    var l = sqrt(m23DistSegSq(p0, p1, o).x) - rad;
+    if (l <= 0.0) {
+      r.hit = 1u;
+      r.dist = 0.0;
+      r.px = o.x; r.py = o.y; r.pz = o.z;
+      r.valid = 1u;
+      if ((hf & 2u) != 0u) {
+        r.nx = -d.x; r.ny = -d.y; r.nz = -d.z;
+        r.valid = 3u;
+      }
+      return r;
+    }
+    if (l > 10.0) { l = l - 10.0; } else { l = 0.0; }
+    let inner = m23RayCapsuleInternal(o + d * l, d, p0, p1, rad);
+    if (inner.count == 0u) { return r; }
+    let t = inner.t + l;
+    if (t < 0.0 || t > maxD) { return r; }
+    r.hit = 1u;
+    r.dist = t;
+    let pos = o + d * t;
+    r.px = pos.x; r.py = pos.y; r.pz = pos.z;
+    r.valid = 1u;
+    if ((hf & 2u) != 0u) {
+      if (t == 0.0) {
+        r.nx = -d.x; r.ny = -d.y; r.nz = -d.z;
+      } else {
+        let ds = m23DistSegSq(p0, p1, pos);
+        let cpt = p0 + (p1 - p0) * ds.y;
+        let nv = pos - cpt;
+        let nl = length(nv);
+        if (nl > 1e-20) { r.nx = nv.x / nl; r.ny = nv.y / nl; r.nz = nv.z / nl; }
+      }
+      r.valid = 3u;
+    }
+    return r;
+  }
+
+  if (gt == 3u) {
+    // raycast_box: local-space rayAABBIntersect2, conditional validity flags.
+    let he = vec3<f32>(sh.geom0, sh.geom1, sh.geom2);
+    let lorg = m23QRotInv(sh.quatX, sh.quatY, sh.quatZ, sh.quatW, o - c);
+    let ldir = m23QRotInv(sh.quatX, sh.quatY, sh.quatZ, sh.quatW, d);
+    let ab = m23RayAABB2(-he, he, lorg, ldir);
+    if (ab.rval == 0u) { return r; }
+    if (ab.t > maxD) { return r; }
+    r.hit = 1u;
+    r.dist = ab.t;
+    r.valid = 0u;
+    if ((hf & 1u) != 0u) {
+      var wp = o;
+      if (ab.t != 0.0) {
+        wp = c + m23QRot(sh.quatX, sh.quatY, sh.quatZ, sh.quatW,
+                         vec3<f32>(ab.cx, ab.cy, ab.cz));
+      }
+      r.px = wp.x; r.py = wp.y; r.pz = wp.z;
+      r.valid = 1u;
+    }
+    if ((hf & 2u) != 0u) {
+      if (ab.t == 0.0) {
+        r.nx = -d.x; r.ny = -d.y; r.nz = -d.z;
+      } else {
+        let axisIdx = ab.rval - 1u;
+        var sgn = 1.0;
+        if (axisIdx == 0u) { sgn = select(-1.0, 1.0, ab.cx > 0.0); }
+        else if (axisIdx == 1u) { sgn = select(-1.0, 1.0, ab.cy > 0.0); }
+        else { sgn = select(-1.0, 1.0, ab.cz > 0.0); }
+        var nl = vec3<f32>(0.0, 0.0, 0.0);
+        if (axisIdx == 0u) { nl = vec3<f32>(sgn, 0.0, 0.0); }
+        else if (axisIdx == 1u) { nl = vec3<f32>(0.0, sgn, 0.0); }
+        else { nl = vec3<f32>(0.0, 0.0, sgn); }
+        let wn = m23QRot(sh.quatX, sh.quatY, sh.quatZ, sh.quatW, nl);
+        r.nx = wn.x; r.ny = wn.y; r.nz = wn.z;
+      }
+      r.valid = r.valid | 2u;
+    }
+    return r;
+  }
+
+  if (gt == 4u) {
+    // raycast_plane: backface cull first, then intersectRayPlane (1e-7).
+    // PxHitFlags are always ePOSITION|eNORMAL regardless of the request.
+    let n = m23QRot(sh.quatX, sh.quatY, sh.quatZ, sh.quatW, vec3<f32>(1.0, 0.0, 0.0));
+    let dpl = -dot(n, c);
+    let dn = dot(d, n);
+    if (dn >= 0.0) { return r; }
+    if (dn > -1e-7) { return r; }
+    let distAlong = -(dot(n, o) + dpl) / dn;
+    if (distAlong < 0.0 || distAlong > maxD) { return r; }
+    r.hit = 1u;
+    r.dist = distAlong;
+    let wp = o + d * distAlong;
+    r.px = wp.x; r.py = wp.y; r.pz = wp.z;
+    r.nx = n.x; r.ny = n.y; r.nz = n.z;
+    r.valid = 3u;
+    return r;
+  }
+
+  return r; // unsupported target geometry: never a candidate
+}
+
+// ------------------------------------------------- sweep / overlap clearance
+
+// Signed clearance between the query geometry translated by dir*t and the
+// target shape, plus the witness normal (target -> query) and the impact
+// point on the target surface. f(t) is convex for every supported pair:
+//   dist(A0 + d t, B) = dist(-d t, A0 - B)  (Minkowski difference),
+//   and half-space gaps are affine because every point of A translates by d t.
+fn m23GapEval(q: M23Query, sh: M23Shape, t: f32) -> M23Gap {
+  var g: M23Gap;
+  g.gap = 0.0;
+  g.wx = 0.0; g.wy = 0.0; g.wz = 0.0;
+  g.px = 0.0; g.py = 0.0; g.pz = 0.0;
+
+  let dir = vec3<f32>(q.dirX, q.dirY, q.dirZ);
+  let cA = vec3<f32>(q.originX, q.originY, q.originZ) + dir * t;
+  let aq = vec4<f32>(q.quatX, q.quatY, q.quatZ, q.quatW);
+  let bq = vec4<f32>(sh.quatX, sh.quatY, sh.quatZ, sh.quatW);
+  let cB = vec3<f32>(sh.posX, sh.posY, sh.posZ);
+  let gt = sh.geomType;
+  let qg = q.geom;
+
+  // ---- plane target: half-space gap, affine in t (getPlane(pose)) --------
+  if (gt == 4u) {
+    let n = m23QRot(sh.quatX, sh.quatY, sh.quatZ, sh.quatW, vec3<f32>(1.0, 0.0, 0.0));
+    let dpl = -dot(n, cB);
+    var xs = cA;
+    var rad = 0.0;
+    if (qg == 1u) {
+      xs = cA;
+      rad = q.radius;
+    } else if (qg == 2u) {
+      let ax = m23QRot(aq.x, aq.y, aq.z, aq.w, vec3<f32>(1.0, 0.0, 0.0)) * q.halfHeight;
+      let pa = cA + ax;
+      let pb = cA - ax;
+      xs = select(pb, pa, dot(n, pa) <= dot(n, pb));
+      rad = q.radius;
+    } else {
+      xs = cA - n * m23BoxSupport(aq.x, aq.y, aq.z, aq.w,
+                                  q.halfExtX, q.halfExtY, q.halfExtZ, n);
+      rad = 0.0;
+    }
+    g.gap = dot(n, xs) + dpl - rad;
+    g.wx = n.x; g.wy = n.y; g.wz = n.z;
+    let p = xs - n * rad;
+    g.px = p.x; g.py = p.y; g.pz = p.z;
+    return g;
+  }
+
+  // ---- box-box: exact SAT gap (max of |affine| - constant, convex) ------
+  if (qg == 3u && gt == 3u) {
+    var axes: array<vec3<f32>, 42>;
+    let a0 = m23QRot(aq.x, aq.y, aq.z, aq.w, vec3<f32>(1.0, 0.0, 0.0));
+    let a1 = m23QRot(aq.x, aq.y, aq.z, aq.w, vec3<f32>(0.0, 1.0, 0.0));
+    let a2 = m23QRot(aq.x, aq.y, aq.z, aq.w, vec3<f32>(0.0, 0.0, 1.0));
+    let b0 = m23QRot(bq.x, bq.y, bq.z, bq.w, vec3<f32>(1.0, 0.0, 0.0));
+    let b1 = m23QRot(bq.x, bq.y, bq.z, bq.w, vec3<f32>(0.0, 1.0, 0.0));
+    let b2 = m23QRot(bq.x, bq.y, bq.z, bq.w, vec3<f32>(0.0, 0.0, 1.0));
+    axes[0] = a0; axes[1] = a1; axes[2] = a2;
+    axes[3] = b0; axes[4] = b1; axes[5] = b2;
+    var k = 6u;
+    for (var i = 0u; i < 3u; i = i + 1u) {
+      for (var j = 0u; j < 3u; j = j + 1u) {
+        var ai = a0;
+        if (i == 1u) { ai = a1; }
+        if (i == 2u) { ai = a2; }
+        var bj = b0;
+        if (j == 1u) { bj = b1; }
+        if (j == 2u) { bj = b2; }
+        axes[k] = cross(ai, bj);
+        k = k + 1u;
+      }
+    }
+    let cAB = cA - cB;
+    var best = -1e30;
+    var bw = vec3<f32>(0.0, 0.0, 1.0);
+    for (var i = 0u; i < 42u; i = i + 1u) {
+      let raw = axes[i];
+      let ul = length(raw);
+      if (ul < 1e-6) { continue; }
+      let u = raw / ul;
+      let proj = dot(cAB, u);
+      let sep = abs(proj)
+        - m23BoxSupport(aq.x, aq.y, aq.z, aq.w, q.halfExtX, q.halfExtY, q.halfExtZ, u)
+        - m23BoxSupport(bq.x, bq.y, bq.z, bq.w, sh.geom0, sh.geom1, sh.geom2, u);
+      if (sep > best) {
+        best = sep;
+        if (proj >= 0.0) { bw = u; } else { bw = -u; }
+      }
+    }
+    g.gap = best;
+    g.wx = bw.x; g.wy = bw.y; g.wz = bw.z;
+    let hAw = m23BoxSupport(aq.x, aq.y, aq.z, aq.w, q.halfExtX, q.halfExtY, q.halfExtZ, bw);
+    let hBw = m23BoxSupport(bq.x, bq.y, bq.z, bq.w, sh.geom0, sh.geom1, sh.geom2, bw);
+    let pa = cA - bw * hAw;
+    let pb = cB + bw * hBw;
+    let mid = 0.5 * (pa + pb);
+    g.px = mid.x; g.py = mid.y; g.pz = mid.z;
+    return g;
+  }
+
+  // ---- witness points ---------------------------------------------------
+  var a = cA;
+  var b = cB;
+  var radSum = 0.0;
+  var tRad = 0.0;
+
+  var q0 = cA;
+  var q1 = cA;
+  if (qg == 2u) {
+    let ax = m23QRot(aq.x, aq.y, aq.z, aq.w, vec3<f32>(1.0, 0.0, 0.0)) * q.halfHeight;
+    q0 = cA + ax;
+    q1 = cA - ax;
+  }
+
+  var t0 = cB;
+  var t1 = cB;
+  var rB = 0.0;
+  if (gt == 1u) {
+    rB = sh.geom0;
+  } else if (gt == 2u) {
+    rB = sh.geom0;
+    let ax = m23QRot(bq.x, bq.y, bq.z, bq.w, vec3<f32>(1.0, 0.0, 0.0)) * sh.geom1;
+    t0 = cB + ax;
+    t1 = cB - ax;
+  }
+
+  if (qg == 1u) {
+    // sphere sweeper: witness a is the (translating) centre.
+    a = cA;
+    if (gt == 1u) {
+      b = cB;
+      radSum = q.radius + rB;
+      tRad = rB;
+    } else if (gt == 2u) {
+      let ds = m23DistSegSq(t0, t1, cA);
+      b = t0 + (t1 - t0) * ds.y;
+      radSum = q.radius + rB;
+      tRad = rB;
+    } else {
+      b = m23BoxClamp(sh.posX, sh.posY, sh.posZ, bq.x, bq.y, bq.z, bq.w,
+                      sh.geom0, sh.geom1, sh.geom2, cA);
+      radSum = q.radius;
+      tRad = 0.0;
+    }
+  } else if (qg == 2u) {
+    // capsule sweeper: witness a is a point on the (translating) segment.
+    if (gt == 1u) {
+      let ds = m23DistSegSq(q0, q1, cB);
+      a = q0 + (q1 - q0) * ds.y;
+      b = cB;
+      radSum = q.radius + rB;
+      tRad = rB;
+    } else if (gt == 2u) {
+      let pr = m23SegSeg(q0, q1, t0, t1);
+      a = vec3<f32>(pr.ax, pr.ay, pr.az);
+      b = vec3<f32>(pr.bx, pr.by, pr.bz);
+      radSum = q.radius + rB;
+      tRad = rB;
+    } else {
+      let pr = m23SegBox(q0, q1, sh.posX, sh.posY, sh.posZ,
+                         bq.x, bq.y, bq.z, bq.w, sh.geom0, sh.geom1, sh.geom2);
+      a = vec3<f32>(pr.ax, pr.ay, pr.az);
+      b = vec3<f32>(pr.bx, pr.by, pr.bz);
+      radSum = q.radius;
+      tRad = 0.0;
+    }
+  } else {
+    // box sweeper: witness a is the support point of the box toward the target.
+    if (gt == 1u) {
+      b = cB;
+      a = m23BoxClamp(q.originX + dir.x * t, q.originY + dir.y * t, q.originZ + dir.z * t,
+                      aq.x, aq.y, aq.z, aq.w, q.halfExtX, q.halfExtY, q.halfExtZ, cB);
+      radSum = rB;
+      tRad = rB;
+    } else if (gt == 2u) {
+      let pr = m23SegBox(t0, t1, q.originX + dir.x * t, q.originY + dir.y * t,
+                         q.originZ + dir.z * t, aq.x, aq.y, aq.z, aq.w,
+                         q.halfExtX, q.halfExtY, q.halfExtZ);
+      b = vec3<f32>(pr.ax, pr.ay, pr.az);
+      a = vec3<f32>(pr.bx, pr.by, pr.bz);
+      radSum = rB;
+      tRad = rB;
+    } else {
+      // unreachable (box-box handled above)
+      return g;
+    }
+  }
+
+  let diff = a - b;
+  let ll = length(diff);
+  g.gap = ll - radSum;
+  let w = m23SafeW(diff, dir);
+  g.wx = w.x; g.wy = w.y; g.wz = w.z;
+  let p = b + w * tRad;
+  g.px = p.x; g.py = p.y; g.pz = p.z;
+  return g;
+}
+
+// First root of gap(t) <= 0 on [lo, hi] given gap(lo) > 0 >= gap(hi).
+// {gap <= 0} is an interval for every supported pair, so bisection converges
+// on the *earliest* contact.
+fn m23Bisect(q: M23Query, sh: M23Shape, lo0: f32, hi0: f32) -> f32 {
+  var lo = lo0;
+  var hi = hi0;
+  for (var i = 0u; i < 40u; i = i + 1u) {
+    let mid = 0.5 * (lo + hi);
+    if (!(mid > lo && mid < hi)) { break; }
+    let gm = m23GapEval(q, sh, mid);
+    if (gm.gap <= 0.0) { hi = mid; } else { lo = mid; }
+  }
+  return hi;
+}
+
+fn m23SweepHit(q: M23Query, sh: M23Shape, th: f32, dir: vec3<f32>, st: u32) -> M23N {
+  var r = m23Miss();
+  let g = m23GapEval(q, sh, th);
+  r.hit = 1u;
+  r.dist = th;
+  r.px = g.px; r.py = g.py; r.pz = g.pz;
+  let w = vec3<f32>(g.wx, g.wy, g.wz);
+  let wl = length(w);
+  var n = w;
+  if (wl > 1e-12) { n = w / wl; } else { n = -dir; }
+  r.nx = n.x; r.ny = n.y; r.nz = n.z;
+  r.valid = 3u;
+  r.status = st;
+  return r;
+}
+
+// Tangent-CA / safeguarded bisection sweep. f(t) is convex, so the secant step
+// u = t + f(t)/(-g) with g = w.dir is always a *lower* bound on the first root:
+// the linear model under-estimates f, hence u <= root. That makes the two
+// early-outs sound proofs of a miss rather than heuristics.
+fn m23Sweep(q: M23Query, sh: M23Shape) -> M23N {
+  var r = m23Miss();
+  let dir = vec3<f32>(q.dirX, q.dirY, q.dirZ);
+  let maxD = q.maxDist;
+  let scale = max(1.0, length(vec3<f32>(q.originX, q.originY, q.originZ)) + maxD + q.radius);
+  // A clearance-scaled epsilon is not a distance error bound near a tangent:
+  // a small residual gap can still leave a visible TOI error. Keep the CA
+  // convergence threshold tight enough for the native tangent differential.
+  let eps = max(1e-7, 1e-8 * scale);
+
+  let g0 = m23GapEval(q, sh, 0.0);
+  if (g0.gap <= 0.0) {
+    // Initial overlap: PhysX non-MTD policy is distance 0, normal -unitDir
+    // and eNORMAL only (position deliberately left invalid).
+    r.hit = 1u;
+    r.dist = 0.0;
+    r.nx = -dir.x; r.ny = -dir.y; r.nz = -dir.z;
+    r.valid = 2u;
+    r.status = 1u;
+    return r;
+  }
+
+  let gE = m23GapEval(q, sh, maxD);
+  if (gE.gap <= 0.0) {
+    return m23SweepHit(q, sh, m23Bisect(q, sh, 0.0, maxD), dir, 0u);
+  }
+
+  var t = 0.0;
+  var cur = g0;
+  var hitT = -1.0;
+  var st = 0u;
+  var iter = 0u;
+  while (iter < 64u) {
+    iter = iter + 1u;
+    if (cur.gap <= eps) { hitT = t; break; }
+    let gg = cur.wx * dir.x + cur.wy * dir.y + cur.wz * dir.z;
+    if (gg >= 0.0) { break; }
+    let u = t + cur.gap / (-gg);
+    if (u > maxD) { break; }
+    let gn = m23GapEval(q, sh, u);
+    if (gn.gap <= 0.0) {
+      hitT = m23Bisect(q, sh, t, u);
+      break;
+    }
+    if (!(u > t)) { hitT = t; break; }
+    t = u;
+    cur = gn;
+  }
+  if (hitT < 0.0 && iter >= 64u && cur.gap <= eps) {
+    hitT = t;
+    st = 2u; // iteration-limit convergence (documented grazing policy)
+  }
+  if (hitT < 0.0) { return r; }
+  return m23SweepHit(q, sh, hitT, dir, st);
+}
+
+// Overlap is the closed set gap <= 0 (tangent counts as overlap). Position and
+// normal stay zero with validity bits clear, matching PhysX overlap hits.
+fn m23Overlap(q: M23Query, sh: M23Shape) -> M23N {
+  var r = m23Miss();
+  let g = m23GapEval(q, sh, 0.0);
+  if (g.gap <= 0.0) {
+    r.hit = 1u;
+    r.dist = 0.0;
+    r.valid = 0u;
+  }
+  return r;
+}
+
+fn m23Narrow(q: M23Query, sh: M23Shape) -> M23N {
+  if (q.kind == 0u) { return m23Raycast(q, sh); }
+  if (q.kind == 1u) { return m23Sweep(q, sh); }
+  if (q.kind == 2u) { return m23Overlap(q, sh); }
+  return m23Miss();
+}
+
+// --------------------------------------------------------------- broadphase
+
+struct M23QBox { mn: vec3<f32>, mx: vec3<f32> };
+
+fn m23QueryShapeBox(q: M23Query, t: f32) -> M23QBox {
+  let c = vec3<f32>(q.originX, q.originY, q.originZ)
+        + vec3<f32>(q.dirX, q.dirY, q.dirZ) * t;
+  var ext = vec3<f32>(q.radius, q.radius, q.radius);
+  if (q.geom == 2u) {
+    let ax = m23QRot(q.quatX, q.quatY, q.quatZ, q.quatW, vec3<f32>(1.0, 0.0, 0.0))
+           * q.halfHeight;
+    ext = vec3<f32>(abs(ax.x) + q.radius, abs(ax.y) + q.radius, abs(ax.z) + q.radius);
+  } else if (q.geom == 3u) {
+    let a0 = m23QRot(q.quatX, q.quatY, q.quatZ, q.quatW, vec3<f32>(1.0, 0.0, 0.0));
+    let a1 = m23QRot(q.quatX, q.quatY, q.quatZ, q.quatW, vec3<f32>(0.0, 1.0, 0.0));
+    let a2 = m23QRot(q.quatX, q.quatY, q.quatZ, q.quatW, vec3<f32>(0.0, 0.0, 1.0));
+    let he = vec3<f32>(q.halfExtX, q.halfExtY, q.halfExtZ);
+    ext = vec3<f32>(
+      he.x * abs(a0.x) + he.y * abs(a1.x) + he.z * abs(a2.x),
+      he.x * abs(a0.y) + he.y * abs(a1.y) + he.z * abs(a2.y),
+      he.x * abs(a0.z) + he.y * abs(a1.z) + he.z * abs(a2.z));
+  }
+  var res: M23QBox;
+  res.mn = c - ext;
+  res.mx = c + ext;
+  return res;
+}
+
+// Conservative query AABB: ray/sweep use the union of the start and end
+// boxes (exact for pure translation), overlap uses the start box.
+fn m23QueryAABB(q: M23Query) -> M23QBox {
+  let o = vec3<f32>(q.originX, q.originY, q.originZ);
+  let d = vec3<f32>(q.dirX, q.dirY, q.dirZ);
+  if (q.kind == 0u) {
+    let e = o + d * q.maxDist;
+    var res: M23QBox;
+    res.mn = min(o, e);
+    res.mx = max(o, e);
+    return res;
+  }
+  let b0 = m23QueryShapeBox(q, 0.0);
+  if (q.kind == 1u) {
+    let b1 = m23QueryShapeBox(q, q.maxDist);
+    var res: M23QBox;
+    res.mn = min(b0.mn, b1.mn);
+    res.mx = max(b0.mx, b1.mx);
+    return res;
+  }
+  return b0;
+}
+
+@compute @workgroup_size(64)
+fn m23Broadphase(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let qi = gid.x;
+  if (qi >= m23p.chunkQueryCount) { return; }
+  let q = m23queries[m23p.queryStart + qi];
+  if (q.queryFlags == 0u) { return; }
+  let qb = m23QueryAABB(q);
+  let nShapes = m23p.shapeCount;
+  for (var i = 0u; i < nShapes; i = i + 1u) {
+    let si = i;
+    let sh = m23shapes[si];
+    // PXW_SHAPE_SNAPSHOT_QUERY (1<<2) and a supported primitive geometry.
+    if ((sh.flags & 4u) == 0u) { continue; }
+    if (sh.geomType < 1u || sh.geomType > 4u) { continue; }
+    // PxQueryFlag eSTATIC (1) / eDYNAMIC (2): PhysX gates this at the pruner
+    // level (Sq::SceneQueries::multiQuery) and it is NOT bypassed by bit 6.
+    if (sh.actorType == 1u) {
+      if ((q.queryFlags & 1u) == 0u) { continue; }
+    } else if (sh.actorType == 2u) {
+      if ((q.queryFlags & 2u) == 0u) { continue; }
+    }
+    // Hardcoded filter equation (PhysX Sq::applyFilterEquation): if any of the
+    // query's word0..word3 is non-zero, the shape is kept only when
+    // (q.wordN & sh.queryWordN) is non-zero for at least one N. Bypassed when
+    // eBATCH_QUERY_LEGACY_BEHAVIOUR (bit 6) is set, exactly as
+    // applyAllPreFiltersSQ does. The pre/post filter callbacks (bits 2/3 of
+    // PxQueryFlag) are rejected on the host as unsupported.
+    if ((q.queryFlags & 64u) == 0u) {
+      if ((q.word0 | q.word1 | q.word2 | q.word3) != 0u) {
+        let keep = (q.word0 & sh.queryWord0)
+                 | (q.word1 & sh.queryWord1)
+                 | (q.word2 & sh.queryWord2)
+                 | (q.word3 & sh.queryWord3);
+        if (keep == 0u) { continue; }
+      }
+    }
+    if (q.ignoreActor != 0u) {
+      if (q.ignoreActor == sh.actorId + 1u) { continue; }
+    }
+    if (sh.geomType != 4u) {
+      // AABB is a broadphase test only; a plane target bypasses it because
+      // its half-space has no finite bounds.
+      if (qb.mn.x > sh.aabbMaxX || qb.mx.x < sh.aabbMinX) { continue; }
+      if (qb.mn.y > sh.aabbMaxY || qb.mx.y < sh.aabbMinY) { continue; }
+      if (qb.mn.z > sh.aabbMaxZ || qb.mx.z < sh.aabbMinZ) { continue; }
+    }
+    let slot = atomicAdd(&m23pairCount, 1u);
+    if (slot < m23p.pairCapacity) {
+      let p = slot * 2u;
+      m23pairs[p] = qi;
+      m23pairs[p + 1u] = si;
+      atomicAdd(&m23state[4], 1u);
+    } else {
+      atomicStore(&m23state[3], 1u);
+    }
+  }
+}
+
+@compute @workgroup_size(64)
+fn m23Count(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx = gid.x;
+  if (idx >= m23p.pairCapacity) { return; }
+  let n = atomicLoad(&m23pairCount);
+  if (idx >= n) { return; }
+  let p = idx * 2u;
+  let qi = m23pairs[p];
+  let si = m23pairs[p + 1u];
+  let q = m23queries[m23p.queryStart + qi];
+  let sh = m23shapes[si];
+  let r = m23Narrow(q, sh);
+  if (r.hit != 0u) {
+    atomicAdd(&m23qcount[qi], 1u);
+    atomicAdd(&m23state[0], 1u);
+  }
+}
+
+// Naive *inclusive* prefix; deterministic and allocation free. The host caps
+// the per-chunk query count at 4096, bounding this at ~8.4M loads per dispatch.
+// qoffset[qi] = sum of counts for k in [0, qi], so the exclusive base of qi is
+// qoffset[qi] - qcount[qi]; Write derives it from the atomic hitsBase.
+@compute @workgroup_size(64)
+fn m23Scan(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let qi = gid.x;
+  if (qi >= m23p.chunkQueryCount) { return; }
+  var sum = 0u;
+  for (var k = 0u; k <= qi; k = k + 1u) {
+    sum = sum + atomicLoad(&m23qcount[k]);
+  }
+  m23qoffset[qi] = sum;
+}
+
+@compute @workgroup_size(64)
+fn m23Write(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx = gid.x;
+  if (idx >= m23p.pairCapacity) { return; }
+  let n = atomicLoad(&m23pairCount);
+  if (idx >= n) { return; }
+  let p = idx * 2u;
+  let qi = m23pairs[p];
+  let si = m23pairs[p + 1u];
+  let q = m23queries[m23p.queryStart + qi];
+  let sh = m23shapes[si];
+  let r = m23Narrow(q, sh);
+  if (r.hit == 0u) { return; }
+  // Global base for this chunk (accumulated by previous UpdateBase passes)
+  // plus this query's exclusive chunk-local offset plus the per-query cursor.
+  let base = atomicLoad(&m23hitsBase)
+           + (m23qoffset[qi] - atomicLoad(&m23qcount[qi]))
+           + atomicAdd(&m23qcursor[qi], 1u);
+  let slot = base;
+  if (slot >= m23p.hitCapacity) {
+    atomicStore(&m23state[2], 1u);
+    return;
+  }
+  var h: M23Hit;
+  h.version = 1u;
+  h.queryId = m23p.queryStart + qi;
+  h.actorId = sh.actorId;
+  h.shapeId = si;
+  h.hitType = 0u; // host classifies block vs touch
+  h.faceIndex = 0xffffffffu;
+  h.validity = r.valid;
+  h.distance = r.dist;
+  h.posX = r.px; h.posY = r.py; h.posZ = r.pz;
+  h.nrmX = r.nx; h.nrmY = r.ny; h.nrmZ = r.nz;
+  h.status = r.status;
+  h.pad0 = 0u;
+  m23hits[slot] = h;
+  atomicAdd(&m23state[1], 1u);
+}
+
+@compute @workgroup_size(64)
+fn m23UpdateBase(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let qi = gid.x;
+  if (qi == 0u) { atomicStore(&m23pairCount, 0u); }
+  if (qi >= m23p.chunkQueryCount) { return; }
+  // Advance the global hit base by this chunk's *required* hit total so the
+  // next chunk starts writing at the correct global slot. Zeroing qcount and
+  // qcursor here makes each chunk's scan/cursor allocation start fresh.
+  if (qi == m23p.chunkQueryCount - 1u) {
+    atomicAdd(&m23hitsBase, m23qoffset[qi]);
+  }
+  atomicStore(&m23qcount[qi], 0u);
+  atomicStore(&m23qcursor[qi], 0u);
+}
+`;
+// ===========================================================================
+// M23 host-side packing helpers (pure functions). Byte sizes must match the
+// M23_QUERY_WGSL struct declarations above:
+//   shape row   30 words / 120 bytes
+//   query row   28 words / 112 bytes
+//   hit record  16 words /  64 bytes
+//   params       8 words /  32 bytes (uniform, 16-byte aligned)
+// Snapshot rows are pxw_shape_snapshot_v2_t (160 bytes, see bindings/c/pxw_api.h).
+// ===========================================================================
+const M23_SHAPE_WORDS = 30;
+const M23_QUERY_WORDS = 28;
+const M23_HIT_WORDS = 16;
+const M23_SNAPSHOT_ROW_BYTES = 160;
+const M23_FLT_MAX = 3.4028234663852886e38; // FLT_MAX: PhysX PX_MAX_F32 default
+
+// pxw geometry_type (pxw_api.h). Only 1..4 are queryable primitives; rows with
+// any other type are packed but never become broadphase candidates.
+const M23_GEOM = Object.freeze({
+  UNSUPPORTED: 0, SPHERE: 1, CAPSULE: 2, BOX: 3, PLANE: 4,
+  CONVEX_MESH: 5, TRIANGLE_MESH: 6, HEIGHTFIELD: 7, OTHER: 255,
+});
+// Explicit-shape descriptor type -> geometry_type.
+const M23_GEOM_BY_NAME = Object.freeze({
+  sphere: M23_GEOM.SPHERE, capsule: M23_GEOM.CAPSULE,
+  box: M23_GEOM.BOX, plane: M23_GEOM.PLANE,
+});
+// pxw actor_type (pxw_api.h: PXW_SHAPE_ACTOR_STATIC/DYNAMIC; kinematic -> DYNAMIC).
+const M23_ACTOR_STATIC = 1;
+const M23_ACTOR_DYNAMIC = 2;
+// Snapshot flags (pxw_api.h PXW_SHAPE_SNAPSHOT_*).
+const M23_SNAPSHOT_QUERY = 1 << 2;
+const M23_SNAPSHOT_DYNAMIC = 1 << 4;
+const M23_SNAPSHOT_GEOMETRY_SUPPORTED = 1 << 6;
+// PxQueryFlag (PxQueryFiltering.h).
+const M23_QFLAG_STATIC = 1 << 0;
+const M23_QFLAG_DYNAMIC = 1 << 1;
+const M23_QFLAG_PREFILTER = 1 << 2;
+const M23_QFLAG_POSTFILTER = 1 << 3;
+const M23_QFLAG_ANY_HIT = 1 << 4;
+const M23_QFLAG_NO_BLOCK = 1 << 5;
+const M23_QFLAG_LEGACY = 1 << 6;      // eBATCH_QUERY_LEGACY_BEHAVIOUR: bypasses filter equation
+const M23_QFLAG_RESERVED = 1 << 15;   // eRESERVED: touches instead of block (SqQuery.cpp:488-491)
+// PxHitFlag (PxGeometryHit.h).
+const M23_HFLAG_POSITION = 1 << 0;
+const M23_HFLAG_NORMAL = 1 << 1;
+const M23_HFLAG_DEFAULT = 1027;       // eDEFAULT = ePOSITION|eNORMAL|eFACE_INDEX
+// PxQueryHitType.
+const M23_HITTYPE_TOUCH = 1;
+const M23_HITTYPE_BLOCK = 2;
+const M23_QUERY_KIND = Object.freeze({ raycast: 0, sweep: 1, overlap: 2 });
+const M23_SWEEP_GEOM = Object.freeze({ sphere: 1, capsule: 2, box: 3 });
+// PxQueryFlag defaults: PxQueryFilterData.flags defaults to eDYNAMIC|eSTATIC.
+const M23_DEFAULT_QUERY_FLAGS = M23_QFLAG_STATIC | M23_QFLAG_DYNAMIC;
+// Per-chunk query cap: qcount/qoffset/qcursor are fixed at 4096 u32
+// (16384 bytes) and the host clamps each chunk to 4096 queries, bounding the
+// O(Qc^2) naive prefix scan (m23Scan) at ~8.4M loads per dispatch.
+const M23_SCAN_CAP = 4096;
+
+function m23Finite(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function m23Vec3(value, label) {
+  if (!Array.isArray(value) || value.length !== 3 || !value.every(m23Finite)) {
+    throw new TypeError(`${label} must be an array of 3 finite numbers`);
+  }
+  return [value[0], value[1], value[2]];
+}
+
+// Quaternions must be finite, non-zero and (nearly) normalized; small drift is
+// normalized so the GPU always sees a unit quaternion, large drift throws.
+function m23Quat(value, label) {
+  if (!Array.isArray(value) || value.length !== 4 || !value.every(m23Finite)) {
+    throw new TypeError(`${label} must be an array of 4 finite numbers [x, y, z, w]`);
+  }
+  const len2 = value[0] * value[0] + value[1] * value[1] + value[2] * value[2] + value[3] * value[3];
+  if (!(len2 > 0)) throw new RangeError(`${label} has zero length`);
+  const len = Math.sqrt(len2);
+  if (Math.abs(len - 1) > 1e-2) throw new RangeError(`${label} is not normalized (|q| = ${len})`);
+  if (len === 1) return [value[0], value[1], value[2], value[3]];
+  return [value[0] / len, value[1] / len, value[2] / len, value[3] / len];
+}
+
+function m23Rotate(q, v) {
+  const tx = 2 * (q[1] * v[2] - q[2] * v[1]);
+  const ty = 2 * (q[2] * v[0] - q[0] * v[2]);
+  const tz = 2 * (q[0] * v[1] - q[1] * v[0]);
+  return [
+    v[0] + q[3] * tx + (q[1] * tz - q[2] * ty),
+    v[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
+    v[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
+  ];
+}
+
+// a ∘ b: rotate by b first, then a.
+function m23QuatMul(a, b) {
+  return [
+    a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+    a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+    a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+    a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+  ];
+}
+
+// World pose = actorPose ∘ localPose (snapshot rows store both).
+function m23ComposePose(actorPos, actorQuat, localPos, localQuat) {
+  const rot = m23Rotate(actorQuat, localPos);
+  return {
+    position: [actorPos[0] + rot[0], actorPos[1] + rot[1], actorPos[2] + rot[2]],
+    rotation: m23QuatMul(actorQuat, localQuat),
+  };
+}
+
+// Host-side shape AABB (broadphase prefilter only; planes have no finite
+// bounds and the shader bypasses their AABB test).
+function m23ShapeAabb(geomType, position, rotation, geom) {
+  if (geomType === M23_GEOM.SPHERE) {
+    const r = geom[0];
+    return [position[0] - r, position[1] - r, position[2] - r,
+      position[0] + r, position[1] + r, position[2] + r];
+  }
+  if (geomType === M23_GEOM.CAPSULE) {
+    const r = geom[0];
+    const hh = geom[1];
+    const axis = m23Rotate(rotation, [1, 0, 0]);
+    return [
+      position[0] - Math.abs(axis[0]) * hh - r,
+      position[1] - Math.abs(axis[1]) * hh - r,
+      position[2] - Math.abs(axis[2]) * hh - r,
+      position[0] + Math.abs(axis[0]) * hh + r,
+      position[1] + Math.abs(axis[1]) * hh + r,
+      position[2] + Math.abs(axis[2]) * hh + r,
+    ];
+  }
+  if (geomType === M23_GEOM.BOX) {
+    const c0 = m23Rotate(rotation, [1, 0, 0]);
+    const c1 = m23Rotate(rotation, [0, 1, 0]);
+    const c2 = m23Rotate(rotation, [0, 0, 1]);
+    const ex = Math.abs(c0[0]) * geom[0] + Math.abs(c1[0]) * geom[1] + Math.abs(c2[0]) * geom[2];
+    const ey = Math.abs(c0[1]) * geom[0] + Math.abs(c1[1]) * geom[1] + Math.abs(c2[1]) * geom[2];
+    const ez = Math.abs(c0[2]) * geom[0] + Math.abs(c1[2]) * geom[1] + Math.abs(c2[2]) * geom[2];
+    return [position[0] - ex, position[1] - ey, position[2] - ez,
+      position[0] + ex, position[1] + ey, position[2] + ez];
+  }
+  // Plane: half-space, no finite bounds (shader bypasses). Unsupported
+  // geometries are never candidates, so their AABB is irrelevant.
+  return [0, 0, 0, 0, 0, 0];
+}
+
+// Pack one geometry row (30 words). `position`/`rotation` are the composed
+// world pose; `geom` is [radius] | [radius, halfHeight] | [hx, hy, hz] | zeros.
+// `words` must be a Uint32Array (bit-exact for the u32 fields); float fields
+// are written through a Float32 view over the same bytes.
+function m23WriteShapeRow(words, offset, row) {
+  const aabb = m23ShapeAabb(row.geomType, row.position, row.rotation, row.geom);
+  const f32 = new Float32Array(words.buffer, words.byteOffset + offset * 4, M23_SHAPE_WORDS);
+  f32[0] = aabb[0]; f32[1] = aabb[1]; f32[2] = aabb[2];
+  f32[3] = aabb[3]; f32[4] = aabb[4]; f32[5] = aabb[5];
+  words[offset + 6] = row.geomType;
+  words[offset + 7] = row.actorId;
+  words[offset + 8] = row.flags;
+  words[offset + 9] = row.queryFilter[0];
+  words[offset + 10] = row.queryFilter[1];
+  words[offset + 11] = row.queryFilter[2];
+  words[offset + 12] = row.queryFilter[3];
+  words[offset + 13] = row.actorType;
+  f32[14] = row.rotation[0];
+  f32[15] = row.rotation[1];
+  f32[16] = row.rotation[2];
+  f32[17] = row.rotation[3];
+  f32[18] = row.position[0];
+  f32[19] = row.position[1];
+  f32[20] = row.position[2];
+  words[offset + 21] = 0; // reserved0
+  f32[22] = row.geom[0] ?? 0;
+  f32[23] = row.geom[1] ?? 0;
+  f32[24] = row.geom[2] ?? 0;
+  f32[25] = row.geom[3] ?? 0;
+  words[offset + 26] = 0; words[offset + 27] = 0; words[offset + 28] = 0; words[offset + 29] = 0;
+}
+
+// Parse a V2 snapshot (160-byte rows) into normalized shape rows.
+// Unsupported geometry types are kept (counted by the caller) but can never
+// become candidates: the shader gates on geomType in [1, 4].
+function m23ParseSnapshot(snapshot) {
+  let bytes;
+  if (snapshot instanceof ArrayBuffer) {
+    bytes = new Uint8Array(snapshot);
+  } else if (ArrayBuffer.isView(snapshot)) {
+    bytes = new Uint8Array(snapshot.buffer, snapshot.byteOffset, snapshot.byteLength);
+  } else {
+    throw new TypeError("M23 scene snapshot must be an ArrayBuffer or typed array");
+  }
+  if (bytes.byteLength % M23_SNAPSHOT_ROW_BYTES !== 0) {
+    throw new RangeError(`M23 snapshot length ${bytes.byteLength} is not a multiple of ${M23_SNAPSHOT_ROW_BYTES} (pxw_shape_snapshot_v2_t)`);
+  }
+  const rowCount = bytes.byteLength / M23_SNAPSHOT_ROW_BYTES;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const rows = [];
+  for (let r = 0; r < rowCount; r++) {
+    const base = r * M23_SNAPSHOT_ROW_BYTES;
+    const structSize = view.getUint32(base + 0, true);
+    if (structSize !== M23_SNAPSHOT_ROW_BYTES) {
+      throw new RangeError(`M23 snapshot row ${r}: struct_size ${structSize} != ${M23_SNAPSHOT_ROW_BYTES}`);
+    }
+    const actorId = view.getUint32(base + 8, true);
+    const geomType = view.getUint32(base + 16, true);
+    const flags = view.getUint32(base + 20, true);
+    const queryFilter = [
+      view.getUint32(base + 48, true), view.getUint32(base + 52, true),
+      view.getUint32(base + 56, true), view.getUint32(base + 60, true),
+    ];
+    const actorPos = [view.getFloat32(base + 84, true), view.getFloat32(base + 88, true), view.getFloat32(base + 92, true)];
+    const actorQuat = [view.getFloat32(base + 96, true), view.getFloat32(base + 100, true),
+      view.getFloat32(base + 104, true), view.getFloat32(base + 108, true)];
+    const localPos = [view.getFloat32(base + 112, true), view.getFloat32(base + 116, true), view.getFloat32(base + 120, true)];
+    const localQuat = [view.getFloat32(base + 124, true), view.getFloat32(base + 128, true),
+      view.getFloat32(base + 132, true), view.getFloat32(base + 136, true)];
+    const geom = [view.getFloat32(base + 140, true), view.getFloat32(base + 144, true),
+      view.getFloat32(base + 148, true), view.getFloat32(base + 152, true)];
+    const actorType = view.getUint32(base + 156, true);
+    for (const v of [...actorPos, ...actorQuat, ...localPos, ...localQuat]) {
+      if (!Number.isFinite(v)) throw new RangeError(`M23 snapshot row ${r}: non-finite pose value`);
+    }
+    const pose = m23ComposePose(actorPos, actorQuat, localPos, localQuat);
+    rows.push({
+      actorId, shapeId: r, geomType, flags, queryFilter, actorType,
+      position: pose.position, rotation: pose.rotation, geom,
+    });
+  }
+  return rows;
+}
+
+// Explicit-shape descriptors -> normalized shape rows (same shape as
+// m23ParseSnapshot output). Unsupported geometry types throw here: only
+// snapshot input can carry classified-unsupported rows.
+function m23ParseShapes(shapes) {
+  if (!Array.isArray(shapes)) throw new TypeError("M23 scene shapes must be an array");
+  return shapes.map((shape, index) => {
+    if (!shape || typeof shape !== "object") throw new TypeError(`M23 shape ${index}: descriptor must be an object`);
+    const geomType = M23_GEOM_BY_NAME[shape.type];
+    if (!geomType) {
+      throw new RangeError(`M23 shape ${index}: unsupported geometry type "${shape.type}" (supported: box, sphere, capsule, plane)`);
+    }
+    const position = m23Vec3(shape.position ?? [0, 0, 0], `M23 shape ${index} position`);
+    const rotation = m23Quat(shape.rotation ?? [0, 0, 0, 1], `M23 shape ${index} rotation`);
+    let geom;
+    if (geomType === M23_GEOM.SPHERE) {
+      if (!m23Finite(shape.radius) || shape.radius <= 0) throw new RangeError(`M23 shape ${index}: radius must be a finite number > 0`);
+      geom = [shape.radius, 0, 0, 0];
+    } else if (geomType === M23_GEOM.CAPSULE) {
+      if (!m23Finite(shape.radius) || shape.radius <= 0) throw new RangeError(`M23 shape ${index}: radius must be a finite number > 0`);
+      if (!m23Finite(shape.halfHeight) || shape.halfHeight < 0) throw new RangeError(`M23 shape ${index}: halfHeight must be a finite number >= 0`);
+      geom = [shape.radius, shape.halfHeight, 0, 0];
+    } else if (geomType === M23_GEOM.BOX) {
+      const he = m23Vec3(shape.halfExtents, `M23 shape ${index} halfExtents`);
+      if (!(he[0] > 0 && he[1] > 0 && he[2] > 0)) throw new RangeError(`M23 shape ${index}: halfExtents must be > 0`);
+      geom = [he[0], he[1], he[2], 0];
+    } else {
+      geom = [0, 0, 0, 0]; // plane: derived from pose in the shader
+    }
+    let actorType = shape.actorType ?? M23_ACTOR_STATIC;
+    if (actorType === "static") actorType = M23_ACTOR_STATIC;
+    else if (actorType === "dynamic" || actorType === "kinematic") actorType = M23_ACTOR_DYNAMIC;
+    if (actorType !== M23_ACTOR_STATIC && actorType !== M23_ACTOR_DYNAMIC) {
+      throw new RangeError(`M23 shape ${index}: actorType must be "static" or "dynamic" (or 1/2)`);
+    }
+    const queryEnabled = shape.queryEnabled !== false;
+    const queryFilter = shape.queryFilter ? [...shape.queryFilter] : [0, 0, 0, 0];
+    if (!Array.isArray(queryFilter) || queryFilter.length !== 4 || !queryFilter.every((w) => Number.isInteger(w) && w >= 0 && w <= 0xffffffff)) {
+      throw new RangeError(`M23 shape ${index}: queryFilter must be 4 unsigned 32-bit integers`);
+    }
+    const actorId = shape.actorId ?? index;
+    if (!Number.isInteger(actorId) || actorId < 0 || actorId > 0xffffffff) {
+      throw new RangeError(`M23 shape ${index}: actorId must be a uint32`);
+    }
+    // Mirror pxw_api.cpp snapshot flags: QUERY bit, DYNAMIC bit, and
+    // GEOMETRY_SUPPORTED only for box/sphere/capsule (planes never get bit 6).
+    let flags = 0;
+    if (queryEnabled) flags |= M23_SNAPSHOT_QUERY;
+    if (actorType === M23_ACTOR_DYNAMIC) flags |= M23_SNAPSHOT_DYNAMIC;
+    if (geomType !== M23_GEOM.PLANE) flags |= M23_SNAPSHOT_GEOMETRY_SUPPORTED;
+    return {
+      actorId, shapeId: index, geomType, flags, queryFilter, actorType,
+      position, rotation, geom,
+    };
+  });
+}
+
+// Pack one query row (28 words). kind: 0 raycast / 1 sweep / 2 overlap.
+function m23PackQueryRow(words, offset, kind, descriptor) {
+  const d = descriptor ?? {};
+  const origin = m23Vec3(d.origin, "M23 query origin");
+  let dir = [0, 0, 0];
+  let maxDist = 0;
+  if (kind === M23_QUERY_KIND.raycast || kind === M23_QUERY_KIND.sweep) {
+    const raw = m23Vec3(d.direction, "M23 query direction");
+    const len2 = raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2];
+    if (!(len2 > 1e-12)) throw new RangeError("M23 query direction must be non-zero (|dir|^2 > 1e-12)");
+    const inv = 1 / Math.sqrt(len2);
+    dir = [raw[0] * inv, raw[1] * inv, raw[2] * inv];
+    maxDist = d.maxDistance ?? M23_FLT_MAX;
+    if (!m23Finite(maxDist) || maxDist <= 0 || maxDist > M23_FLT_MAX) {
+      throw new RangeError("M23 query maxDistance must be a finite number in (0, FLT_MAX]");
+    }
+  }
+  const hitFlags = d.hitFlags ?? M23_HFLAG_DEFAULT;
+  if (!Number.isInteger(hitFlags) || hitFlags < 0 || hitFlags > 0xffff) {
+    throw new RangeError("M23 query hitFlags must be a uint16 (PxHitFlags)");
+  }
+  const queryFlags = d.queryFlags ?? M23_DEFAULT_QUERY_FLAGS;
+  if (!Number.isInteger(queryFlags) || queryFlags < 0 || queryFlags > 0xffffffff) {
+    throw new RangeError("M23 query queryFlags must be a uint32 (PxQueryFlags)");
+  }
+  if (queryFlags & (M23_QFLAG_PREFILTER | M23_QFLAG_POSTFILTER)) {
+    throw new RangeError("M23 query: PxQueryFilterCallback (ePREFILTER/ePOSTFILTER) is unsupported — use filterWords or ignoreActorId");
+  }
+  const filterWords = d.filterWords ? [...d.filterWords] : [0, 0, 0, 0];
+  if (!Array.isArray(filterWords) || filterWords.length !== 4 || !filterWords.every((w) => Number.isInteger(w) && w >= 0 && w <= 0xffffffff)) {
+    throw new RangeError("M23 query filterWords must be 4 unsigned 32-bit integers (PxQueryFilterData.data)");
+  }
+  const ignoreActorId = d.ignoreActorId ?? -1;
+  if (!Number.isInteger(ignoreActorId) || ignoreActorId < -1 || ignoreActorId > 0xfffffffe) {
+    throw new RangeError("M23 query ignoreActorId must be -1 (disabled) or a uint32 actor id");
+  }
+  const maxHits = d.maxHits ?? 1;
+  if (!Number.isInteger(maxHits) || maxHits < 1 || maxHits > 0xffffffff) {
+    throw new RangeError("M23 query maxHits must be a uint32 >= 1 (1 = single/closest hit, >1 = multi-hit touch mode)");
+  }
+
+  let geom = 0;
+  let quat = [0, 0, 0, 1];
+  let radius = 0;
+  let halfHeight = 0;
+  let halfExt = [0, 0, 0];
+  // Sweep *and* overlap carry the query's shape: m23GapEval / m23QueryShapeBox
+  // read geom/radius/halfHeight/halfExt/quat for kinds 1 and 2 alike. Only the
+  // raycast is shapeless (geom 0, direction-based broadphase AABB).
+  const shaped = kind === M23_QUERY_KIND.sweep || kind === M23_QUERY_KIND.overlap;
+  if (shaped) {
+    const kindName = kind === M23_QUERY_KIND.sweep ? "sweep" : "overlap";
+    geom = M23_SWEEP_GEOM[d.geom];
+    if (!geom) throw new RangeError(`M23 ${kindName} geom must be "sphere", "capsule" or "box" (got "${d.geom}")`);
+    quat = m23Quat(d.rotation ?? [0, 0, 0, 1], `M23 ${kindName} rotation`);
+    if (geom === M23_SWEEP_GEOM.sphere || geom === M23_SWEEP_GEOM.capsule) {
+      if (!m23Finite(d.radius) || d.radius <= 0) throw new RangeError(`M23 ${kindName} radius must be a finite number > 0`);
+      radius = d.radius;
+    }
+    if (geom === M23_SWEEP_GEOM.capsule) {
+      if (!m23Finite(d.halfHeight) || d.halfHeight < 0) throw new RangeError(`M23 ${kindName} halfHeight must be a finite number >= 0`);
+      halfHeight = d.halfHeight;
+    }
+    if (geom === M23_SWEEP_GEOM.box) {
+      const he = m23Vec3(d.halfExtents, `M23 ${kindName} halfExtents`);
+      if (!(he[0] > 0 && he[1] > 0 && he[2] > 0)) throw new RangeError(`M23 ${kindName} halfExtents must be > 0`);
+      halfExt = he;
+    }
+  }
+
+  const f32 = new Float32Array(words.buffer, words.byteOffset + offset * 4, M23_QUERY_WORDS);
+  words[offset + 0] = kind;
+  words[offset + 1] = geom;
+  words[offset + 2] = hitFlags;
+  words[offset + 3] = queryFlags;
+  f32[4] = maxDist;
+  f32[5] = origin[0]; f32[6] = origin[1]; f32[7] = origin[2];
+  f32[8] = dir[0]; f32[9] = dir[1]; f32[10] = dir[2];
+  f32[11] = quat[0]; f32[12] = quat[1]; f32[13] = quat[2]; f32[14] = quat[3];
+  f32[15] = radius; f32[16] = halfHeight;
+  f32[17] = halfExt[0]; f32[18] = halfExt[1]; f32[19] = halfExt[2];
+  words[offset + 20] = filterWords[0];
+  words[offset + 21] = filterWords[1];
+  words[offset + 22] = filterWords[2];
+  words[offset + 23] = filterWords[3];
+  words[offset + 24] = ignoreActorId < 0 ? 0 : ignoreActorId + 1; // 0 = disabled
+  words[offset + 25] = maxHits;
+  words[offset + 26] = 0;
+  words[offset + 27] = 0;
+  // Host-side classification metadata (already validated above): the
+  // post-readback pass truncates to maxHits and applies block/touch rules.
+  return { queryFlags, maxHits, hitFlags };
+}
+
+// Scene input -> normalized shape rows. Snapshot rows with a geometry type
+// outside [1, 4] are kept and counted (they can never become candidates);
+// explicit descriptors reject unsupported types up front.
+function m23SceneRows(options) {
+  const opts = options ?? {};
+  if (opts.snapshot !== undefined && opts.snapshot !== null) {
+    const rows = m23ParseSnapshot(opts.snapshot);
+    let unsupportedShapeCount = 0;
+    for (const row of rows) {
+      if (row.geomType < 1 || row.geomType > 4) unsupportedShapeCount += 1;
+    }
+    return { rows, unsupportedShapeCount };
+  }
+  if (Array.isArray(opts.shapes)) {
+    return { rows: m23ParseShapes(opts.shapes), unsupportedShapeCount: 0 };
+  }
+  throw new RangeError("M23 scene requires { shapes } (descriptors) or { snapshot } (pxw_shape_snapshot_v2_t rows)");
+}
+
+// Normalized rows -> packed 30-word shape rows for the storage buffer.
+function m23PackShapeRows(rows) {
+  const words = new Uint32Array(Math.max(1, rows.length) * M23_SHAPE_WORDS);
+  for (let i = 0; i < rows.length; i++) m23WriteShapeRow(words, i * M23_SHAPE_WORDS, rows[i]);
+  return words;
+}
+
+// Capacity options are integers >= 1 and small enough that the byte size
+// cannot overflow int32 (GPUBuffer sizes are u32).
+function m23Capacity(value, fallback, name) {
+  const v = value ?? fallback;
+  if (!Number.isInteger(v) || v < 1 || v > 0x3fffffff) {
+    throw new RangeError(`M23 ${name} must be an integer in [1, 0x3fffffff] (got ${String(value)})`);
+  }
+  return v;
+}
+
 function adapterSummary(adapter) {
   const info = adapter.info ?? {};
   return {
@@ -4910,7 +6406,17 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
 
   const summary = adapterSummary(adapter);
   const timestampQueries = adapter.features.has("timestamp-query");
-  const device = await adapter.requestDevice({ requiredFeatures: timestampQueries ? ["timestamp-query"] : [] });
+  // M23's broadphase/count/scan/write pipelines use ten storage bindings.
+  // Request only the limit actually needed, and only when the adapter exposes
+  // it, so earlier milestones retain their existing device requirements.
+  const requiredLimits = {};
+  if ((adapter.limits.maxStorageBuffersPerShaderStage ?? 0) >= 10) {
+    requiredLimits.maxStorageBuffersPerShaderStage = 10;
+  }
+  const device = await adapter.requestDevice({
+    requiredFeatures: timestampQueries ? ["timestamp-query"] : [],
+    requiredLimits,
+  });
   let broadphasePipelinePromise = null;
   let sphereNarrowphasePipelinePromise = null;
   let m19CapsuleBoxSupportPipelinePromise = null;
@@ -4955,6 +6461,33 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
   let m22CollideSurfacePlanesPipelinePromise = null;
   let m22CollideSurfaceSpheresPipelinePromise = null;
   let m22PipelineCache = {};
+  // M23 scene-query pipelines (lazily compiled per entry point from the one
+  // M23 shader module; layout "auto" so each bind group is built from the
+  // pipeline's own layout entries).
+  let m23ShaderModulePromise = null;
+  const m23PipelineCache = {};
+  // Live M23 scenes; destroyed together with the device.
+  const m23Scenes = new Set();
+  let m23NextSceneId = 1;
+  // Opaque-handle guard: the scene must come from createM23Scene on this
+  // backend and must still be alive (destroyed scenes leave the set).
+  const assertM23Scene = (scene) => {
+    if (!scene || typeof scene !== "object" || !m23Scenes.has(scene) || scene.alive === false) {
+      throw new Error("M23 scene is not a live scene created by this backend (foreign handle or already destroyed)");
+    }
+  };
+  // Request builders for the six public query methods: validate device state
+  // and descriptor shape before any packing work happens.
+  const m23SingleRequest = (kind, descriptor) => {
+    if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+    if (!descriptor || typeof descriptor !== "object") throw new TypeError("M23 query descriptor must be an object");
+    return [{ kind, descriptor }];
+  };
+  const m23BatchRequests = (kind, descriptors, name) => {
+    if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+    if (!Array.isArray(descriptors)) throw new TypeError(`M23 ${name} requires an array of query descriptors`);
+    return descriptors.map((descriptor) => ({ kind, descriptor }));
+  };
   let lost = null;
   const loss = device.lost.then((info) => {
     lost = { reason: info.reason, message: info.message };
@@ -4968,6 +6501,7 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       "sphere-sphere-contact-point-probe", "sphere-capsule-contact-point-probe", "sphere-box-contact-point-probe",
       "sphere-box-penetration-probe", "box-box-penetration-probe", "sphere-capsule-penetration-probe", "capsule-capsule-penetration-probe"],
     supportsWebgpuBroadphase: true,
+    supportsWebgpuSceneQueries: true,
     supportsWebgpuSphereSpherePenetrationProbe: true,
     supportsWebgpuDefaultSimulationFilterProbe: true,
     supportsWebgpuFilteredPrimitivePenetrationProbe: true,
@@ -7207,7 +8741,460 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       return { synchronized: true };
     },
 
+    // ================================================================
+    // M23 — GPU scene queries (raycast / sweep / overlap)
+    // ================================================================
+    // One shader module (M23_QUERY_WGSL) compiled into five pipelines that run
+    // once per chunk of queries:
+    //
+    //   m23Broadphase -> m23Count -> m23Scan -> m23Write -> m23UpdateBase
+    //
+    // Broadphase reuses the M18 AABB-overlap -> atomic-slot pattern
+    // (docs/WEBGPU_PHASE0_M18.md): one invocation per query walks the shape
+    // rows in parallel, applies PhysX static/dynamic gating, the hardcoded
+    // four-word filter equation (Sq::applyFilterEquation), ignoreActorId and an
+    // AABB pre-test, then appends (query, shape) candidate pairs. Count runs
+    // the geometry kernel (m23Narrow) and counts hits per query, Scan builds
+    // the per-query bases (M19 count -> exclusive scan -> compact pattern),
+    // Write emits versioned hit records and UpdateBase carries the hit base
+    // across chunks. The host then stable-sorts hits per query (distance,
+    // shapeId), truncates to maxHits, masks validity with PxHitFlags and
+    // classifies block/touch, so returned order is deterministic regardless of
+    // the nondeterministic GPU emission order.
+
+    /** Internal: lazily compile one of the five M23 entry points. */
+    async m23Pipeline(entryPoint) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const valid = ["m23Broadphase", "m23Count", "m23Scan", "m23Write", "m23UpdateBase"];
+      if (!valid.includes(entryPoint)) throw new Error(`unknown M23 pipeline ${entryPoint}`);
+      let pipelinePromise = m23PipelineCache[entryPoint];
+      if (!pipelinePromise) {
+        if (!m23ShaderModulePromise) {
+          m23ShaderModulePromise = (async () => {
+            const module = device.createShaderModule({ label: "physx-web-m23-scene-queries", code: M23_QUERY_WGSL });
+            const info = await module.getCompilationInfo();
+            const errors = info.messages.filter((m) => m.type === "error");
+            if (errors.length) {
+              throw new Error(`M23 WGSL compilation failed: ${errors.map((m) => m.message).join("; ")}`);
+            }
+            return module;
+          })();
+          m23ShaderModulePromise.catch(() => { m23ShaderModulePromise = null; });
+        }
+        const module = await m23ShaderModulePromise;
+        pipelinePromise = device.createComputePipelineAsync({
+          label: `physx-web-m23-${entryPoint}`,
+          layout: "auto",
+          compute: { module, entryPoint },
+        });
+        // Keep a failed compilation from poisoning the cache forever.
+        pipelinePromise.catch(() => { delete m23PipelineCache[entryPoint]; });
+        m23PipelineCache[entryPoint] = pipelinePromise;
+      }
+      return pipelinePromise;
+    },
+
+    /** Internal: grow the query storage buffer so `queryCount` rows fit. */
+    m23EnsureQueryCapacity(scene, queryCount) {
+      const need = Math.max(M23_QUERY_WORDS * 4, queryCount * M23_QUERY_WORDS * 4);
+      if (scene.queryBuffer && scene.queryBuffer.size >= need) return;
+      let capacity = Math.max(scene.queryCapacity, 64);
+      while (capacity * M23_QUERY_WORDS * 4 < need) capacity *= 2;
+      const bytes = capacity * M23_QUERY_WORDS * 4;
+      const maxBinding = Number(device.limits.maxStorageBufferBindingSize ?? 134217728);
+      const maxBuffer = Number(device.limits.maxBufferSize ?? 2147483648);
+      if (bytes > maxBinding || bytes > maxBuffer) {
+        throw new RangeError(`M23 query buffer needs ${bytes} B, device limit is ${Math.min(maxBinding, maxBuffer)} B`);
+      }
+      const buffer = device.createBuffer({
+        label: "physx-web-m23-queries",
+        size: bytes,
+        usage: globalThis.GPUBufferUsage.STORAGE | globalThis.GPUBufferUsage.COPY_DST,
+      });
+      if (scene.queryBuffer) scene.queryBuffer.destroy();
+      scene.queryBuffer = buffer;
+      scene.queryCapacity = capacity;
+    },
+
+    /** Internal: compile the five pipelines and build their bind groups from
+     *  each pipeline's own (auto) layout — only statically reachable bindings
+     *  are present, so every group is built by filtering our buffer map. */
+    async m23BindGroups(scene) {
+      const [bp, ct, sc, wr, up] = await Promise.all([
+        this.m23Pipeline("m23Broadphase"), this.m23Pipeline("m23Count"),
+        this.m23Pipeline("m23Scan"), this.m23Pipeline("m23Write"),
+        this.m23Pipeline("m23UpdateBase"),
+      ]);
+      const buffers = {
+        0: scene.paramsBuffer, 1: scene.shapesBuffer, 2: scene.queryBuffer,
+        3: scene.pairsBuffer, 4: scene.stateBuffer, 5: scene.qcountBuffer,
+        6: scene.qoffsetBuffer, 7: scene.hitsBaseBuffer, 8: scene.qcursorBuffer,
+        9: scene.hitsBuffer, 10: scene.pairCountBuffer,
+      };
+      // GPUBindGroupLayout does not expose an `entries` reflection property.
+      // Keep the statically reachable binding sets explicit for layout:"auto".
+      const bindingSets = [
+        [0, 1, 2, 3, 4, 10],
+        [0, 1, 2, 3, 4, 5, 10],
+        [0, 5, 6],
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        [0, 5, 6, 7, 8, 10],
+      ];
+      const build = (pipeline, label, bindings) => {
+        const layout = pipeline.getBindGroupLayout(0);
+        return device.createBindGroup({
+          label,
+          layout,
+          entries: bindings.map((binding) => {
+            const buffer = buffers[binding];
+            if (!buffer) throw new Error(`M23 ${label}: no buffer bound for binding ${binding}`);
+            return { binding, resource: { buffer } };
+          }),
+        });
+      };
+      const pipelines = [bp, ct, sc, wr, up];
+      const names = ["broadphase", "count", "scan", "write", "update-base"];
+      return { pipelines, bindGroups: pipelines.map((p, i) => build(p, `physx-web-m23-${names[i]}`, bindingSets[i])) };
+    },
+
+    /** Run a packed batch. `requests` = [{ kind, descriptor }]. Always resolves
+     *  to the full result object; throws on invalid input, invalid handle or
+     *  device loss (before or during GPU work). Concurrent calls on one scene
+     *  are serialized: every pipeline shares the scene's run-scoped state
+     *  buffers (counts, scan bases, hit base, pair/hit streams), so two GPU
+     *  runs must never interleave their uploads, dispatches or readbacks. */
+    async m23RunQueries(scene, requests) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      assertM23Scene(scene);
+      if (!Array.isArray(requests)) throw new TypeError("M23 query batch must be an array");
+      const previous = scene.queryChain ?? Promise.resolve();
+      const run = previous.then(() => this.m23RunQueriesLocked(scene, requests));
+      // Keep one failed run from poisoning every later query on this scene.
+      scene.queryChain = run.then(() => {}, () => {});
+      return run;
+    },
+
+    /** Internal: one exclusive GPU query run on `scene`. */
+    async m23RunQueriesLocked(scene, requests) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      assertM23Scene(scene);
+      if (!Array.isArray(requests)) throw new TypeError("M23 query batch must be an array");
+      const usage = globalThis.GPUBufferUsage;
+      const mapMode = globalThis.GPUMapMode;
+      const queryCount = requests.length;
+      const zeroResult = () => ({
+        hits: [],
+        requiredHitCount: 0, writtenHitCount: 0, hitOverflow: false, pairOverflow: false,
+        candidates: 0, unsupportedShapeCount: scene.unsupportedShapeCount,
+        chunks: 0, dispatches: 0,
+        stats: { queryCount, hitQueries: 0, missQueries: queryCount, rawHitCount: 0, returnedHitCount: 0, candidates: 0, requiredHitCount: 0 },
+        timings: { uploadMs: 0, gpuMs: 0, readbackMs: 0, totalMs: 0 },
+      });
+      // Zero queries: a valid no-op (no GPU work at all).
+      if (queryCount === 0) return zeroResult();
+
+      const totalStart = performance.now();
+
+      // ---- 1. Pack queries: all validation happens before GPU work --------
+      const queryWords = new Uint32Array(queryCount * M23_QUERY_WORDS);
+      const meta = new Array(queryCount);
+      for (let i = 0; i < queryCount; i++) {
+        const request = requests[i];
+        if (!request || typeof request !== "object") throw new TypeError(`M23 query ${i}: request must be an object`);
+        const { kind, descriptor } = request;
+        if (kind !== M23_QUERY_KIND.raycast && kind !== M23_QUERY_KIND.sweep && kind !== M23_QUERY_KIND.overlap) {
+          throw new RangeError(`M23 query ${i}: kind must be 0 (raycast), 1 (sweep) or 2 (overlap)`);
+        }
+        if (!descriptor || typeof descriptor !== "object") throw new TypeError(`M23 query ${i}: descriptor must be an object`);
+        meta[i] = m23PackQueryRow(queryWords, i * M23_QUERY_WORDS, kind, descriptor);
+      }
+
+      // ---- 2. Upload: queries + one-time zeroing of run-scoped buffers ----
+      this.m23EnsureQueryCapacity(scene, queryCount);
+      const uploadStart = performance.now();
+      const zeros = (buffer, bytes) => device.queue.writeBuffer(buffer, 0, new Uint32Array(bytes / 4));
+      device.queue.writeBuffer(scene.queryBuffer, 0, queryWords);
+      zeros(scene.stateBuffer, 32);
+      zeros(scene.hitsBaseBuffer, 4);
+      zeros(scene.pairCountBuffer, 4);
+      zeros(scene.qcountBuffer, M23_SCAN_CAP * 4);
+      zeros(scene.qoffsetBuffer, M23_SCAN_CAP * 4);
+      zeros(scene.qcursorBuffer, M23_SCAN_CAP * 4);
+      const uploadMs = performance.now() - uploadStart;
+
+      // ---- 3. Chunk sizing: bound the O(Qc^2) naive prefix scan -----------
+      const shapeCount = scene.shapeCount;
+      const perChunk = Math.min(M23_SCAN_CAP, Math.max(1, Math.floor(scene.pairCapacity / Math.max(1, shapeCount))));
+      const chunks = Math.ceil(queryCount / perChunk);
+      const pairGroups = Math.ceil(scene.pairCapacity / 64);
+
+      // ---- 4./5. Pipelines, bind groups, then encode every chunk ----------
+      const gpuStart = performance.now();
+      const { pipelines, bindGroups } = await this.m23BindGroups(scene);
+      const params = new Uint32Array(8);
+      let dispatches = 0;
+      for (let start = 0; start < queryCount; start += perChunk) {
+        const chunkQueryCount = Math.min(perChunk, queryCount - start);
+        params[0] = shapeCount; params[1] = start; params[2] = chunkQueryCount;
+        params[3] = scene.pairCapacity; params[4] = scene.hitCapacity;
+        device.queue.writeBuffer(scene.paramsBuffer, 0, params);
+        const queryGroups = Math.ceil(chunkQueryCount / 64);
+        const encoder = device.createCommandEncoder({ label: "physx-web-m23-chunk" });
+        const pass = encoder.beginComputePass({ label: "physx-web-m23-chunk" });
+        pass.setPipeline(pipelines[0]); pass.setBindGroup(0, bindGroups[0]); pass.dispatchWorkgroups(queryGroups);
+        pass.setPipeline(pipelines[1]); pass.setBindGroup(0, bindGroups[1]); pass.dispatchWorkgroups(pairGroups);
+        pass.setPipeline(pipelines[2]); pass.setBindGroup(0, bindGroups[2]); pass.dispatchWorkgroups(queryGroups);
+        pass.setPipeline(pipelines[3]); pass.setBindGroup(0, bindGroups[3]); pass.dispatchWorkgroups(pairGroups);
+        pass.setPipeline(pipelines[4]); pass.setBindGroup(0, bindGroups[4]); pass.dispatchWorkgroups(queryGroups);
+        pass.end();
+        device.queue.submit([encoder.finish()]);
+        dispatches += 5;
+      }
+      // GPU timing ends when the queue has drained (submission + execution).
+      try {
+        await device.queue.onSubmittedWorkDone();
+      } catch (err) {
+        throw new Error(`M23 GPU execution failed (${err && err.message ? err.message : String(err)})`);
+      }
+      const gpuMs = performance.now() - gpuStart;
+
+      // ---- 6. Two-phase readback: counters first, then written hits -------
+      const readbackStart = performance.now();
+      const stateU32 = new Uint32Array(8);
+      const stateEncoder = device.createCommandEncoder({ label: "physx-web-m23-state-readback" });
+      stateEncoder.copyBufferToBuffer(scene.stateBuffer, 0, scene.stateReadback, 0, 32);
+      device.queue.submit([stateEncoder.finish()]);
+      await scene.stateReadback.mapAsync(mapMode.READ);
+      stateU32.set(new Uint32Array(scene.stateReadback.getMappedRange().slice(0)));
+      scene.stateReadback.unmap();
+
+      const requiredHitCount = stateU32[0];
+      const writtenHitCount = Math.min(stateU32[1], scene.hitCapacity);
+      const hitOverflow = stateU32[2] !== 0;
+      const pairOverflow = stateU32[3] !== 0;
+      const candidates = stateU32[4];
+
+      const raw = [];
+      if (writtenHitCount > 0) {
+        const bytes = writtenHitCount * M23_HIT_WORDS * 4;
+        if (!scene.hitReadback || scene.hitReadback.size < bytes) {
+          if (scene.hitReadback) scene.hitReadback.destroy();
+          let size = Math.max(4096, scene.hitCapacity * M23_HIT_WORDS * 4);
+          while (size < bytes) size *= 2;
+          scene.hitReadback = device.createBuffer({
+            label: "physx-web-m23-hit-readback",
+            size,
+            usage: usage.MAP_READ | usage.COPY_DST,
+          });
+        }
+        const hitEncoder = device.createCommandEncoder({ label: "physx-web-m23-hit-readback" });
+        hitEncoder.copyBufferToBuffer(scene.hitsBuffer, 0, scene.hitReadback, 0, bytes);
+        device.queue.submit([hitEncoder.finish()]);
+        await scene.hitReadback.mapAsync(mapMode.READ);
+        const hitU32 = new Uint32Array(scene.hitReadback.getMappedRange().slice(0, bytes));
+        const hitF32 = new Float32Array(hitU32.buffer);
+        for (let i = 0; i < writtenHitCount; i++) {
+          const o = i * M23_HIT_WORDS;
+          raw.push({
+            version: hitU32[o + 0], queryId: hitU32[o + 1], actorId: hitU32[o + 2], shapeId: hitU32[o + 3],
+            gpuHitType: hitU32[o + 4], faceIndex: hitU32[o + 5], gpuValidity: hitU32[o + 6],
+            distance: hitF32[o + 7],
+            position: [hitF32[o + 8], hitF32[o + 9], hitF32[o + 10]],
+            normal: [hitF32[o + 11], hitF32[o + 12], hitF32[o + 13]],
+            status: hitU32[o + 14],
+          });
+        }
+        scene.hitReadback.unmap();
+      }
+      const readbackMs = performance.now() - readbackStart;
+
+      // ---- 7. Host post-process: stable sort -> truncate -> mask -> classify
+      const byQuery = new Map();
+      for (const hit of raw) {
+        if (hit.queryId >= queryCount) continue; // defensive: cannot happen
+        let list = byQuery.get(hit.queryId);
+        if (!list) { list = []; byQuery.set(hit.queryId, list); }
+        list.push(hit);
+      }
+      const hits = [];
+      let hitQueries = 0;
+      let returnedHitCount = 0;
+      for (let i = 0; i < queryCount; i++) {
+        const list = byQuery.get(i);
+        if (!list || list.length === 0) continue;
+        // Deterministic closest-first order regardless of GPU emission order;
+        // shapeId breaks distance ties stably.
+        list.sort((a, b) => (a.distance - b.distance) || (a.shapeId - b.shapeId));
+        const m = meta[i];
+        const limit = (m.queryFlags & M23_QFLAG_ANY_HIT) ? 1 : Math.min(list.length, m.maxHits);
+        const kept = list.slice(0, limit);
+        // PxQueryHitType: eNONE=0 / eTOUCH=1 / eBLOCK=2 (SqQuery.cpp).
+        let type = (m.maxHits > 1 || (m.queryFlags & M23_QFLAG_RESERVED)) ? M23_HITTYPE_TOUCH : M23_HITTYPE_BLOCK;
+        if (m.queryFlags & M23_QFLAG_NO_BLOCK) type = M23_HITTYPE_TOUCH;
+        if ((m.queryFlags & M23_QFLAG_ANY_HIT) && !(m.queryFlags & M23_QFLAG_NO_BLOCK)) type = M23_HITTYPE_BLOCK;
+        for (const hit of kept) {
+          // PxHitFlag::ePOSITION/eNORMAL gate the exposed validity bits
+          // (faceIndex stays PX_INVALID_U32: no mesh/convex topology yet).
+          hit.validityFlags = hit.gpuValidity & (m.hitFlags & 3);
+          hit.hasPosition = (hit.validityFlags & M23_HFLAG_POSITION) !== 0;
+          hit.hasNormal = (hit.validityFlags & M23_HFLAG_NORMAL) !== 0;
+          hit.hitType = type;
+          hits.push(hit);
+        }
+        hitQueries += 1;
+        returnedHitCount += kept.length;
+      }
+
+      return {
+        hits,
+        requiredHitCount, writtenHitCount, hitOverflow, pairOverflow, candidates,
+        unsupportedShapeCount: scene.unsupportedShapeCount,
+        chunks, dispatches,
+        stats: {
+          queryCount, hitQueries, missQueries: queryCount - hitQueries,
+          rawHitCount: raw.length, returnedHitCount, candidates, requiredHitCount,
+        },
+        timings: { uploadMs, gpuMs, readbackMs, totalMs: performance.now() - totalStart },
+      };
+    },
+
+    /** Create a GPU scene-query scene from { shapes } descriptors or a pxw V2
+     *  { snapshot } (160-byte rows). Unsupported snapshot geometries are
+     *  packed and reported through unsupportedShapeCount, never queried. */
+    createM23Scene(options = {}) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const { rows, unsupportedShapeCount } = m23SceneRows(options);
+      const pairCapacity = m23Capacity(options.pairCapacity, 65536, "pairCapacity");
+      const hitCapacity = m23Capacity(options.hitCapacity, 65536, "hitCapacity");
+      const usage = globalThis.GPUBufferUsage;
+      const maxBinding = Number(device.limits.maxStorageBufferBindingSize ?? 134217728);
+      const maxBuffer = Number(device.limits.maxBufferSize ?? 2147483648);
+      const mk = (bytes, bufferUsage, name) => {
+        if (bytes > maxBinding || bytes > maxBuffer) {
+          throw new RangeError(`M23 ${name} buffer needs ${bytes} B, device limit is ${Math.min(maxBinding, maxBuffer)} B`);
+        }
+        return device.createBuffer({ label: `physx-web-m23-${name}`, size: bytes, usage: bufferUsage });
+      };
+      const scene = {
+        id: m23NextSceneId++,
+        alive: true,
+        shapeCount: rows.length,
+        unsupportedShapeCount,
+        pairCapacity,
+        hitCapacity,
+        shapesBuffer: mk(Math.max(M23_SHAPE_WORDS * 4, rows.length * M23_SHAPE_WORDS * 4), usage.STORAGE | usage.COPY_DST, "shapes"),
+        queryBuffer: null,
+        queryCapacity: 0,
+        pairsBuffer: mk(pairCapacity * 8, usage.STORAGE, "pairs"),
+        stateBuffer: mk(32, usage.STORAGE | usage.COPY_SRC | usage.COPY_DST, "state"),
+        stateReadback: mk(32, usage.MAP_READ | usage.COPY_DST, "state-readback"),
+        qcountBuffer: mk(M23_SCAN_CAP * 4, usage.STORAGE | usage.COPY_DST, "qcount"),
+        qoffsetBuffer: mk(M23_SCAN_CAP * 4, usage.STORAGE | usage.COPY_DST, "qoffset"),
+        qcursorBuffer: mk(M23_SCAN_CAP * 4, usage.STORAGE | usage.COPY_DST, "qcursor"),
+        hitsBaseBuffer: mk(4, usage.STORAGE | usage.COPY_DST, "hits-base"),
+        pairCountBuffer: mk(4, usage.STORAGE | usage.COPY_DST, "pair-count"),
+        paramsBuffer: mk(32, usage.UNIFORM | usage.COPY_DST, "params"),
+        hitsBuffer: mk(hitCapacity * M23_HIT_WORDS * 4, usage.STORAGE | usage.COPY_SRC, "hits"),
+        hitReadback: null,
+      };
+      const packed = m23PackShapeRows(rows);
+      device.queue.writeBuffer(scene.shapesBuffer, 0, packed.buffer, 0, packed.byteLength);
+      m23Scenes.add(scene);
+      return scene;
+    },
+
+    /** Replace a scene's shape snapshot (e.g. moving bodies between frames).
+     *  Queries issued afterwards see the new poses; stale transforms from the
+     *  previous update are never visible. */
+    updateM23Scene(scene, options = {}) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      assertM23Scene(scene);
+      const { rows, unsupportedShapeCount } = m23SceneRows(options);
+      const packed = m23PackShapeRows(rows);
+      const bytes = packed.byteLength;
+      if (bytes > scene.shapesBuffer.size) {
+        const maxBinding = Number(device.limits.maxStorageBufferBindingSize ?? 134217728);
+        const maxBuffer = Number(device.limits.maxBufferSize ?? 2147483648);
+        if (bytes > maxBinding || bytes > maxBuffer) {
+          throw new RangeError(`M23 shapes buffer needs ${bytes} B, device limit is ${Math.min(maxBinding, maxBuffer)} B`);
+        }
+        const grown = device.createBuffer({
+          label: "physx-web-m23-shapes",
+          size: bytes,
+          usage: globalThis.GPUBufferUsage.STORAGE | globalThis.GPUBufferUsage.COPY_DST,
+        });
+        device.queue.writeBuffer(grown, 0, packed.buffer, 0, bytes);
+        scene.shapesBuffer.destroy();
+        scene.shapesBuffer = grown;
+      } else if (bytes > 0) {
+        device.queue.writeBuffer(scene.shapesBuffer, 0, packed.buffer, 0, bytes);
+      }
+      scene.shapeCount = rows.length;
+      scene.unsupportedShapeCount = unsupportedShapeCount;
+      return { updated: true, shapeCount: rows.length, unsupportedShapeCount };
+    },
+
+    /** Idempotent: destroying a live scene frees its buffers; destroying an
+     *  already-destroyed handle is a no-op. Foreign handles throw. */
+    destroyM23Scene(scene) {
+      if (!scene || typeof scene !== "object") {
+        throw new Error("M23 scene is not a scene created by this backend (foreign handle)");
+      }
+      if (!m23Scenes.has(scene)) {
+        if (scene.alive === false) return { destroyed: true, id: scene.id };
+        throw new Error("M23 scene is not a scene created by this backend (foreign handle)");
+      }
+      const keys = ["shapesBuffer", "queryBuffer", "pairsBuffer", "stateBuffer", "stateReadback",
+        "qcountBuffer", "qoffsetBuffer", "qcursorBuffer", "hitsBaseBuffer", "pairCountBuffer",
+        "paramsBuffer", "hitsBuffer", "hitReadback"];
+      for (const key of keys) {
+        const buffer = scene[key];
+        if (buffer && typeof buffer.destroy === "function") {
+          try { buffer.destroy(); } catch { /* already destroyed */ }
+        }
+        scene[key] = null;
+      }
+      scene.alive = false;
+      m23Scenes.delete(scene);
+      return { destroyed: true, id: scene.id };
+    },
+
+    /** Single raycast. Async GPU execution — unlike the synchronous native
+     *  (WASM) path; resolves to the full batch result object. */
+    async raycast(scene, descriptor) {
+      return this.m23RunQueries(scene, m23SingleRequest(M23_QUERY_KIND.raycast, descriptor));
+    },
+
+    /** Batched raycasts sharing one readback (bulk submission). */
+    async raycastBatch(scene, descriptors) {
+      return this.m23RunQueries(scene, m23BatchRequests(M23_QUERY_KIND.raycast, descriptors, "raycastBatch"));
+    },
+
+    /** Single convex sweep (sphere / capsule / box query shape). */
+    async sweep(scene, descriptor) {
+      return this.m23RunQueries(scene, m23SingleRequest(M23_QUERY_KIND.sweep, descriptor));
+    },
+
+    /** Batched sweeps sharing one readback. */
+    async sweepBatch(scene, descriptors) {
+      return this.m23RunQueries(scene, m23BatchRequests(M23_QUERY_KIND.sweep, descriptors, "sweepBatch"));
+    },
+
+    /** Single overlap (sphere / capsule / box query shape). */
+    async overlap(scene, descriptor) {
+      return this.m23RunQueries(scene, m23SingleRequest(M23_QUERY_KIND.overlap, descriptor));
+    },
+
+    /** Batched overlaps sharing one readback. */
+    async overlapBatch(scene, descriptors) {
+      return this.m23RunQueries(scene, m23BatchRequests(M23_QUERY_KIND.overlap, descriptors, "overlapBatch"));
+    },
+
     async destroy() {
+      // Free every live M23 scene first so no buffer leaks past device loss.
+      for (const scene of [...m23Scenes]) {
+        try { this.destroyM23Scene(scene); } catch { /* best effort */ }
+      }
       device.destroy();
       return await loss;
     },
