@@ -1,4 +1,6 @@
 import { validateBounds } from "./broadphase_reference.js";
+// M26 full physics recorder/replay extends M24 checkpoints + M25 canonical hashing.
+import { m26CreateRecorder, m26LoadRecording, M26_FORMAT } from "./m26_recorder.js";
 
 const LIMIT_NAMES = [
   "maxBindGroups",
@@ -6819,6 +6821,9 @@ function adapterSummary(adapter) {
     architecture: info.architecture ?? "",
     device: info.device ?? "",
     description: info.description ?? "",
+    // M27 hardware gating: a fallback/software adapter must never publish
+    // physics+render timing percentiles as "real hardware".
+    isFallbackAdapter: !!adapter.isFallbackAdapter,
     features: [...adapter.features].sort(),
     limits: Object.fromEntries(LIMIT_NAMES.map((name) => [name, adapter.limits[name]])),
   };
@@ -8477,14 +8482,14 @@ const M25_VERTEX_U32_WORDS = new Set([7]);
 const M25_U32_TO_F32 = (u) => { const b = new ArrayBuffer(4); new Uint32Array(b)[0] = u >>> 0; return new Float32Array(b)[0]; };
 const M25_F32_TO_U32 = (f) => { const b = new ArrayBuffer(4); new Float32Array(b)[0] = Math.fround(f); return new Uint32Array(b)[0] >>> 0; };
 
-export async function requestWebGPUBackend({ powerPreference = "high-performance" } = {}) {
+export async function requestWebGPUBackend({ powerPreference = "high-performance", forceFallbackAdapter = false } = {}) {
   if (!globalThis.isSecureContext) {
     return { backend: "webgpu", available: false, physicsFeatures: [], supportsWebgpuBroadphase: false, computeFeatures: [], limits: {}, unavailableReason: "WebGPU requires a secure context (HTTPS or localhost)." };
   }
   const gpu = globalThis.navigator?.gpu;
   if (!gpu) return { backend: "webgpu", available: false, physicsFeatures: [], supportsWebgpuBroadphase: false, computeFeatures: [], limits: {}, unavailableReason: "navigator.gpu is unavailable in this browser." };
 
-  const adapter = await gpu.requestAdapter({ powerPreference });
+  const adapter = await gpu.requestAdapter({ powerPreference, forceFallbackAdapter });
   if (!adapter) return { backend: "webgpu", available: false, physicsFeatures: [], supportsWebgpuBroadphase: false, computeFeatures: [], limits: {}, unavailableReason: "No WebGPU adapter was returned." };
 
   const summary = adapterSummary(adapter);
@@ -9717,6 +9722,83 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         device: summary.device, description: summary.description }; },
       get m23Scene() { return m23Scene; },
 
+      /** M27 render interop: expose the *actual* production GPU buffers owned by
+       *  this scene. No copies, no readbacks, no CPU mirror. A renderer running
+       *  on the same GPUDevice binds these references directly as read-only
+       *  storage buffers in WGSL. `sceneGeneration` changes whenever the scene
+       *  topology is rebuilt, so consumers can reject stale bindings.
+       *
+       *  Layouts (all little-endian float32 unless noted):
+       *    rigid     M20Body                 88 B: pos.xyz [0..2], rot.xyzw [3..6]
+       *    particle  M21ParticleState        48 B: pos.xyz [0..2], pad [3]
+       *    volume    M22 VertexState         36 B: pos.xyz [0..2]
+       *    surface   M22 SurfaceVertexState  36 B: pos.xyz [0..2]
+       *    indices   tet 4 x u32 / tri 3 x u32 (topology, static within a generation)
+       */
+      getRenderInteropResources() {
+        assertAlive();
+        const rigid = {
+          buffer: m20.bodiesBuffer,
+          elementCount: reg.bodyCapacity,
+          liveCount: reg.bodies.length,
+          strideBytes: 88,
+          positionWordOffset: 0,
+          orientationWordOffset: 3,
+          layout: "M20Body",
+        };
+        let particles = null;
+        if (m21) {
+          particles = {
+            buffer: m21.particleStateBuffer,
+            elementCount: cfg.particleCapacity,
+            liveCount: reg.particleParams.reduce((n, p) => n + ((p.flags & 1) ? 1 : 0), 0),
+            strideBytes: 48,
+            positionWordOffset: 0,
+            layout: "M21ParticleState",
+            params: {
+              buffer: m21.particleParamsBuffer,
+              elementCount: cfg.particleCapacity,
+              strideBytes: 32,
+              layout: "M21ParticleParams",
+            },
+          };
+        }
+        const deformables = [];
+        for (const d of reg.deformables) {
+          const rt = deformableRuntime.get(d.deformableId);
+          if (!rt) continue;
+          const res = rt.res;
+          deformables.push({
+            id: d.deformableId,
+            volumeVertices: {
+              buffer: res.vertexStateBuffer, elementCount: res.vertexCount,
+              strideBytes: 36, positionWordOffset: 0, layout: "M22VertexState",
+            },
+            surfaceVertices: {
+              buffer: res.surfaceVertexStateBuffer, elementCount: res.surfaceVertexCount,
+              strideBytes: 36, positionWordOffset: 0, layout: "M22SurfaceVertexState",
+            },
+            tetIndices: { buffer: res.tetIndicesBuffer, elementCount: res.tetCount, strideBytes: 16 },
+            surfaceTriIndices: { buffer: res.surfaceTriIndicesBuffer, elementCount: res.surfaceTriCount, strideBytes: 12 },
+            collision: {
+              planes: { buffer: res.collisionPlanesBuffer, elementCount: res.planeCount, strideBytes: 32 },
+              spheres: { buffer: res.collisionSpheresBuffer, elementCount: res.sphereCount, strideBytes: 32 },
+              boxes: { buffer: res.collisionBoxesBuffer, elementCount: res.boxCount, strideBytes: 48 },
+            },
+          });
+        }
+        return {
+          device,
+          scene,
+          sceneGeneration,
+          frame,
+          time,
+          rigid,
+          particles,
+          deformables,
+        };
+      },
+
       async simulate(dtOverride, inputs = []) {
         assertAlive();
         const step = dtOverride === undefined ? dt : Number(dtOverride);
@@ -10475,6 +10557,9 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         m24Scenes.delete(scene);
         return { destroyed: true, id: scene.id, frame };
       },
+
+      /** M26: create a recorder that observes this scene through its public API. */
+      createRecorder(options = {}) { return m26CreateRecorder(scene, B, options); },
     };
 
     // Initial GPU state: zero accum/contacts/counters, rebuild derived buffers.
@@ -10496,11 +10581,15 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       "sphere-sphere-contact-point-probe", "sphere-capsule-contact-point-probe", "sphere-box-contact-point-probe",
       "sphere-box-penetration-probe", "box-box-penetration-probe", "sphere-capsule-penetration-probe", "capsule-capsule-penetration-probe",
       "checkpoint-rollback", "versioned-binary-checkpoints", "gpu-state-snapshot-restore",
-      "deterministic-forward-path", "canonical-state-hashing", "deterministic-input-trace"],
+      "deterministic-forward-path", "canonical-state-hashing", "deterministic-input-trace",
+      "physics-recorder-replay", "versioned-recording-container", "recording-branch-and-seek"],
     supportsWebgpuBroadphase: true,
     supportsWebgpuSceneQueries: true,
     supportsWebgpuRollback: true,
     supportsWebgpuDeterminism: true,
+    supportsWebgpuRecording: true,
+    supportsWebgpuRenderInterop: true,
+    m26Format: M26_FORMAT,
     supportsWebgpuSphereSpherePenetrationProbe: true,
     supportsWebgpuDefaultSimulationFilterProbe: true,
     supportsWebgpuFilteredPrimitivePenetrationProbe: true,
@@ -10520,6 +10609,8 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     get lost() { return lost; },
     /** M24: create a full rollback-capable physics scene bound to this device. */
     createPhysicsScene(options = {}) { return m24CreateScene(this, options); },
+    /** M26: load a recording into a fresh, device-local replay scene. */
+    loadRecording(bytes) { return m26LoadRecording(this, bytes); },
     /** M24: number of live rollback scenes currently owned by this backend. */
     get physicsSceneCount() { return m24Scenes.size; },
     async probeValidationErrorScope() {
@@ -11758,10 +11849,12 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       const tetDataBuffer = device.createBuffer({ size: tetDataBytes, usage: usage.STORAGE | usage.COPY_DST });
       const surfaceVertexStateBuffer = device.createBuffer({ size: surfaceVertexStateBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
       const surfaceForceAccumBuffer = device.createBuffer({ size: surfaceForceAccumBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
-      const surfaceTriIndicesBuffer = device.createBuffer({ size: surfaceTriIndicesBytes, usage: usage.STORAGE | usage.COPY_DST });
-      const collisionPlanesBuffer = device.createBuffer({ size: collisionPlanesBytes, usage: usage.STORAGE | usage.COPY_DST });
-      const collisionSpheresBuffer = device.createBuffer({ size: collisionSpheresBytes, usage: usage.STORAGE | usage.COPY_DST });
-      const collisionBoxesBuffer = device.createBuffer({ size: collisionBoxesBytes, usage: usage.STORAGE | usage.COPY_DST });
+      // COPY_SRC is also required by the explicitly labelled M27 GPU->GPU
+      // staging fallback (path: "copy"); it does not add any per-frame copy.
+      const surfaceTriIndicesBuffer = device.createBuffer({ size: surfaceTriIndicesBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const collisionPlanesBuffer = device.createBuffer({ size: collisionPlanesBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const collisionSpheresBuffer = device.createBuffer({ size: collisionSpheresBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      const collisionBoxesBuffer = device.createBuffer({ size: collisionBoxesBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
       const paramsBuffer = device.createBuffer({ size: paramsBytes, usage: usage.UNIFORM | usage.COPY_DST });
       const vertexStateReadback = device.createBuffer({ size: vertexStateBytes, usage: usage.MAP_READ | usage.COPY_DST });
       const surfaceVertexStateReadback = device.createBuffer({ size: surfaceVertexStateBytes, usage: usage.MAP_READ | usage.COPY_DST });
@@ -12555,7 +12648,9 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       }
 
       const particleStateBuffer = device.createBuffer({ size: particleStateBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
-      const particleParamsBuffer = device.createBuffer({ size: particleParamsBytes, usage: usage.STORAGE | usage.COPY_DST });
+      // COPY_SRC supports the explicitly labelled M27 GPU->GPU fallback; the
+      // verified zero-copy path binds this buffer directly and never copies it.
+      const particleParamsBuffer = device.createBuffer({ size: particleParamsBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
       const posABuffer = device.createBuffer({ size: posBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
       const posBBuffer = device.createBuffer({ size: posBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
       const cellOffsetsBuffer = device.createBuffer({ size: cellBytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });

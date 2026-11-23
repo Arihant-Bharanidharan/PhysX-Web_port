@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PhysX-Web M27 — True Same-Device Zero-Copy WebGPU Render Interop</title>
+    <style>
+      body { margin: 0; background: #0b0c10; color: #c5c6c7; font: 13px/1.4 ui-monospace, monospace; overflow: hidden; }
+      #wrap { display: flex; height: 100vh; }
+      #viewport { flex: 1; position: relative; background: #080b12; }
+      canvas { display: block; width: 100%; height: 100%; }
+      #sidebar { width: 440px; background: #111827; border-left: 1px solid #1f2937; overflow-y: auto; }
+      h1 { font: 600 1rem/1.3 system-ui, sans-serif; margin: 0 0 0.75rem 0; padding: 0.75rem; border-bottom: 1px solid #1f2937; }
+      .section { padding: 0.75rem; border-bottom: 1px solid #1f2937; }
+      .section h2 { font: 600 0.8rem/1.3 system-ui, sans-serif; color: #93c5fd; margin: 0 0 0.5rem 0; text-transform: uppercase; letter-spacing: 0.05em; }
+      button { background: #1d4ed8; color: white; border: 0; border-radius: 4px; padding: 0.45rem 0.75rem; cursor: pointer; font: inherit; margin: 0 0.35rem 0.35rem 0; }
+      button:disabled { background: #374151; cursor: wait; }
+      #status { white-space: pre-wrap; color: #d1d5db; }
+      #numerical { white-space: pre-wrap; color: #86efac; }
+      #output { position: absolute; left: 12px; right: 12px; bottom: 12px; max-height: 48%; overflow: auto; margin: 0; padding: 10px; white-space: pre-wrap; color: #d1d5db; background: rgb(3 7 18 / 90%); border: 1px solid #334155; border-radius: 4px; }
+      .legend { color: #9ca3af; margin-top: 0.5rem; }
+      .warn { color: #fbbf24; }
+    </style>
+  </head>
+  <body>
+    <div id="wrap">
+      <div id="viewport">
+        <canvas id="viz"></canvas>
+        <pre id="output">M27 WebGPU render interop: initializing…</pre>
+      </div>
+      <aside id="sidebar">
+        <h1>M27 — Zero-Copy Render Interop</h1>
+        <div class="section">
+          <h2>Live same-device render</h2>
+          <button id="step" type="button">Step</button>
+          <button id="run" type="button">Run / Pause</button>
+          <button id="copy" type="button">Copy-fallback proof</button>
+          <button id="reset" type="button">Reset</button>
+          <div class="legend">The production M20/M21/M22 GPUBuffers are bound directly as read-only WGSL storage on the SAME GPUDevice. No per-frame CPU readback, no JS per-vertex sim→render copy, no duplicate CPU world, no WebGL proxy. Screen-space derivative normals are recomputed from deformed GPU positions every frame.</div>
+        </div>
+        <div class="section">
+          <h2>Status</h2>
+          <div id="status">Waiting for WebGPU.</div>
+        </div>
+        <div class="section">
+          <h2>Interop proof / telemetry</h2>
+          <div id="numerical">No interop yet.</div>
+        </div>
+        <div class="section">
+          <h2>Validated scenario matrix</h2>
+          <div id="scenario-list">
+            Exact device identity + ownership registry; foreign-device rejection<br />
+            Production M20/M21/M22 buffer descriptors and strides<br />
+            Direct read-only storage bindings; rigid / particle / volume / surface / collision draws<br />
+            Deformation visible with stable buffers and zero uploads<br />
+            Generation invalidation + explicit rebuild; cross-owner / destroyed safety<br />
+            Explicit copy fallback separated; bounded memory; real-hardware timing
+          </div>
+          <div class="warn" id="tier-note">Forward path: host readbacks = 0, sim→render copies = 0, staging copies = 0. No JavaScript physics fallback; no silent backend switching.</div>
+        </div>
+      </aside>
+    </div>
+    <script type="module" src="./main.js?m27_render_interop_demo=1"></script>
+  </body>
+</html>
