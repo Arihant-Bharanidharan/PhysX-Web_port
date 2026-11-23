@@ -496,9 +496,32 @@ export function m26CreateRecorder(scene, backend, incoming = {}) {
       return bytes.buffer;
     },
 
+    // M28: capture kernel lifecycle events as capability-scoped diagnostics.
+    // Only identity, version, source digest and lifecycle details are retained —
+    // executable WGSL source is NEVER persisted into a recording. The engine's
+    // event shape is { type:'m28:kernel', sequence, frame, action, id, version,
+    // digest, ...detail }. 'restore' events carry ids[] (not a single id) and
+    // are reconstructed from the checkpoint, so they are not recorded here.
+    recordKernelEvent(ev) {
+      if (!ev || ev.type !== "m28:kernel") return;
+      if (scene.dead || !scene.alive) return;
+      if ("source" in ev || "code" in ev || "wgsl" in ev) {
+        throw new RangeError("M26 recordKernelEvent refuses to persist untrusted shader source");
+      }
+      if (typeof ev.id !== "string") return;
+      const clean = sanitize(ev);
+      account(256);
+      if (diagnostics.length > maxFrames * 16) {
+        throw new RangeError("M26 kernel-event diagnostics capacity exceeded");
+      }
+      diagnostics.push({ frame: scene.frame, type: "m28:kernel", detail: clean });
+    },
+
     getStats() {
       return { state, options: opts, initialFrame, finalFrame, events: events.length,
-        checkpoints: checkpoints.length, hashes: hashes.length, bytesAccounted, memoryBudgetBytes };
+        checkpoints: checkpoints.length, hashes: hashes.length, bytesAccounted,
+        kernelEvents: diagnostics.filter((d) => d.type === "m28:kernel").length,
+        memoryBudgetBytes };
     },
   };
   return recorder;
@@ -507,7 +530,7 @@ export function m26CreateRecorder(scene, backend, incoming = {}) {
 // ---------------------------------------------------------------------------
 // Replay controller — owns a fresh scene restored from the recording.
 // ---------------------------------------------------------------------------
-export async function m26LoadRecording(backend, bytes) {
+export async function m26LoadRecording(backend, bytes, options = {}) {
   m26Assert(backend && typeof backend.createPhysicsScene === "function", "M26 loadRecording requires a backend");
   const parsed = m26ParseRecording(bytes);
   const initial = JSON.parse(M26_DECODE.decode(parsed.sectionBuffer(M26_SECTION.INITIAL_SCENE)));
@@ -531,7 +554,14 @@ export async function m26LoadRecording(backend, bytes) {
     payloadOffset += length;
   }
   if (payloadOffset !== payload.byteLength) {
-    throw new RangeError(`M26 checkpoint payload has ${payload.byteLength - payloadOffset} trailing byte(s)`);
+    // A recording with no checkpoints still carries a 4-byte zero-filled
+    // payload section (the writer's bounded minimum). Accept exactly that
+    // shape; any other trailing bytes remain a structural violation.
+    const trailing = payload.subarray(payloadOffset);
+    const benignEmpty = cpCount === 0 && trailing.byteLength === 4 && trailing.every((b) => b === 0);
+    if (!benignEmpty) {
+      throw new RangeError(`M26 checkpoint payload has ${payload.byteLength - payloadOffset} trailing byte(s)`);
+    }
   }
   const initialCheckpointBytes = parsed.sectionBuffer(M26_SECTION.INITIAL_CHECKPOINT);
 
@@ -549,8 +579,33 @@ export async function m26LoadRecording(backend, bytes) {
 
   const expectedHashes = new Map(hashes.map((h) => [h.frame, h]));
 
+  // M28: extract kernel lifecycle events from diagnostics. The recording NEVER
+  // carries executable WGSL — only identity/version/digest/lifecycle details.
+  // Strict replay rejects any event that still contains source-like fields.
+  const kernelEvents = diagnostics
+    .filter((d) => d && d.type === "m28:kernel" && d.detail && typeof d.detail === "object")
+    .map((d) => d.detail)
+    .sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0));
+  for (const ev of kernelEvents) {
+    if ("source" in ev || "code" in ev || "wgsl" in ev) {
+      throw new RangeError("M26 replay: recording contains untrusted shader source; refusing to import");
+    }
+  }
+  // Trusted kernel manifests are supplied ONLY by the owner/verifier, never by
+  // the recording. They are compiled into a fresh scene before any checkpoint
+  // restore so that the M28 checkpoint section can validate identity/digest.
+  const trustedKernels = Array.isArray(options.trustedKernels) ? options.trustedKernels : [];
+
   async function makeScene() {
     const scene = await backend.createPhysicsScene(replayOpts);
+    for (const manifest of trustedKernels) {
+      if (!manifest || typeof manifest !== "object") {
+        throw new RangeError("M26 replay: trustedKernels entries must be manifests");
+      }
+      // Re-register with the exact owner-provided source so the engine recomputes
+      // the same digest; leave enablement to the checkpoint / recorded events.
+      await scene.registerPhysicsKernel({ ...manifest }, { enable: false });
+    }
     const handle = { __m24Checkpoint: true, bytes: initialCheckpointBytes.slice(0),
       frame: parsed.initialFrame, time: 0, released: false, owner: scene };
     await scene.restoreCheckpoint(handle);
@@ -576,6 +631,16 @@ export async function m26LoadRecording(backend, bytes) {
     eventsByFrame.get(ev.frame).push(ev);
   }
   for (const list of eventsByFrame.values()) list.sort((a, b) => a.sequence - b.sequence);
+  // M28: kernel lifecycle events are recorded with the frame at which they were
+  // emitted. Index them so replay can reproduce param/enable changes at the
+  // correct frame instead of collapsing them all into one manual call.
+  const kernelEventsByFrame = new Map();
+  for (const ev of kernelEvents) {
+    if (!Number.isInteger(ev.frame)) continue;
+    if (!kernelEventsByFrame.has(ev.frame)) kernelEventsByFrame.set(ev.frame, []);
+    kernelEventsByFrame.get(ev.frame).push(ev);
+  }
+  for (const list of kernelEventsByFrame.values()) list.sort((a, b) => a.sequence - b.sequence);
 
   function handleFor(h) {
     return h && h.id !== undefined && h.generation !== undefined ? { id: h.id, generation: h.generation } : h;
@@ -594,8 +659,7 @@ export async function m26LoadRecording(backend, bytes) {
   // exactly ONE simulate() with the returned inputs, mirroring the original
   // frame. No interpolation: every frame is a real deterministic step.
   async function applyEventsAt(frame) {
-    const list = eventsByFrame.get(frame);
-    if (!list) return [];
+    const list = eventsByFrame.get(frame) ?? [];
     const inputs = [];
     for (const ev of list) {
       if (ev.kind === "input") {
@@ -608,6 +672,14 @@ export async function m26LoadRecording(backend, bytes) {
       } else {
         await applyEvent(ev);
       }
+    }
+    // Apply kernel lifecycle events belonging to this frame, in recorded order.
+    // Strict identity/version/digest and source rejection are enforced by the
+    // engine; frame-0 events are covered by the initial checkpoint / an explicit
+    // applyRecordedEvents() call.
+    const kList = kernelEventsByFrame.get(frame);
+    if (kList && kList.length && scene.__m28?.applyRecordedEvents) {
+      scene.__m28.applyRecordedEvents(kList);
     }
     return inputs;
   }
@@ -716,7 +788,10 @@ export async function m26LoadRecording(backend, bytes) {
     async branchFrom(frame) {
       assertLive();
       // A branch is an independent replay over the same immutable recording.
-      const branch = await m26LoadRecording(backend, parsed.buffer.slice(0));
+      // Owner-supplied trusted kernels travel with the branch (never the source
+      // embedded in the recording).
+      const branch = await m26LoadRecording(backend, parsed.buffer.slice(0),
+        { trustedKernels: trustedKernels.map((m) => ({ ...m })) });
       await branch.seek(frame);
       return branch;
     },
@@ -790,6 +865,21 @@ export async function m26LoadRecording(backend, bytes) {
       return (await scene.hashState()).totalStateHash;
     },
     getState() { assertLive(); return scene.getState(); },
+
+    // M28: curated kernel-event access. `getKernelEvents()` returns a defensive
+    // copy of the recorded lifecycle events (no source, no raw handles).
+    getKernelEvents() { return kernelEvents.map((e) => ({ ...e })); },
+
+    // Replay the recorded kernel lifecycle onto the pre-registered trusted
+    // kernels. The engine enforces strict identity/version/digest validation and
+    // rejects any source-bearing or mismatched event.
+    applyRecordedEvents(events = kernelEvents) {
+      assertLive();
+      if (!scene.__m28 || typeof scene.__m28.applyRecordedEvents !== "function") {
+        throw new Error("M26 replay scene does not expose the M28 replay bridge");
+      }
+      return scene.__m28.applyRecordedEvents(events.map((e) => ({ ...e })));
+    },
 
     async destroy() {
       if (destroyed) return { destroyed: true };

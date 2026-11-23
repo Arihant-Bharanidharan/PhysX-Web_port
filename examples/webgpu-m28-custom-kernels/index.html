@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PhysX-Web M28 — User-Defined WGSL Physics Kernels</title>
+    <style>
+      body { margin: 0; background: #0b0c10; color: #c5c6c7; font: 13px/1.4 ui-monospace, monospace; overflow: hidden; }
+      #wrap { display: flex; height: 100vh; }
+      #viewport { flex: 1; position: relative; background: #080b12; display: flex; flex-direction: column; }
+      canvas { display: block; width: 100%; height: 62%; background: #080b12; }
+      #sidebar { width: 470px; background: #111827; border-left: 1px solid #1f2937; overflow-y: auto; }
+      h1 { font: 600 1rem/1.3 system-ui, sans-serif; margin: 0; padding: 0.75rem; border-bottom: 1px solid #1f2937; color: #e5e7eb; }
+      .section { padding: 0.75rem; border-bottom: 1px solid #1f2937; }
+      .section h2 { font: 600 0.8rem/1.3 system-ui, sans-serif; color: #93c5fd; margin: 0 0 0.5rem 0; text-transform: uppercase; letter-spacing: 0.05em; }
+      button { background: #1d4ed8; color: white; border: 0; border-radius: 4px; padding: 0.4rem 0.7rem; cursor: pointer; font: inherit; margin: 0 0.3rem 0.3rem 0; }
+      button:disabled { background: #374151; cursor: wait; }
+      button.danger { background: #b91c1c; }
+      select, input { background: #0b1220; color: #d1d5db; border: 1px solid #334155; border-radius: 4px; padding: 0.3rem; font: inherit; }
+      textarea { width: 100%; height: 190px; background: #0b1220; color: #a7f3d0; border: 1px solid #334155; border-radius: 4px; padding: 0.5rem; font: 12px/1.4 ui-monospace, monospace; resize: vertical; box-sizing: border-box; }
+      #status, #numerical, #stats { white-space: pre-wrap; color: #d1d5db; }
+      #numerical { color: #86efac; }
+      #stats { color: #fbbf24; }
+      #output { flex: 1; overflow: auto; margin: 0; padding: 10px; white-space: pre-wrap; color: #d1d5db; background: rgb(3 7 18 / 92%); border-top: 1px solid #334155; }
+      .legend { color: #9ca3af; margin-top: 0.5rem; }
+      .warn { color: #fbbf24; margin-top: 0.5rem; }
+      .det-ok { color: #86efac; }
+      .det-bad { color: #f87171; }
+    </style>
+  </head>
+  <body>
+    <div id="wrap">
+      <div id="viewport">
+        <canvas id="viz"></canvas>
+        <pre id="output">M28 custom WGSL physics kernels: initializing…</pre>
+      </div>
+      <aside id="sidebar">
+        <h1>M28 — User-Defined WGSL Physics Kernels</h1>
+        <div class="section">
+          <h2>Live scene (rigid + M21 particles + M22 deformable + M27 render)</h2>
+          <button id="step" type="button">Step</button>
+          <button id="run" type="button">Run / Pause</button>
+          <button id="reset" type="button">Reset</button>
+          <div class="legend">Third-party WGSL is compiled and dispatched only inside the M28 engine. Kernels receive read-only authoritative views plus private staged contributions applied by trusted engine pipelines in stable registration order.</div>
+        </div>
+        <div class="section">
+          <h2>Samples</h2>
+          <select id="sample">
+            <option value="gravity">Rigid gravity modifier</option>
+            <option value="vortex">Rigid vortex / attractor</option>
+            <option value="particle">Particle attractor / wind</option>
+            <option value="fem">FEM deformable force</option>
+            <option value="diagnostic">Read-only diagnostic (post-step)</option>
+          </select>
+          <button id="loadSample" type="button">Load sample WGSL</button>
+        </div>
+        <div class="section">
+          <h2>WGSL kernel source</h2>
+          <textarea id="wgsl" spellcheck="false"></textarea>
+          <div class="legend">The engine prepends a versioned WGSL ABI (structs + bindings for declared resources). Binding 0 is the global uniform. Undeclared bindings, solver stages, atomics, barriers, pointers and f16/f64 are rejected.</div>
+        </div>
+        <div class="section">
+          <h2>Kernel lifecycle</h2>
+          <button id="register" type="button">Compile + Register</button>
+          <button id="enable" type="button">Enable</button>
+          <button id="disable" type="button">Disable</button>
+          <button id="params" type="button">Update params</button>
+          <button id="unregister" type="button" class="danger">Unregister</button>
+          <div>Param 0 (magnitude): <input id="magnitude" type="number" value="20" step="1" style="width:80px" /></div>
+        </div>
+        <div class="section">
+          <h2>Status</h2>
+          <div id="status">Waiting for WebGPU.</div>
+        </div>
+        <div class="section">
+          <h2>Physics / render telemetry</h2>
+          <div id="numerical">No steps yet.</div>
+        </div>
+        <div class="section">
+          <h2>Kernel stats</h2>
+          <div id="stats">No kernels.</div>
+        </div>
+        <div class="section">
+          <h2>Determinism</h2>
+          <div id="determinism">unknown</div>
+          <div class="warn">Trust model: capability-based, NOT a secure sandbox. Arbitrary third-party WGSL is never classified as sandboxed; a manifest flag alone never makes a kernel deterministic. No termination guarantee.</div>
+        </div>
+      </aside>
+    </div>
+    <script type="module" src="./main.js?m28_kernel_demo=1"></script>
+  </body>
+</html>

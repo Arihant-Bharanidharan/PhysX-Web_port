@@ -1,6 +1,9 @@
 import { validateBounds } from "./broadphase_reference.js";
 // M26 full physics recorder/replay extends M24 checkpoints + M25 canonical hashing.
 import { m26CreateRecorder, m26LoadRecording, M26_FORMAT } from "./m26_recorder.js";
+// M28 user-defined WGSL physics kernels. The engine is the only place third-party
+// WGSL is compiled/dispatched; the backend merely supplies authoritative buffers.
+import { m28CreateKernelEngine, M28_PHASES } from "./m28_kernel_engine.js";
 
 const LIMIT_NAMES = [
   "maxBindGroups",
@@ -6863,7 +6866,10 @@ const M24_MAGIC = 0x4d323443;            // "M24C" (little-endian u32)
 const M24_FORMAT_VERSION = 1;
 const M24_BACKEND_IDENTIFIER = 0x50574732; // "PWG2" (PhysX-Web GPU2)
 const M24_HEADER_BYTES = 160;
-const M24_MAX_SECTIONS = 8;
+// M28 adds section 8 (user-kernel state) by converting 8 bytes of the reserved
+// tail into one more section slot. 72 fixed + 9*8 sections + 16 reserved = 160,
+// so M24/M25/M26 checkpoint bytes are unchanged when section 8 is absent.
+const M24_MAX_SECTIONS = 9;
 const M24_SECTION = Object.freeze({
   REGISTRY: 0,
   BODIES: 1,
@@ -6882,6 +6888,10 @@ const M24_SECTION = Object.freeze({
   // a checkpoint taken mid-trajectory must preserve them for the hash taken
   // immediately after restore to match the forward trajectory.
   M25_CONTACT_STATE: 7,
+  // M28: JSON snapshot of registered user-kernel identity/version/digest/config/
+  // params/state. Optional: absent when no kernels are registered, preserving
+  // byte-identical M24/M25/M26 checkpoints.
+  M28_KERNELS: 8,
 });
 // Registry row sizes (bytes).
 const M24_REGISTRY_HEADER_WORDS = 16;
@@ -7040,7 +7050,7 @@ function m24BuildHeader({
     w.u32(s && s.offset > 0 ? s.offset : 0);
     w.u32(s && s.offset > 0 ? s.size : 0);
   }
-  w.zeros(24); // reserved for future format versions
+  w.zeros(16); // reserved for future format versions (M28 took 8 bytes for section 8)
   return w.done();
 }
 
@@ -8580,6 +8590,11 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
   let lost = null;
   const loss = device.lost.then((info) => {
     lost = { reason: info.reason, message: info.message };
+    // M28: release kernel pipelines and per-kernel GPU buffers on device loss.
+    // Best-effort and idempotent; scene destruction also performs cleanup.
+    for (const sc of m24Scenes) {
+      try { sc.__onDeviceLoss?.(); } catch { /* best effort */ }
+    }
     return lost;
   });
 
@@ -8712,6 +8727,9 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     let alive = true;
     let dead = false;
     let enqueue = Promise.resolve();
+    // M28/M26 bridge: the active recorder receives kernel lifecycle events so
+    // they can be embedded in the recording without changing the M26 format.
+    let activeM26Recorder = null;
     // Serialize all mutating operations. A rejected operation must not poison
     // the chain: later calls (e.g. after an intentionally invalid restore)
     // still execute against the unchanged world.
@@ -8798,6 +8816,59 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       contribBuffer: null, bodyDeltaBuffer: null,
       capacity: 0,
     } : null;
+
+    // ---- M28 user-defined WGSL physics kernels ------------------------------
+    // The engine is the only place third-party WGSL is compiled and dispatched.
+    // It is handed read-only authoritative GPU views and engine-owned staged
+    // contribution buffers; trusted apply pipelines fold contributions back into
+    // the very buffers the built-in solver and M27 render interop consume. With
+    // no enabled kernel the FAST/CPU paths below are byte-for-byte unchanged.
+    const m28GetContext = () => {
+      const deformables = [];
+      for (const d of reg.deformables) {
+        const rt = deformableRuntime.get(d.deformableId);
+        if (!rt) continue;
+        deformables.push({
+          id: d.deformableId,
+          vertexBuffer: rt.res.vertexStateBuffer,
+          forceBuffer: null,
+          vertexCount: Math.max(1, d.vertexCount),
+        });
+      }
+      return {
+        mode: profile.mode,
+        frame,
+        time,
+        dt,
+        capacities: {
+          rigid: cfg.maxBodies,
+          particles: m21 ? cfg.particleCapacity : 0,
+          vertices: reg.deformables.reduce((m, d) => Math.max(m, d.vertexCount), 1),
+          contacts: cfg.maxContacts,
+        },
+        counts: {
+          rigid: liveBodies(),
+          particles: m21 ? cfg.particleCapacity : 0,
+        },
+        buffers: {
+          rigid: m20.bodiesBuffer,
+          particles: m21 ? m21.particleStateBuffer : null,
+          contacts: m24Contacts,
+          deformables,
+        },
+      };
+    };
+    const m28Engine = m28CreateKernelEngine({
+      device,
+      getContext: m28GetContext,
+      onEvent: (ev) => {
+        if (activeM26Recorder && typeof activeM26Recorder.recordKernelEvent === "function") {
+          try { activeM26Recorder.recordKernelEvent(ev); } catch { /* recording must not break registration */ }
+        }
+      },
+      limits: incoming.m28Limits,
+    });
+    m28Engine.setSimulationMode(profile.mode);
 
     // Shared, grow-only MAP_READ staging buffer for capture + shadow capture.
     let staging = null;
@@ -9305,6 +9376,17 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         if (v) { deformSection.set(v, dp); dp += v.length; }
         if (s) { deformSection.set(s, dp); dp += s.length; }
       }
+      // M28: capture registered user-kernel identity/version/digest/config/params/
+      // state. Absent when no kernels are registered so M24/M25/M26 bytes stay
+      // identical (section 8 slot is zeroed, matching the old reserved tail).
+      let m28Payload = null;
+      if (m28Engine.getKernelStats().registeredNow > 0) {
+        const snapshot = await m28Engine.snapshotState();
+        const json = new TextEncoder().encode(JSON.stringify(snapshot));
+        m28Payload = new Uint8Array(4 + json.byteLength);
+        new DataView(m28Payload.buffer).setUint32(0, json.byteLength, true);
+        m28Payload.set(json, 4);
+      }
       const sections = [];
       const payloads = [registryBytes, byKey.get("bodies"), byKey.get("accums"),
         new Uint8Array(solver), byKey.get("particles") ?? new Uint8Array(0), deformSection];
@@ -9321,14 +9403,21 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         contactState.set(co, bm.byteLength + ct.byteLength);
         payloads.push(contactState);
       }
+      if (m28Payload) {
+        // Force section 8 into its reserved slot; holes at 6/7 stay offset 0.
+        while (payloads.length < M24_SECTION.M28_KERNELS) payloads.push(null);
+        payloads.push(m28Payload);
+      }
       let payloadSize = 0;
       for (const p of payloads) {
+        if (p === null) { sections.push(null); continue; }
         sections.push({ offset: M24_HEADER_BYTES + payloadSize, size: p.byteLength });
         payloadSize += p.byteLength;
       }
       const bytes = new Uint8Array(M24_HEADER_BYTES + payloadSize);
       let q = M24_HEADER_BYTES;
       for (const p of payloads) {
+        if (p === null) continue;
         bytes.set(p instanceof ArrayBuffer ? new Uint8Array(p) : p, q);
         q += p.byteLength;
       }
@@ -9357,6 +9446,23 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       if (c.particleCount > cfg.particleCapacity) throw new RangeError(`${label}: particleCount ${c.particleCount} exceeds scene capacity ${cfg.particleCapacity}`);
       if (c.deformableCount > cfg.maxDeformables) throw new RangeError(`${label}: deformableCount exceeds capacity`);
       const newReg = m24DecodeRegistry(m24SectionBuffer(parsed, M24_SECTION.REGISTRY, label), label);
+      // M28: decode the optional kernel-state section and capture the current
+      // kernel state for transactional rollback. Older checkpoints (no section
+      // 8) leave the kernel state untouched and pay no snapshot overhead.
+      let m28Section = null;
+      let oldM28Snapshot = null;
+      if (parsed.sections[M24_SECTION.M28_KERNELS]) {
+        const raw = new Uint8Array(m24SectionBuffer(parsed, M24_SECTION.M28_KERNELS, label));
+        if (raw.byteLength < 4) throw new RangeError(`${label}: truncated M28 kernel section`);
+        const jsonLen = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(0, true);
+        if (jsonLen !== raw.byteLength - 4) throw new RangeError(`${label}: M28 kernel section length mismatch`);
+        try {
+          m28Section = JSON.parse(new TextDecoder().decode(raw.subarray(4)));
+        } catch (e) {
+          throw new RangeError(`${label}: invalid M28 kernel snapshot JSON: ${e.message}`);
+        }
+        oldM28Snapshot = await m28Engine.snapshotState();
+      }
       // Shadow capture of every writable GPU buffer (non-destructive).
       const bodyBytes = cfg.maxBodies * 88;
       const accumBytes = cfg.maxBodies * 24;
@@ -9387,6 +9493,8 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         const back = shadowCopies.map((s) => ({ ...s, data: shadow.get(s.key) }));
         for (const s of back) device.queue.writeBuffer(s.buffer, 0, s.data);
         applyReg(oldReg, oldRuntime, oldMaps, oldFrame, oldTime, oldGen);
+        // M28: roll back kernel state if this checkpoint carried section 8.
+        if (oldM28Snapshot) await m28Engine.restoreState(oldM28Snapshot);
       };
       const applyReg = (sourceReg, runtime, maps, f, t, g) => {
         reg.bodies = sourceReg.bodies;
@@ -9471,6 +9579,10 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
           device.queue.writeBuffer(m24Counters, 0, state.subarray(bmBytes, bmBytes + ctBytes));
           device.queue.writeBuffer(m24Contacts, 0, state.subarray(bmBytes + ctBytes));
         }
+        // M28: apply the checkpointed kernel state (identity/version/digest/
+        // config/params/persistent state). Strictly validated by the engine;
+        // an incompatible snapshot throws and triggers the rollback above.
+        if (m28Section) await m28Engine.restoreState(m28Section);
         // Commit new registry state.
         applyReg(newReg, new Map(deformableRuntime),
           { bodyById, jointById, queryShapeById }, parsed.frame, parsed.time, parsed.sceneGeneration + 1);
@@ -9533,6 +9645,8 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       const rb = { 0: m20.bodiesBuffer, 1: m20.bodyAccumsBuffer, 2: m20.contactBodyMapBuffer,
         3: m24Contacts, 4: m24Counters, 5: m24Shapes,
         6: m24Joints, 7: m24Records, 8: m24Params, 9: m20.constraintsBuffer };
+      // M28 phase 1/4: user kernels run before the built-in force accumulation.
+      if (m28Engine.hasActiveKernels("before-forces")) await m28Engine.runPhase("before-forces");
       if (profile.mode === "deterministic") {
         // ---- M25 DETERMINISTIC forward path ---------------------------------
         // Stable contact slots (upper-triangle pair ordinal), race-free
@@ -9547,6 +9661,9 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         }
         await m24RunPipeline("m24ApplyGravity", Math.ceil(Math.max(1, liveBodies()) / 64), rb);
         if (recordCount > 0) await m24RunPipeline("m24ApplyRecords", Math.ceil(recordCount / 64), rb);
+        // M28 phase 2/4: user contributions fold into the same authoritative
+        // force/velocity buffers the built-in solver is about to consume.
+        if (m28Engine.hasActiveKernels("force-contributions")) await m28Engine.runPhase("force-contributions");
         if (cfg.contactMode === "spheres") {
           await B.m20ConstraintPrep({ resources: m20, contactsBuffer: m24Contacts,
             contactBodyMapBuffer: m20.contactBodyMapBuffer, constraintCount: cfg.maxContacts });
@@ -9559,6 +9676,9 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
           await m25RunPipeline("m25GatherAccums", Math.ceil(Math.max(1, liveBodies()) / 64));
           await m25RunPipeline("m25ApplyAccums", Math.ceil(Math.max(1, liveBodies()) / 64));
         }
+        // M28 phase 3/4: post-solve kernels apply instantaneous deltas after
+        // the constraint/impulse solve and immediately before integration.
+        if (m28Engine.hasActiveKernels("post-solve")) await m28Engine.runPhase("post-solve");
         await B.m20BodyIntegration({ resources: m20, dt });
       } else {
         // ---- FAST path (pre-M25, byte-for-byte unchanged) -------------------
@@ -9568,6 +9688,9 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         }
         await m24RunPipeline("m24ApplyGravity", Math.ceil(Math.max(1, liveBodies()) / 64), rb);
         if (recordCount > 0) await m24RunPipeline("m24ApplyRecords", Math.ceil(recordCount / 64), rb);
+        // M28 phase 2/4: user contributions fold into the same authoritative
+        // force/velocity buffers the built-in solver is about to consume.
+        if (m28Engine.hasActiveKernels("force-contributions")) await m28Engine.runPhase("force-contributions");
         if (cfg.contactMode === "spheres") {
           await B.m20ConstraintPrep({ resources: m20, contactsBuffer: m24Contacts,
             contactBodyMapBuffer: m20.contactBodyMapBuffer, constraintCount: cfg.maxContacts });
@@ -9578,6 +9701,9 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
           if (cfg.contactMode === "spheres") await B.m20IterativeSolver({ resources: m20 });
           await B.m20ApplyAccums({ resources: m20 });
         }
+        // M28 phase 3/4: post-solve kernels apply instantaneous deltas after
+        // the constraint/impulse solve and immediately before integration.
+        if (m28Engine.hasActiveKernels("post-solve")) await m28Engine.runPhase("post-solve");
         await B.m20BodyIntegration({ resources: m20, dt });
       }
       if (m21 && reg.particleParams.some((p) => p.flags & 1)) {
@@ -9633,6 +9759,9 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         }
         await runCouplingStep(subsystems);
       }
+      // M28 phase 4/4: post-step kernels observe the fully stepped state.
+      // Their outputs are rejected at registration (read-only phase).
+      if (m28Engine.hasActiveKernels("post-step")) await m28Engine.runPhase("post-step");
       await device.queue.onSubmittedWorkDone();
       frame++;
       time = frame * dt;
@@ -10537,9 +10666,54 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       async overlap(descriptor) { assertAlive(); await syncQueryPoses(); return B.overlap(m23Scene, descriptor); },
       async overlapBatch(descriptors) { assertAlive(); await syncQueryPoses(); return B.overlapBatch(m23Scene, descriptors); },
 
+      // ---- M28 user-defined WGSL physics kernels --------------------------
+      // Third-party WGSL is compiled and dispatched only inside the M28 engine.
+      // The FAST path remains byte-identical until a kernel is both enabled and
+      // registered for one of the four programmable phases.
+      registerPhysicsKernel(manifest, options = {}) { assertAlive(); return m28Engine.registerPhysicsKernel(manifest, options); },
+      replacePhysicsKernel(id, manifest) { assertAlive(); return m28Engine.replacePhysicsKernel(id, manifest); },
+      enablePhysicsKernel(id) { assertAlive(); return m28Engine.enablePhysicsKernel(id); },
+      disablePhysicsKernel(id) { assertAlive(); return m28Engine.disablePhysicsKernel(id); },
+      configurePhysicsKernel(id, config) { assertAlive(); return m28Engine.configurePhysicsKernel(id, config); },
+      updatePhysicsKernelParams(id, params) { assertAlive(); return m28Engine.updatePhysicsKernelParams(id, params); },
+      unregisterPhysicsKernel(id) { assertAlive(); return m28Engine.unregisterPhysicsKernel(id); },
+      listPhysicsKernels() { assertAlive(); return m28Engine.listPhysicsKernels(); },
+      inspectPhysicsKernel(id) { assertAlive(); return m28Engine.inspectPhysicsKernel(id); },
+      getKernelStats() { assertAlive(); return m28Engine.getKernelStats(); },
+      getKernelDiagnostics() { assertAlive(); return m28Engine.getDiagnostics(); },
+      getKernelEvents() { assertAlive(); return m28Engine.getEvents(); },
+      getKernelParams(id) { assertAlive(); return m28Engine.getKernelParams(id); },
+      getKernelState(id) { assertAlive(); return m28Engine.getKernelState(id); },
+      setKernelState(id, values) { assertAlive(); return m28Engine.setKernelState(id, values); },
+      /** Internal bridge for M26 replay and headless gates. No raw GPU handles
+       *  or JS objects are exposed: only curated, capability-scoped methods. */
+      get __m28() {
+        assertAlive();
+        return {
+          phases: M28_PHASES.slice(),
+          hasActiveKernels: (phase) => m28Engine.hasActiveKernels(phase),
+          applyRecordedEvents: (events) => m28Engine.applyRecordedEvents(events),
+          snapshotState: () => m28Engine.snapshotState(),
+          restoreState: (snapshot) => m28Engine.restoreState(snapshot),
+          // The kernel engine's mode is derived from the scene's physics profile.
+          // Never let a caller downgrade it independently of the M25 solver path
+          // (that would be a silent FAST fallback inside a deterministic scene).
+          setSimulationMode: (mode) => {
+            if (mode !== profile.mode) {
+              throw new Error(`M28: kernel engine mode cannot diverge from scene profile (${profile.mode})`);
+            }
+            return m28Engine.setSimulationMode(mode);
+          },
+          clearEvents: () => m28Engine.clearEvents(),
+        };
+      },
+      /** Called by the backend device-loss handler (idempotent). */
+      __onDeviceLoss() { try { m28Engine.onDeviceLost(); } catch { /* best effort */ } },
+
       destroy() {
         if (!alive) return { destroyed: true };
         alive = false;
+        try { m28Engine.destroy(); } catch { /* best effort */ }
         for (const e of ring.entries) if (!e.cp.released) e.cp.released = true;
         for (const [, rt] of deformableRuntime) { try { B.destroyM22Resources(rt.res); } catch { /* best effort */ } }
         deformableRuntime.clear();
@@ -10559,7 +10733,11 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       },
 
       /** M26: create a recorder that observes this scene through its public API. */
-      createRecorder(options = {}) { return m26CreateRecorder(scene, B, options); },
+      createRecorder(options = {}) {
+        const recorder = m26CreateRecorder(scene, B, options);
+        activeM26Recorder = recorder;
+        return recorder;
+      },
     };
 
     // Initial GPU state: zero accum/contacts/counters, rebuild derived buffers.
@@ -10582,13 +10760,15 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       "sphere-box-penetration-probe", "box-box-penetration-probe", "sphere-capsule-penetration-probe", "capsule-capsule-penetration-probe",
       "checkpoint-rollback", "versioned-binary-checkpoints", "gpu-state-snapshot-restore",
       "deterministic-forward-path", "canonical-state-hashing", "deterministic-input-trace",
-      "physics-recorder-replay", "versioned-recording-container", "recording-branch-and-seek"],
+      "physics-recorder-replay", "versioned-recording-container", "recording-branch-and-seek",
+      "user-wgsl-physics-kernels", "versioned-kernel-abi", "capability-scoped-kernel-state"],
     supportsWebgpuBroadphase: true,
     supportsWebgpuSceneQueries: true,
     supportsWebgpuRollback: true,
     supportsWebgpuDeterminism: true,
     supportsWebgpuRecording: true,
     supportsWebgpuRenderInterop: true,
+    supportsUserPhysicsKernels: true,
     m26Format: M26_FORMAT,
     supportsWebgpuSphereSpherePenetrationProbe: true,
     supportsWebgpuDefaultSimulationFilterProbe: true,
@@ -10610,7 +10790,7 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     /** M24: create a full rollback-capable physics scene bound to this device. */
     createPhysicsScene(options = {}) { return m24CreateScene(this, options); },
     /** M26: load a recording into a fresh, device-local replay scene. */
-    loadRecording(bytes) { return m26LoadRecording(this, bytes); },
+    loadRecording(bytes, options = {}) { return m26LoadRecording(this, bytes, options); },
     /** M24: number of live rollback scenes currently owned by this backend. */
     get physicsSceneCount() { return m24Scenes.size; },
     async probeValidationErrorScope() {
