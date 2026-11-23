@@ -1,6 +1,7 @@
 # M25 — Deterministic-Oriented Physics Backend — Verification Report
 
 **Status:** GATE PASS — `M25_WEBGPU_DETERMINISM_PASS`
+**Implementation commit:** `179201fa0a8157cea939e018a66f3079ef7d4e66`
 **Implementation base:** `afab7128d160634724fca456dac932d5720b3a88`
 **Gate:** `node scripts/m25_headless.mjs` (port 8092, real WebGPU adapter)
 **Device measured:** `intel/gen-12lp` (no device fabricated)
@@ -310,24 +311,72 @@ Chrome/WebGPU adapter. Benign console noise (`favicon.ico` 404, Windows
 
 ## 5. Independent verifier lane
 
-_Pending final result — to be filled after the independent fresh-run verifier
-completes._
+An independent `swarm-reviewer` lane ran a **fresh** `node scripts/m25_headless.mjs`
+from a clean state (no shared working context with the implementer), on the real
+`intel/gen-12lp` WebGPU adapter. **Verdict: PASS.**
+
+- The gate completed in **452.2 s** and printed `[m25-headless] PASS in 452.2s`.
+  `scripts/m25_headless.mjs:229` sets `process.exitCode = passed ? 0 : 1`, so the
+  node exit code is **0**. (Transparency: the verifier's own shell echo used bash
+  `$LASTEXITCODE` syntax that PowerShell rejected, so its wrapper reported 1 —
+  a wrapper artifact, not a gate failure. A direct `node` spawn of the same gate
+  by the implementer also returned exit 0.)
+- Markers emitted: `M25_WEBGPU_DETERMINISM_PASS` and
+  `Scenarios: 58 / Passed: 58 / Failed: 0`. No FAIL marker (zero occurrences of
+  `M25_WEBGPU_DETERMINISM_FAIL`, `not ok` or `FAIL in`). Only benign console
+  noise (favicon 404, Chrome `powerPreference` warning).
+- Tier A hashes independently reproduced: frame 0 `e33d4a63`, frame 60
+  `f1f72ec4`, frame 240 `72785596`, frame 600 `1084af0d`, frame 1200 `12783e62`;
+  checkpoint Hash A `1084af0d` == restore→resim Hash B `1084af0d`.
+- Coupling probes independently reproduced: body/particle `vX=-9.900e-1`
+  hash `8b21b313`; tangential torque `angVelZ=-2.132e-1` vs no-spin `0`;
+  rigid↔deformable body `vX=-2.452e+0`; mixed 120-frame total `2ce764ac`;
+  coupled resim `97312007`; coupled recreate `6cff881f`; 1200-step stress
+  `12783e62`.
+- Anti-pattern audit: **no findings.** Confirmed no CPU/JS physics fallback, no
+  disabled or frozen physics, no removed forces/collisions or weakened
+  constraints, no precision-only substitute and no O(N²) production shortcut.
+  Integer atomics are used only for scratch/counters with single-writer f32
+  stores; the FAST WGSL module is byte-for-byte unchanged (det kernels are
+  separate concatenated modules); genuine two-way coupling math is in WGSL with
+  GPU-resident body-state reads and single-writer body-delta writes (no
+  `mapAsync`/`readBuffer`). The `await test(` count is 58 and each bitwise
+  scenario is backed by an `assert(ha === hb, ...)`.
+- Source-control state at audit time: `HEAD = 179201fa0a8157cea939e018a66f3079ef7d4e66`;
+  the two production files are tracked and clean (committed change),
+  `git diff` empty; the pre-existing dirty `physx/` C++ patches and untracked
+  M19 probe files remain untouched and out of scope.
 
 ---
 
 ## 6. Source-control safety
 
 - Implementation base HEAD verified `afab7128d160634724fca456dac932d5720b3a88`
-  before changes.
-- Only explicit paths are staged: `platform/web/webgpu_backend.js`,
+  before changes; implementation committed as
+  `179201fa0a8157cea939e018a66f3079ef7d4e66` (parent `afab7128d…`), diff
+  `HEAD~1→HEAD` = +1969/−30 lines across the two production files.
+- Only explicit paths were staged: `platform/web/webgpu_backend.js`,
   `examples/webgpu-m25-determinism/scenarios.js`, this report, and the corrected
-  `M21_VERIFICATION_REPORT.md` / `M22_VERIFICATION_REPORT.md`.
+  `M21_VERIFICATION_REPORT.md` / `M22_VERIFICATION_REPORT.md` — 5 paths, verified
+  via `git status --short` and `git diff --cached --stat`. No `git add -A`.
 - Pre-existing dirty tracked files (`physx/include/foundation/PxVecMathAoSScalarInline.h`,
   `physx/source/common/src/CmPriorityQueue.h`, `physx/source/geomutils/src/gjk/GuEPA.cpp`)
   and pre-existing untracked files (`examples/webgpu-m19-stage-b/`,
   `examples/webgpu-m19-stage-c/`, `query`, `scripts/m19_probes/*`) are left
-  untouched. No `git reset --hard`, `git clean -fd` or `git add -A` is used.
-- **Clean detached worktree gate on committed source:** pending final commit.
+  untouched. No `git reset --hard`, `git clean -fd` or `git add -A` was used.
+- **Clean detached worktree gate on committed source: PASS.** A detached worktree
+  at `D:/TEMP/opencode/m25-clean-179201fa`, checked out at
+  `179201fa0a8157cea939e018a66f3079ef7d4e66` with empty `git status`, ran
+  `node scripts/m25_headless.mjs` → **exit 0**,
+  `M25_WEBGPU_DETERMINISM_PASS`, `Scenarios: 58 / Passed: 58 / Failed: 0`,
+  real GPU `intel/gen-12lp`. Independently reproduced the same Tier A hashes
+  (frame 0 `e33d4a63`, 60 `f1f72ec4`, 240 `72785596`, 600 `1084af0d`,
+  1200 `12783e62`), checkpoint `1084af0d` == restore→resim `1084af0d`,
+  coupling hash `8b21b313`, configHash `8205384`, no FAIL marker. Log:
+  `D:/TEMP/opencode/m25_clean_gate.txt`. This proves the gate passes from the
+  committed source alone, not from uncommitted working-tree state. (Performance
+  in this run — FAST 5772.8 ms, DETERMINISTIC 1215.9 ms, 0.21× — is reported
+  only and is not an assertion.)
 
 ---
 
@@ -361,9 +410,10 @@ M26: NOT STARTED
 | 58-scenario matrix + 60/240/600/1200 stress + 200-frame particle stress | **PASS** |
 | Browser demo + headless gate + marker + nonzero exit on failure | **PASS** |
 | Full regressions M0, M4, M19–M25 | **PASS** |
-| Independent verifier lane | **PENDING** |
-| Source-control safety + clean detached worktree gate | **PENDING** |
+| Independent verifier lane (fresh gate + anti-pattern audit) | **PASS** |
+| Source-control safety + clean detached worktree gate on committed source | **PASS** |
 
-M25 is complete on top of `afab7128d160634724fca456dac932d5720b3a88`. No
-M25.1 / M25.2 / M25-EXTENDED sub-milestones were created, and M26 was not
-started.
+M25 is complete and committed at
+`179201fa0a8157cea939e018a66f3079ef7d4e66` (implementation base
+`afab7128d160634724fca456dac932d5720b3a88`). No M25.1 / M25.2 /
+M25-EXTENDED sub-milestones were created, and M26 was not started.
