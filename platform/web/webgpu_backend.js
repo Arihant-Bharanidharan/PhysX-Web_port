@@ -4170,6 +4170,151 @@ fn m21ClearConstraintCounter(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+// M25 deterministic particle kernels. This is a SEPARATE shader module: the
+// FAST module above is left byte-for-byte unchanged. The cell/grid build still
+// uses integer atomics (scratch allocation only, no FP semantics); the two
+// remaining order-dependent stages are repaired here:
+//   * neighbor ids are sorted ascending -> stable neighbor/pair identity;
+//   * each particle owns and reduces ALL of its own PBD corrections in one
+//     thread, in fixed neighbor-id order then fixed plane order. No f32
+//     atomics, no unordered constraint append, no cross-thread FP accumulation.
+// Arithmetic matches the FAST kernels exactly (Jacobi PBD, recomputed overlap,
+// mass weighting, 8 static plane contacts, gravity-settling velocity projection
+// is untouched); only the reduction ORDER is made reproducible.
+const M21_PARTICLES_DET_WGSL = M21_PARTICLES_WGSL + `
+
+@compute @workgroup_size(64)
+fn m21SortNeighborsDet(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.particleCount) { return; }
+  var n = neighborCount[i];
+  if (n > params.maxNeighborsPerParticle) { n = params.maxNeighborsPerParticle; }
+  neighborCount[i] = n;
+  let base = i * params.maxNeighborsPerParticle;
+  // Insertion sort over at most maxNeighborsPerParticle entries. O(N * k^2)
+  // with small bounded k; no cross-thread communication, stable by particle id.
+  for (var a = 1u; a < n; a = a + 1u) {
+    let key = neighborList[base + a];
+    var b = a;
+    loop {
+      if (b == 0u) { break; }
+      if (neighborList[base + b - 1u] <= key) { break; }
+      neighborList[base + b] = neighborList[base + b - 1u];
+      b = b - 1u;
+    }
+    neighborList[base + b] = key;
+  }
+}
+
+// Deterministic cell-list ordering. m21CellFill scatters particle ids into each
+// cell's compact list via an integer atomicAdd, so the within-cell order is
+// scheduling-dependent. Neighbor search enumerates these lists and truncates to
+// maxNeighborsPerParticle, so a scheduling-dependent cell order can select a
+// different truncated neighbor SET. Sorting each cell's list by ascending
+// particle id makes the enumeration (and therefore any truncation) fixed. One
+// invocation per cell, no cross-thread communication.
+@compute @workgroup_size(64)
+fn m21SortCellParticlesDet(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let cell = gid.x;
+  if (cell >= params.gridCells) { return; }
+  let start = atomicLoad(&cellOffsets[cell]);
+  let end = atomicLoad(&cellWritePos[cell]);
+  if (end <= start + 1u) { return; }
+  // Insertion sort of cellParticles[start..end) by ascending particle id.
+  var a = start + 1u;
+  loop {
+    if (a >= end) { break; }
+    let key = cellParticles[a];
+    var b = a;
+    loop {
+      if (b <= start) { break; }
+      if (cellParticles[b - 1u] <= key) { break; }
+      cellParticles[b] = cellParticles[b - 1u];
+      b = b - 1u;
+    }
+    cellParticles[b] = key;
+    a = a + 1u;
+  }
+}
+
+@compute @workgroup_size(64)
+fn m21PbdSolveDet(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.particleCount) { return; }
+  let pi = particleParams[i];
+  if ((pi.flags & 1u) == 0u) { return; }
+
+  let isEven = (params.solveIteration % 2u == 0u);
+  var base: vec3<f32>;
+  if (isEven) {
+    base = vec3<f32>(bitcast<f32>(atomicLoad(&posB[i].x)), bitcast<f32>(atomicLoad(&posB[i].y)), bitcast<f32>(atomicLoad(&posB[i].z)));
+  } else {
+    base = vec3<f32>(bitcast<f32>(atomicLoad(&posA[i].x)), bitcast<f32>(atomicLoad(&posA[i].y)), bitcast<f32>(atomicLoad(&posA[i].z)));
+  }
+
+  var sum = vec3<f32>(0.0, 0.0, 0.0);
+  let fixed = (pi.flags & 2u) != 0u;
+
+  if (!fixed && pi.invMass > 0.0) {
+    var n = neighborCount[i];
+    if (n > params.maxNeighborsPerParticle) { n = params.maxNeighborsPerParticle; }
+    let nb = i * params.maxNeighborsPerParticle;
+    for (var k = 0u; k < n; k = k + 1u) {
+      let j = neighborList[nb + k];
+      if (j >= params.particleCount || j == i) { continue; }
+      let pj = particleParams[j];
+      if ((pj.flags & 1u) == 0u) { continue; }
+      if ((pi.phase & pj.phase) == 0u) { continue; }
+      let totalInv = pi.invMass + pj.invMass;
+      if (totalInv <= 0.0) { continue; }
+
+      var pjPos: vec3<f32>;
+      if (isEven) {
+        pjPos = vec3<f32>(bitcast<f32>(atomicLoad(&posB[j].x)), bitcast<f32>(atomicLoad(&posB[j].y)), bitcast<f32>(atomicLoad(&posB[j].z)));
+      } else {
+        pjPos = vec3<f32>(bitcast<f32>(atomicLoad(&posA[j].x)), bitcast<f32>(atomicLoad(&posA[j].y)), bitcast<f32>(atomicLoad(&posA[j].z)));
+      }
+      let diff = base - pjPos;
+      let distSq = dot(diff, diff);
+      let rSum = pi.radius + pj.radius;
+      if (distSq >= rSum * rSum) { continue; }
+      let dist = sqrt(distSq);
+      let pen = rSum - dist;
+      if (pen <= 0.0) { continue; }
+      let normal = select(vec3<f32>(1.0, 0.0, 0.0), diff * (1.0 / dist), dist > 1e-4);
+      // Mirror FAST exactly: corrA uses factor = pen / (invMassA + invMassB)
+      // even when the neighbour is fixed (fixed B still contributes its
+      // invMass to the denominator; FAST simply skips corrB in that case).
+      let factor = pen / totalInv;
+      sum = sum + normal * (factor * pi.invMass);
+    }
+
+    // Static planes in fixed slot order (identical to m21ConstraintPrep).
+    for (var p = 0u; p < 8u; p = p + 1u) {
+      let pln = planes[p];
+      let nrm = vec3<f32>(pln.normalX, pln.normalY, pln.normalZ);
+      if (dot(nrm, nrm) < 0.0001) { continue; }
+      let n = nrm * (1.0 / sqrt(dot(nrm, nrm)));
+      let signedDist = dot(base, n) + pln.planeOffset;
+      if (signedDist >= pi.radius) { continue; }
+      let pen = pi.radius - signedDist;
+      sum = sum + n * (pen * pi.invMass);
+    }
+  }
+
+  let out = base + sum;
+  if (isEven) {
+    atomicStore(&posA[i].x, bitcast<u32>(out.x));
+    atomicStore(&posA[i].y, bitcast<u32>(out.y));
+    atomicStore(&posA[i].z, bitcast<u32>(out.z));
+  } else {
+    atomicStore(&posB[i].x, bitcast<u32>(out.x));
+    atomicStore(&posB[i].y, bitcast<u32>(out.y));
+    atomicStore(&posB[i].z, bitcast<u32>(out.z));
+  }
+}
+`;
+
 const M22_FEM_WGSL = `
 // M22 WebGPU FEM / Deformable Bodies — GPU-resident simulation pipeline (WGSL).
 //
@@ -4866,6 +5011,309 @@ fn m22CollideSurfaceSpheres(@builtin(global_invocation_id) gid: vec3<u32>) {
     surfaceVertexState[i].velY = newVel.y;
     surfaceVertexState[i].velZ = newVel.z;
   }
+}
+`;
+
+// M25 deterministic FEM / deformable kernels. Separate shader module: the FAST
+// M22 module above is byte-for-byte unchanged. Only the two cross-thread
+// float-atomic assembly kernels are replaced. The collision kernels are kept
+// unchanged: each has exactly one thread per vertex and writes only that
+// vertex's accumulator, so their CAS loops never contend and their loop order
+// is fixed (already bitwise deterministic).
+//
+// Deterministic assembly is a GPU counting sort of uniquely-owned contribution
+// records, derived purely from the uploaded topology (not from physics):
+//   record r owns exactly one (tet, corner) or (triangle, edge-endpoint) force;
+//   counts/cursors use INTEGER atomics only (scratch allocation);
+//   a serial prefix scan gives each vertex a disjoint record range;
+//   each vertex sorts its own range by ascending record id, then gathers
+//   contributions in that fixed order into its accumulator via unique writes.
+// O(records + vertices + small per-vertex insertion sorts): no O(N^2) pass,
+// no shared f32 reduction, no JS/CPU physics, no disabled forces or collisions.
+const M22_FEM_DET_WGSL = M22_FEM_WGSL + `
+
+@group(0) @binding(11) var<storage, read_write> detTetContrib: array<vec4<f32>>;
+@group(0) @binding(12) var<storage, read_write> detTetCounts: array<atomic<u32>>;
+@group(0) @binding(13) var<storage, read_write> detTetOffsets: array<u32>;
+@group(0) @binding(14) var<storage, read_write> detTetCursor: array<atomic<u32>>;
+@group(0) @binding(15) var<storage, read_write> detTetSorted: array<u32>;
+@group(0) @binding(16) var<storage, read_write> detSurfContrib: array<vec4<f32>>;
+@group(0) @binding(17) var<storage, read_write> detSurfCounts: array<atomic<u32>>;
+@group(0) @binding(18) var<storage, read_write> detSurfOffsets: array<u32>;
+@group(0) @binding(19) var<storage, read_write> detSurfCursor: array<atomic<u32>>;
+@group(0) @binding(20) var<storage, read_write> detSurfSorted: array<u32>;
+
+fn detSurfaceRecordVertex(q: u32) -> u32 {
+  let tri = q / 6u;
+  let slot = q % 6u;
+  var vs = 0u;
+  if (slot == 1u || slot == 2u) { vs = 1u; }
+  else if (slot == 3u || slot == 4u) { vs = 2u; }
+  return surfaceTriIndices[tri * 3u + vs];
+}
+
+@compute @workgroup_size(64)
+fn m22DetClearCounts(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i < params.vertexCount) {
+    atomicStore(&detTetCounts[i], 0u);
+    atomicStore(&detTetCursor[i], 0u);
+  }
+  if (i < params.surfaceVertexCount) {
+    atomicStore(&detSurfCounts[i], 0u);
+    atomicStore(&detSurfCursor[i], 0u);
+  }
+}
+
+@compute @workgroup_size(64)
+fn m22DetCountTetRecords(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let r = gid.x;
+  if (r >= params.tetCount * 4u) { return; }
+  let v = tetIndices[r];
+  if (v < params.vertexCount) { atomicAdd(&detTetCounts[v], 1u); }
+}
+
+@compute @workgroup_size(64)
+fn m22DetCountSurfRecords(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let q = gid.x;
+  if (q >= params.surfaceTriCount * 6u) { return; }
+  let v = detSurfaceRecordVertex(q);
+  if (v < params.surfaceVertexCount) { atomicAdd(&detSurfCounts[v], 1u); }
+}
+
+@compute @workgroup_size(1)
+fn m22DetPrefixTet(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x != 0u) { return; }
+  var running = 0u;
+  for (var v = 0u; v < params.vertexCount; v = v + 1u) {
+    detTetOffsets[v] = running;
+    running = running + atomicLoad(&detTetCounts[v]);
+  }
+  detTetOffsets[params.vertexCount] = running;
+}
+
+@compute @workgroup_size(1)
+fn m22DetPrefixSurf(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x != 0u) { return; }
+  var running = 0u;
+  for (var v = 0u; v < params.surfaceVertexCount; v = v + 1u) {
+    detSurfOffsets[v] = running;
+    running = running + atomicLoad(&detSurfCounts[v]);
+  }
+  detSurfOffsets[params.surfaceVertexCount] = running;
+}
+
+@compute @workgroup_size(64)
+fn m22DetScatterTetRecords(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let r = gid.x;
+  if (r >= params.tetCount * 4u) { return; }
+  let v = tetIndices[r];
+  if (v >= params.vertexCount) { return; }
+  let slot = atomicAdd(&detTetCursor[v], 1u);
+  detTetSorted[detTetOffsets[v] + slot] = r;
+}
+
+@compute @workgroup_size(64)
+fn m22DetScatterSurfRecords(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let q = gid.x;
+  if (q >= params.surfaceTriCount * 6u) { return; }
+  let v = detSurfaceRecordVertex(q);
+  if (v >= params.surfaceVertexCount) { return; }
+  let slot = atomicAdd(&detSurfCursor[v], 1u);
+  detSurfSorted[detSurfOffsets[v] + slot] = q;
+}
+
+@compute @workgroup_size(64)
+fn m22DetSortTetRecords(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let v = gid.x;
+  if (v >= params.vertexCount) { return; }
+  let start = detTetOffsets[v];
+  let end = detTetOffsets[v + 1u];
+  for (var a = start + 1u; a < end; a = a + 1u) {
+    let key = detTetSorted[a];
+    var b = a;
+    loop {
+      if (b == start) { break; }
+      if (detTetSorted[b - 1u] <= key) { break; }
+      detTetSorted[b] = detTetSorted[b - 1u];
+      b = b - 1u;
+    }
+    detTetSorted[b] = key;
+  }
+}
+
+@compute @workgroup_size(64)
+fn m22DetSortSurfRecords(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let v = gid.x;
+  if (v >= params.surfaceVertexCount) { return; }
+  let start = detSurfOffsets[v];
+  let end = detSurfOffsets[v + 1u];
+  for (var a = start + 1u; a < end; a = a + 1u) {
+    let key = detSurfSorted[a];
+    var b = a;
+    loop {
+      if (b == start) { break; }
+      if (detSurfSorted[b - 1u] <= key) { break; }
+      detSurfSorted[b] = detSurfSorted[b - 1u];
+      b = b - 1u;
+    }
+    detSurfSorted[b] = key;
+  }
+}
+
+@compute @workgroup_size(64)
+fn m22ComputeForcesDet(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let tetIndex = gid.x;
+  let base = tetIndex * 4u;
+  var f0 = vec3<f32>(0.0, 0.0, 0.0);
+  var f1 = vec3<f32>(0.0, 0.0, 0.0);
+  var f2 = vec3<f32>(0.0, 0.0, 0.0);
+  var f3 = vec3<f32>(0.0, 0.0, 0.0);
+  if (tetIndex < params.tetCount) {
+    let td = tetData[tetIndex];
+    if ((td.flags & 1u) != 0u) {
+      let invDm = mat3x3<f32>(
+        vec3<f32>(td.m00, td.m10, td.m20),
+        vec3<f32>(td.m01, td.m11, td.m21),
+        vec3<f32>(td.m02, td.m12, td.m22)
+      );
+      let idxBase = tetIndex * 4u;
+      let i0 = tetIndices[idxBase + 0u];
+      let i1 = tetIndices[idxBase + 1u];
+      let i2 = tetIndices[idxBase + 2u];
+      let i3 = tetIndices[idxBase + 3u];
+      if (i0 < params.vertexCount && i1 < params.vertexCount &&
+          i2 < params.vertexCount && i3 < params.vertexCount) {
+        let x0 = vec3<f32>(vertexState[i0].posX, vertexState[i0].posY, vertexState[i0].posZ);
+        let x1 = vec3<f32>(vertexState[i1].posX, vertexState[i1].posY, vertexState[i1].posZ);
+        let x2 = vec3<f32>(vertexState[i2].posX, vertexState[i2].posY, vertexState[i2].posZ);
+        let x3 = vec3<f32>(vertexState[i3].posX, vertexState[i3].posY, vertexState[i3].posZ);
+        if (m22IsFinite3(x0) && m22IsFinite3(x1) && m22IsFinite3(x2) && m22IsFinite3(x3)) {
+          let Ds = mat3x3<f32>(x1 - x0, x2 - x0, x3 - x0);
+          let F = Ds * invDm;
+          let Ft = m33Transpose(F);
+          let C = Ft * F;
+          let I = mat3x3<f32>(
+            vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0)
+          );
+          let E = 0.5 * (C - I);
+          let detF = m33Determinant(F);
+          let nu = clamp(td.poisson, -0.99, 0.499);
+          let Emod = max(td.stiffness, 0.0);
+          let mu = Emod / (2.0 * (1.0 + nu));
+          let lambda = Emod * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+          let trE = E[0][0] + E[1][1] + E[2][2];
+          let S = lambda * trE * I + 2.0 * mu * E;
+          var P = F * S;
+          const invThreshold = 0.01;
+          if (detF < invThreshold) {
+            let scale = max(0.0, detF / invThreshold);
+            P = P * scale;
+          }
+          if (detF <= 0.0) {
+            P = mat3x3<f32>(
+              vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 0.0)
+            );
+          }
+          let colSum = invDm[0] + invDm[1] + invDm[2];
+          let row0 = vec3<f32>(invDm[0][0], invDm[1][0], invDm[2][0]);
+          let row1 = vec3<f32>(invDm[0][1], invDm[1][1], invDm[2][1]);
+          let row2 = vec3<f32>(invDm[0][2], invDm[1][2], invDm[2][2]);
+          let V = td.restVolume;
+          f0 = V * (P * colSum);
+          f1 = -V * (P * row0);
+          f2 = -V * (P * row1);
+          f3 = -V * (P * row2);
+        }
+      }
+    }
+  }
+  detTetContrib[base + 0u] = vec4<f32>(f0.x, f0.y, f0.z, 0.0);
+  detTetContrib[base + 1u] = vec4<f32>(f1.x, f1.y, f1.z, 0.0);
+  detTetContrib[base + 2u] = vec4<f32>(f2.x, f2.y, f2.z, 0.0);
+  detTetContrib[base + 3u] = vec4<f32>(f3.x, f3.y, f3.z, 0.0);
+}
+
+@compute @workgroup_size(64)
+fn m22ComputeSurfaceForcesDet(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let triIndex = gid.x;
+  let base = triIndex * 6u;
+  var c0 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  var c1 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  var c2 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  var c3 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  var c4 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  var c5 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  if (triIndex < params.surfaceTriCount) {
+    let idxBase = triIndex * 3u;
+    let i0 = surfaceTriIndices[idxBase + 0u];
+    let i1 = surfaceTriIndices[idxBase + 1u];
+    let i2 = surfaceTriIndices[idxBase + 2u];
+    if (i0 < params.surfaceVertexCount && i1 < params.surfaceVertexCount && i2 < params.surfaceVertexCount) {
+      let p0 = vec3<f32>(surfaceVertexState[i0].posX, surfaceVertexState[i0].posY, surfaceVertexState[i0].posZ);
+      let p1 = vec3<f32>(surfaceVertexState[i1].posX, surfaceVertexState[i1].posY, surfaceVertexState[i1].posZ);
+      let p2 = vec3<f32>(surfaceVertexState[i2].posX, surfaceVertexState[i2].posY, surfaceVertexState[i2].posZ);
+      let k = 500.0;
+      const restLen = 1.0;
+      let e01 = p1 - p0;
+      let e12 = p2 - p1;
+      let e20 = p0 - p2;
+      let len01 = sqrt(dot(e01, e01));
+      let len12 = sqrt(dot(e12, e12));
+      let len20 = sqrt(dot(e20, e20));
+      if (len01 > 1e-6) {
+        let f = e01 * (1.0 / len01) * (len01 - restLen) * k * 0.5;
+        c0 = vec4<f32>(f.x, f.y, f.z, 0.0);
+        c1 = vec4<f32>(-f.x, -f.y, -f.z, 0.0);
+      }
+      if (len12 > 1e-6) {
+        let f = e12 * (1.0 / len12) * (len12 - restLen) * k * 0.5;
+        c2 = vec4<f32>(f.x, f.y, f.z, 0.0);
+        c3 = vec4<f32>(-f.x, -f.y, -f.z, 0.0);
+      }
+      if (len20 > 1e-6) {
+        let f = e20 * (1.0 / len20) * (len20 - restLen) * k * 0.5;
+        c4 = vec4<f32>(f.x, f.y, f.z, 0.0);
+        c5 = vec4<f32>(-f.x, -f.y, -f.z, 0.0);
+      }
+    }
+  }
+  detSurfContrib[base + 0u] = c0;
+  detSurfContrib[base + 1u] = c1;
+  detSurfContrib[base + 2u] = c2;
+  detSurfContrib[base + 3u] = c3;
+  detSurfContrib[base + 4u] = c4;
+  detSurfContrib[base + 5u] = c5;
+}
+
+@compute @workgroup_size(64)
+fn m22DetGatherTetForces(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let v = gid.x;
+  if (v >= params.vertexCount) { return; }
+  let start = detTetOffsets[v];
+  let end = detTetOffsets[v + 1u];
+  var sum = vec3<f32>(0.0, 0.0, 0.0);
+  for (var k = start; k < end; k = k + 1u) {
+    sum = sum + detTetContrib[detTetSorted[k]].xyz;
+  }
+  atomicStore(&vertexForceAccum[v].fx, bitcast<u32>(sum.x));
+  atomicStore(&vertexForceAccum[v].fy, bitcast<u32>(sum.y));
+  atomicStore(&vertexForceAccum[v].fz, bitcast<u32>(sum.z));
+}
+
+@compute @workgroup_size(64)
+fn m22DetGatherSurfForces(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let v = gid.x;
+  if (v >= params.surfaceVertexCount) { return; }
+  let start = detSurfOffsets[v];
+  let end = detSurfOffsets[v + 1u];
+  var sum = vec3<f32>(0.0, 0.0, 0.0);
+  for (var k = start; k < end; k = k + 1u) {
+    sum = sum + detSurfContrib[detSurfSorted[k]].xyz;
+  }
+  atomicStore(&surfaceForceAccum[v].fx, bitcast<u32>(sum.x));
+  atomicStore(&surfaceForceAccum[v].fy, bitcast<u32>(sum.y));
+  atomicStore(&surfaceForceAccum[v].fz, bitcast<u32>(sum.z));
 }
 `;
 
@@ -7690,6 +8138,249 @@ fn m25ContactGen(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+// ============================================================================
+// M25 deterministic two-way coupling module.
+//
+// Genuine bidirectional momentum transfer between the dynamic M20 rigid-body
+// buffer and M21 particles / M22 deformable vertices. There is no JS/CPU
+// physics and no static-geometry substitute: collider transforms and velocities
+// are read straight from the live M20 body buffer on the GPU.
+//
+// Determinism discipline (identical to the M25 solver):
+//   * exactly one contribution record per (element, body) pair, written by one
+//     invocation (uniquely owned; no atomics, no shared f32 reduction);
+//   * element-side gathers iterate bodies in ascending index order;
+//   * body-side gathers iterate elements in ascending index order;
+//   * bodyDelta is accumulated by serialized dispatches in a fixed subsystem
+//     order (particles, then deformables in registry order), each body written
+//     by exactly one invocation per dispatch.
+// ============================================================================
+const M25_COUPLING_DET_WGSL = `
+struct CouplingBody {
+  cx: f32, cy: f32, cz: f32, radius: f32,
+  invMass: f32,
+  vx: f32, vy: f32, vz: f32,
+  ix: f32, iy: f32, iz: f32,
+  pad: f32,
+};
+
+struct CouplingParams {
+  elementCount: u32,
+  bodyCount: u32,
+  stride: u32,
+  posOffset: u32,
+  velOffset: u32,
+  invMassOffset: u32,
+  flagsOffset: u32,
+  fixedMask: u32,
+  invMassFromState: u32,
+  restitution: f32,
+  friction: f32,
+  activeMask: u32,
+  pad1: u32,
+};
+
+// 0: bodyState (M20 body buffer, f32 view)  1: shapes (M25 shape buffer)
+// 2: couplingBodies  3: elementState (f32 view)  4: elementInvMass
+// 5: elementRadii  6: contrib (15 f32 / pair)  7: bodyDelta (6 f32 / body)
+// 8: params (uniform)
+@group(0) @binding(0) var<storage, read_write> bodyState: array<f32>;
+@group(0) @binding(1) var<storage, read> shapes: array<f32>;
+@group(0) @binding(2) var<storage, read_write> couplingBodies: array<f32>;
+@group(0) @binding(3) var<storage, read_write> elementState: array<f32>;
+@group(0) @binding(4) var<storage, read> elementInvMass: array<f32>;
+@group(0) @binding(5) var<storage, read> elementRadii: array<f32>;
+@group(0) @binding(6) var<storage, read_write> contrib: array<f32>;
+@group(0) @binding(7) var<storage, read_write> bodyDelta: array<f32>;
+@group(0) @binding(8) var<uniform> cp: CouplingParams;
+
+const CSTRIDE: u32 = 15u;
+
+fn eLoad(e: u32, off: u32) -> f32 { return elementState[e * cp.stride + off]; }
+fn eStore(e: u32, off: u32, v: f32) { elementState[e * cp.stride + off] = v; }
+
+// Build GPU-resident collider descriptors straight from the live body buffer.
+// Only dynamic sphere-shaped bodies participate (shape kind 1, positive radius,
+// finite inverse mass); everything else is marked invalid by a negative invMass.
+@compute @workgroup_size(64)
+fn couplingBuildBodies(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let b = gid.x;
+  if (b >= cp.bodyCount) { return; }
+  let bo = b * 22u;
+  let so = b * 8u;
+  let kind = bitcast<u32>(shapes[so]);
+  let radius = shapes[so + 1u];
+  let o = b * 12u;
+  var invM = bodyState[bo + 13u];
+  if (kind != 1u || radius <= 0.0 || invM < 0.0) { invM = -1.0; }
+  couplingBodies[o + 0u] = bodyState[bo + 0u];
+  couplingBodies[o + 1u] = bodyState[bo + 1u];
+  couplingBodies[o + 2u] = bodyState[bo + 2u];
+  couplingBodies[o + 3u] = radius;
+  couplingBodies[o + 4u] = invM;
+  couplingBodies[o + 5u] = bodyState[bo + 7u];
+  couplingBodies[o + 6u] = bodyState[bo + 8u];
+  couplingBodies[o + 7u] = bodyState[bo + 9u];
+  couplingBodies[o + 8u] = bodyState[bo + 14u];
+  couplingBodies[o + 9u] = bodyState[bo + 15u];
+  couplingBodies[o + 10u] = bodyState[bo + 16u];
+  couplingBodies[o + 11u] = 0.0;
+}
+
+// One uniquely-owned record per (element, body) pair. Writes all CSTRIDE words
+// so no clear pass is required and stale contacts cannot survive a frame.
+@compute @workgroup_size(64)
+fn couplingSolve(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx = gid.x;
+  if (idx >= cp.elementCount * cp.bodyCount) { return; }
+  let e = idx / cp.bodyCount;
+  let b = idx % cp.bodyCount;
+  let base = idx * CSTRIDE;
+  for (var k = 0u; k < CSTRIDE; k = k + 1u) { contrib[base + k] = 0.0; }
+
+  // Element activity is stored in a different word for particles (no flags;
+  // invMass encodes inactivity) and deformables (bit1 of word 7). Skip
+  // inactive elements entirely so they neither receive nor impart impulses.
+  if (cp.activeMask != 0u) {
+    let activeWord = bitcast<u32>(eLoad(e, cp.flagsOffset));
+    if ((activeWord & cp.activeMask) == 0u) { return; }
+  }
+
+  let bo = b * 12u;
+  let bodyInvM = couplingBodies[bo + 4u];
+  if (bodyInvM < 0.0) { return; }
+
+  var invM: f32;
+  if (cp.invMassFromState != 0u) { invM = eLoad(e, cp.invMassOffset); }
+  else { invM = elementInvMass[e]; }
+  if (invM <= 0.0) { return; }
+  // Fixed elements are flagged in their own state word layout (vertices: bit0
+  // of word 7). Particles rely on invMass == 0 for inactive/fixed slots.
+  if (cp.fixedMask != 0u) {
+    let fixedWord = bitcast<u32>(eLoad(e, cp.flagsOffset));
+    if ((fixedWord & cp.fixedMask) != 0u) { return; }
+  }
+
+  let pos = vec3<f32>(eLoad(e, cp.posOffset), eLoad(e, cp.posOffset + 1u), eLoad(e, cp.posOffset + 2u));
+  let vel = vec3<f32>(eLoad(e, cp.velOffset), eLoad(e, cp.velOffset + 1u), eLoad(e, cp.velOffset + 2u));
+  let bc = vec3<f32>(couplingBodies[bo + 0u], couplingBodies[bo + 1u], couplingBodies[bo + 2u]);
+  let bv = vec3<f32>(couplingBodies[bo + 5u], couplingBodies[bo + 6u], couplingBodies[bo + 7u]);
+  let diff = pos - bc;
+  let distSq = dot(diff, diff);
+  let rsum = elementRadii[e] + couplingBodies[bo + 3u];
+  if (distSq >= rsum * rsum) { return; }
+  let dist = sqrt(distSq);
+  var n = vec3<f32>(1.0, 0.0, 0.0);
+  if (dist > 1.0e-5) { n = diff * (1.0 / dist); }
+  let pen = rsum - dist;
+
+  let effInv = invM + bodyInvM;
+  if (effInv <= 0.0) { return; }
+  let relV = dot(vel - bv, n);
+  var j = 0.0;
+  if (relV < 0.0) { j = -(1.0 + cp.restitution) * relV / effInv; }
+  let elemPush = pen * (invM / effInv);
+  var ev = n * (j * invM);
+  // Body velocity change is impulse * inverse mass (static spheres have
+  // invMass 0 and therefore receive no reaction at all).
+  var bImp = n * (-j * bodyInvM);
+
+  // Tangential friction: slows the element, pushes the body linearly and
+  // applies a torque about the body centre (the central normal impulse has
+  // zero lever arm, so this is the genuine rotational two-way transfer).
+  var bAng = vec3<f32>(0.0, 0.0, 0.0);
+  let vt = (vel - bv) - n * relV;
+  let vtLen = length(vt);
+  if (vtLen > 1.0e-5 && cp.friction > 0.0 && j > 0.0) {
+    let t = vt / vtLen;
+    let jt = min(cp.friction * j, vtLen / effInv);
+    ev = ev + t * (jt * invM);
+    bImp = bImp + t * (-jt * bodyInvM);
+    let r = n * couplingBodies[bo + 3u];
+    let bTangImpulse = t * (-jt);
+    let torque = vec3<f32>(r.y * bTangImpulse.z - r.z * bTangImpulse.y,
+                           r.z * bTangImpulse.x - r.x * bTangImpulse.z,
+                           r.x * bTangImpulse.y - r.y * bTangImpulse.x);
+    bAng = torque * vec3<f32>(couplingBodies[bo + 8u], couplingBodies[bo + 9u], couplingBodies[bo + 10u]);
+  }
+
+  contrib[base + 0u] = n.x * elemPush;
+  contrib[base + 1u] = n.y * elemPush;
+  contrib[base + 2u] = n.z * elemPush;
+  contrib[base + 3u] = ev.x;
+  contrib[base + 4u] = ev.y;
+  contrib[base + 5u] = ev.z;
+  contrib[base + 6u] = bImp.x;
+  contrib[base + 7u] = bImp.y;
+  contrib[base + 8u] = bImp.z;
+  contrib[base + 9u] = bAng.x;
+  contrib[base + 10u] = bAng.y;
+  contrib[base + 11u] = bAng.z;
+  contrib[base + 12u] = 1.0;
+}
+
+// Element-side gather: fixed ascending body order, single writer per element.
+@compute @workgroup_size(64)
+fn couplingGatherElement(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let e = gid.x;
+  if (e >= cp.elementCount) { return; }
+  var p = vec3<f32>(0.0, 0.0, 0.0);
+  var v = vec3<f32>(0.0, 0.0, 0.0);
+  for (var b = 0u; b < cp.bodyCount; b = b + 1u) {
+    let base = (e * cp.bodyCount + b) * CSTRIDE;
+    if (contrib[base + 12u] == 0.0) { continue; }
+    p = p + vec3<f32>(contrib[base], contrib[base + 1u], contrib[base + 2u]);
+    v = v + vec3<f32>(contrib[base + 3u], contrib[base + 4u], contrib[base + 5u]);
+  }
+  eStore(e, cp.posOffset, eLoad(e, cp.posOffset) + p.x);
+  eStore(e, cp.posOffset + 1u, eLoad(e, cp.posOffset + 1u) + p.y);
+  eStore(e, cp.posOffset + 2u, eLoad(e, cp.posOffset + 2u) + p.z);
+  eStore(e, cp.velOffset, eLoad(e, cp.velOffset) + v.x);
+  eStore(e, cp.velOffset + 1u, eLoad(e, cp.velOffset + 1u) + v.y);
+  eStore(e, cp.velOffset + 2u, eLoad(e, cp.velOffset + 2u) + v.z);
+}
+
+// Body-side gather: fixed ascending element order, single writer per body.
+@compute @workgroup_size(64)
+fn couplingGatherBody(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let b = gid.x;
+  if (b >= cp.bodyCount) { return; }
+  var lin = vec3<f32>(0.0, 0.0, 0.0);
+  var ang = vec3<f32>(0.0, 0.0, 0.0);
+  for (var e = 0u; e < cp.elementCount; e = e + 1u) {
+    let base = (e * cp.bodyCount + b) * CSTRIDE;
+    if (contrib[base + 12u] == 0.0) { continue; }
+    lin = lin + vec3<f32>(contrib[base + 6u], contrib[base + 7u], contrib[base + 8u]);
+    ang = ang + vec3<f32>(contrib[base + 9u], contrib[base + 10u], contrib[base + 11u]);
+  }
+  let o = b * 6u;
+  bodyDelta[o] = bodyDelta[o] + lin.x;
+  bodyDelta[o + 1u] = bodyDelta[o + 1u] + lin.y;
+  bodyDelta[o + 2u] = bodyDelta[o + 2u] + lin.z;
+  bodyDelta[o + 3u] = bodyDelta[o + 3u] + ang.x;
+  bodyDelta[o + 4u] = bodyDelta[o + 4u] + ang.y;
+  bodyDelta[o + 5u] = bodyDelta[o + 5u] + ang.z;
+}
+
+// Apply the accumulated reaction impulse to the real rigid bodies and clear the
+// delta for the next step. Single writer per body; no atomics.
+@compute @workgroup_size(64)
+fn couplingApplyBody(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let b = gid.x;
+  if (b >= cp.bodyCount) { return; }
+  let o = b * 6u;
+  let bo = b * 22u;
+  bodyState[bo + 7u] = bodyState[bo + 7u] + bodyDelta[o];
+  bodyState[bo + 8u] = bodyState[bo + 8u] + bodyDelta[o + 1u];
+  bodyState[bo + 9u] = bodyState[bo + 9u] + bodyDelta[o + 2u];
+  bodyState[bo + 10u] = bodyState[bo + 10u] + bodyDelta[o + 3u];
+  bodyState[bo + 11u] = bodyState[bo + 11u] + bodyDelta[o + 4u];
+  bodyState[bo + 12u] = bodyState[bo + 12u] + bodyDelta[o + 5u];
+  bodyDelta[o] = 0.0; bodyDelta[o + 1u] = 0.0; bodyDelta[o + 2u] = 0.0;
+  bodyDelta[o + 3u] = 0.0; bodyDelta[o + 4u] = 0.0; bodyDelta[o + 5u] = 0.0;
+}
+`;
+
 const M25_ENTRY_BINDINGS = Object.freeze({
   m25ClearContrib: [2, 4, 5],
   m25ScatterImpulses: [0, 1, 2, 4],
@@ -7774,6 +8465,15 @@ const M25_CONSTRAINT_FIELDS = ["bodyA", "bodyB", "normalX", "normalY", "normalZ"
   "frictionAppliedForce1", "frictionAppliedForce2", "frictionMaxImpulse",
   "flags"]; // words 0..28; words 29..30 are padding
 const M25_CONSTRAINT_U32_WORDS = new Set([0, 1, 28]);
+// M21 ParticleState: 12 words/particle (pos+pad, prevPos+pad, vel+pad). Pads are
+// excluded from canonical hashes but retained in snapshots for field alignment.
+const M25_PARTICLE_FIELDS = ["posX", "posY", "posZ", "posPad",
+  "prevPosX", "prevPosY", "prevPosZ", "prevPad", "velX", "velY", "velZ", "velPad"];
+const M25_PARTICLE_SKIP = new Set([3, 7, 11]);
+// M22 VertexState / SurfaceVertexState: 9 words/vertex; word 7 is the u32 flags.
+const M25_VERTEX_FIELDS = ["posX", "posY", "posZ", "velX", "velY", "velZ", "invMass", "flags", "pad"];
+const M25_VERTEX_SKIP = new Set([8]);
+const M25_VERTEX_U32_WORDS = new Set([7]);
 const M25_U32_TO_F32 = (u) => { const b = new ArrayBuffer(4); new Uint32Array(b)[0] = u >>> 0; return new Float32Array(b)[0]; };
 const M25_F32_TO_U32 = (f) => { const b = new ArrayBuffer(4); new Float32Array(b)[0] = Math.fround(f); return new Uint32Array(b)[0] >>> 0; };
 
@@ -7832,6 +8532,7 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
   let m21CopyPositionsPipelinePromise = null;
   let m21PbdSolvePipelinePromise = null;
   let m21VelocityReconstructPipelinePromise = null;
+  let m21SortCellParticlesDetPipelinePromise = null;
   let m21PipelineCache = {};
   // M22 FEM / deformable pipeline promises (lazily compiled per entry point).
   let m22ClearForceAccumsPipelinePromise = null;
@@ -7972,17 +8673,11 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     const cfg = m24NormalizeOptions(incoming);
     const configHash = m24ConfigHash(cfg);
     const profile = m25NormalizeProfile(incoming);
-    // No silent fallback: a deterministic scene refuses subsystems whose GPU
-    // pipelines still contain order-dependent float atomics.  They remain fully
-    // available in the FAST profile.
-    if (profile.mode === "deterministic") {
-      if (cfg.particleCapacity > 0) {
-        throw new RangeError("M25 deterministic profile does not support M21 particles (explicitly unsupported; no silent fallback)");
-      }
-      if (cfg.maxDeformables > 0) {
-        throw new RangeError("M25 deterministic profile does not support M22 deformables (explicitly unsupported; no silent fallback)");
-      }
-    }
+    // M25 expanded Tier A coverage: deterministic scenes now support M21
+    // particles and M22 deformables through dedicated fixed-order GPU paths
+    // (runM21StepDet / runM22StepDet). The FAST module/path is unchanged and
+    // remains available via the FAST profile. No silent fallback: the two
+    // profiles dispatch distinct pipelines for these subsystems.
     const dt = cfg.timestep;
     const usage = globalThis.GPUBufferUsage;
     const mapMode = globalThis.GPUMapMode;
@@ -8083,6 +8778,22 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       }),
     } : null;
 
+    // ---- M25 deterministic two-way coupling resources -----------------------
+    // Scratch for the fixed-order rigid<->particle / rigid<->deformable coupling
+    // path. Buffers are grown on demand to cover the largest participating
+    // element subsystem. All f32 accumulation is single-writer / fixed-order
+    // gather; integer atomics are never used in this path.
+    const coupling = profile.mode === "deterministic" ? {
+      pipelineCache: Object.create(null),
+      paramsBuffer: device.createBuffer({
+        label: "physx-web-m25-coupling-params", size: 64,
+        usage: usage.UNIFORM | usage.COPY_DST,
+      }),
+      bodiesBuffer: null, elementInvMassBuffer: null, elementRadiiBuffer: null,
+      contribBuffer: null, bodyDeltaBuffer: null,
+      capacity: 0,
+    } : null;
+
     // Shared, grow-only MAP_READ staging buffer for capture + shadow capture.
     let staging = null;
     let stagingSize = 0;
@@ -8168,6 +8879,128 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
 
     // ---- registry <-> GPU state helpers ------------------------------------
     const liveBodies = () => reg.bodies.length;
+
+    // ---- M25 deterministic two-way coupling dispatcher ----------------------
+    // layout:"auto" derives each pipeline's bind group layout from only the
+    // bindings statically referenced by that entry point. Passing every binding
+    // to every bind group produces a validation error, so keep the exact set
+    // used by each coupling WGSL entry point here.
+    const COUPLING_ENTRY_BINDINGS = Object.freeze({
+      couplingBuildBodies: [0, 1, 2, 8],
+      couplingSolve: [2, 3, 4, 5, 6, 8],
+      couplingGatherElement: [3, 6, 8],
+      couplingGatherBody: [6, 7, 8],
+      couplingApplyBody: [0, 7, 8],
+    });
+    const cw = (n) => Math.max(1, Math.ceil(Math.max(1, n) / 64));
+
+    const ensureCouplingBuffers = (elementCount) => {
+      if (!coupling || (coupling.capacity >= elementCount && coupling.bodiesBuffer)) return;
+      for (const key of ["bodiesBuffer", "elementInvMassBuffer", "elementRadiiBuffer", "contribBuffer", "bodyDeltaBuffer"]) {
+        if (coupling[key]) coupling[key].destroy();
+      }
+      const bodiesBytes = Math.max(64, cfg.maxBodies * 48);
+      const elemBytes = Math.max(64, elementCount * 4);
+      const contribBytes = Math.max(64, elementCount * cfg.maxBodies * 60);
+      const deltaBytes = Math.max(24, cfg.maxBodies * 24);
+      coupling.bodiesBuffer = device.createBuffer({ label: "physx-web-m25-coupling-bodies",
+        size: bodiesBytes, usage: usage.STORAGE | usage.COPY_DST });
+      coupling.elementInvMassBuffer = device.createBuffer({ label: "physx-web-m25-coupling-invmass",
+        size: elemBytes, usage: usage.STORAGE | usage.COPY_DST });
+      coupling.elementRadiiBuffer = device.createBuffer({ label: "physx-web-m25-coupling-radii",
+        size: elemBytes, usage: usage.STORAGE | usage.COPY_DST });
+      coupling.contribBuffer = device.createBuffer({ label: "physx-web-m25-coupling-contrib",
+        size: contribBytes, usage: usage.STORAGE | usage.COPY_DST });
+      coupling.bodyDeltaBuffer = device.createBuffer({ label: "physx-web-m25-coupling-bodydelta",
+        size: deltaBytes, usage: usage.STORAGE | usage.COPY_DST });
+      coupling.capacity = elementCount;
+    };
+
+    const writeCouplingParams = (f) => {
+      const buf = new ArrayBuffer(64);
+      const u = new Uint32Array(buf), fl = new Float32Array(buf);
+      u[0] = f.elementCount >>> 0; u[1] = f.bodyCount >>> 0; u[2] = f.stride >>> 0;
+      u[3] = f.posOffset >>> 0; u[4] = f.velOffset >>> 0; u[5] = f.invMassOffset >>> 0;
+      u[6] = f.flagsOffset >>> 0; u[7] = f.fixedMask >>> 0; u[8] = f.invMassFromState >>> 0;
+      fl[9] = f.restitution ?? 0; fl[10] = f.friction ?? 0;
+      u[11] = f.activeMask >>> 0;
+      device.queue.writeBuffer(coupling.paramsBuffer, 0, buf);
+    };
+
+    const couplingRun = async (entryPoint, workgroups, elementStateBuffer) => {
+      if (dead || lost) throw new Error(`WebGPU device unavailable (${lost ? lost.message : "scene dead"})`);
+      if (!coupling) throw new Error("M25 coupling requested on a FAST scene");
+      let pipelinePromise = coupling.pipelineCache[entryPoint];
+      if (!pipelinePromise) {
+        const shader = device.createShaderModule({ label: `physx-web-${entryPoint}`, code: M25_COUPLING_DET_WGSL });
+        const info = await shader.getCompilationInfo();
+        const errors = info.messages.filter((m) => m.type === "error");
+        if (errors.length) {
+          throw new Error(`${entryPoint} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
+        }
+        pipelinePromise = device.createComputePipelineAsync({
+          label: `physx-web-${entryPoint}`, layout: "auto", compute: { module: shader, entryPoint },
+        });
+        coupling.pipelineCache[entryPoint] = pipelinePromise;
+      }
+      const pipeline = await pipelinePromise;
+      const resources = {
+        0: m20.bodiesBuffer, 1: m24Shapes, 2: coupling.bodiesBuffer,
+        3: elementStateBuffer, 4: coupling.elementInvMassBuffer, 5: coupling.elementRadiiBuffer,
+        6: coupling.contribBuffer, 7: coupling.bodyDeltaBuffer, 8: coupling.paramsBuffer,
+      };
+      const bindings = COUPLING_ENTRY_BINDINGS[entryPoint];
+      if (!bindings) throw new Error(`unknown coupling entry point ${entryPoint}`);
+      const entries = bindings.map((b) => ({ binding: b, resource: { buffer: resources[b] } }));
+      const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries });
+      const encoder = device.createCommandEncoder({ label: `physx-web-${entryPoint}` });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      const wg = Array.isArray(workgroups) ? workgroups : [workgroups, 1];
+      pass.dispatchWorkgroups(wg[0], wg[1], 1);
+      pass.end();
+      device.queue.submit([encoder.finish()]);
+    };
+
+    // Run the full two-way coupling for one frame. `subsystems` is a fixed,
+    // caller-controlled order of element batches:
+    //   { stateBuffer, elementCount, stride, posOffset, velOffset,
+    //     invMassOffset, flagsOffset, fixedMask, invMassFromState, invMass, radii }
+    // Each element batch is solved in isolation, gathered into its own state,
+    // and its body reactions are accumulated into bodyDelta in this exact order.
+    const runCouplingStep = async (subsystems, restitution = 0, friction = 0.5) => {
+      if (!coupling || subsystems.length === 0) return;
+      const bodyCount = liveBodies();
+      if (bodyCount === 0) return;
+      let maxElements = 0;
+      for (const s of subsystems) maxElements = Math.max(maxElements, s.elementCount);
+      if (maxElements === 0) return;
+      ensureCouplingBuffers(maxElements);
+
+      device.queue.writeBuffer(coupling.bodyDeltaBuffer, 0, new Float32Array(cfg.maxBodies * 6));
+      writeCouplingParams({ elementCount: 0, bodyCount, stride: 1, posOffset: 0, velOffset: 0,
+        invMassOffset: 0, flagsOffset: 0, fixedMask: 0, invMassFromState: 0, restitution, friction });
+      await couplingRun("couplingBuildBodies", cw(bodyCount), m20.bodiesBuffer);
+
+      for (const s of subsystems) {
+        if (s.elementCount === 0) continue;
+        device.queue.writeBuffer(coupling.elementInvMassBuffer, 0, s.invMass.subarray(0, s.elementCount));
+        device.queue.writeBuffer(coupling.elementRadiiBuffer, 0, s.radii.subarray(0, s.elementCount));
+        writeCouplingParams({ elementCount: s.elementCount, bodyCount, stride: s.stride,
+          posOffset: s.posOffset, velOffset: s.velOffset, invMassOffset: s.invMassOffset,
+          flagsOffset: s.flagsOffset, fixedMask: s.fixedMask, invMassFromState: s.invMassFromState,
+          activeMask: s.activeMask, restitution, friction });
+        await couplingRun("couplingSolve", cw(s.elementCount * bodyCount), s.stateBuffer);
+        await couplingRun("couplingGatherElement", cw(s.elementCount), s.stateBuffer);
+        await couplingRun("couplingGatherBody", cw(bodyCount), s.stateBuffer);
+      }
+
+      writeCouplingParams({ elementCount: 0, bodyCount, stride: 1, posOffset: 0, velOffset: 0,
+        invMassOffset: 0, flagsOffset: 0, fixedMask: 0, invMassFromState: 0, restitution, friction });
+      await couplingRun("couplingApplyBody", cw(bodyCount), m20.bodiesBuffer);
+    };
+
     const writeM24Params = (recordCount = 0) => {
       const buf = new ArrayBuffer(40);
       const u = new Uint32Array(buf), f = new Float32Array(buf);
@@ -8338,15 +9171,45 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         copies.push({ key: "bodyMap", buffer: m20.contactBodyMapBuffer, bytes: cfg.maxContacts * 8 });
       }
       copies.push({ key: "counters", buffer: m24Counters, bytes: 8 });
+      const hasParticles = !!m21 && cfg.particleCapacity > 0;
+      if (hasParticles) copies.push({ key: "particles", buffer: m21.particleStateBuffer, bytes: cfg.particleCapacity * 48 });
+      // Deformable volume + surface vertex states, concatenated in registry
+      // order so the canonical hash is independent of Map iteration order.
+      const femRows = [];
+      let volumeBytes = 0, surfaceBytes = 0;
+      for (const d of reg.deformables) {
+        const rt = deformableRuntime.get(d.deformableId);
+        if (!rt) continue;
+        volumeBytes += d.vertexCount * 36;
+        surfaceBytes += d.surfaceVertexCount * 36;
+        femRows.push({ d, rt });
+      }
+      for (const { d, rt } of femRows) {
+        copies.push({ key: `dv${d.deformableId}`, buffer: rt.res.vertexStateBuffer, bytes: d.vertexCount * 36 });
+        copies.push({ key: `ds${d.deformableId}`, buffer: rt.res.surfaceVertexStateBuffer, bytes: d.surfaceVertexCount * 36 });
+      }
       await captureRaw(copies);
       const byKey = new Map(copies.map((c) => [c.key, c.data]));
       const words = (u8) => u8 ? new Uint32Array(u8.buffer, u8.byteOffset, Math.floor(u8.byteLength / 4))
         : new Uint32Array(0);
+      const volumeState = new Uint8Array(volumeBytes);
+      const surfaceState = new Uint8Array(surfaceBytes);
+      let vp = 0, sp = 0;
+      for (const { d } of femRows) {
+        const v = byKey.get(`dv${d.deformableId}`);
+        const s = byKey.get(`ds${d.deformableId}`);
+        if (v) { volumeState.set(v, vp); vp += v.length; }
+        if (s) { surfaceState.set(s, sp); sp += s.length; }
+      }
       return {
         bodies: words(byKey.get("bodies")),
         constraints: words(byKey.get("constraints")),
         bodyMap: words(byKey.get("bodyMap")),
         counters: words(byKey.get("counters")),
+        particles: words(byKey.get("particles")),
+        volumes: words(volumeState),
+        surfaces: words(surfaceState),
+        hasParticles, hasFem: femRows.length > 0,
         frame, time, sceneGeneration,
       };
     };
@@ -8367,11 +9230,22 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       scene = m25HashU32(scene, M25_F32_TO_U32(raw.time));
       scene = m25HashU32(scene, profile.seed >>> 0);
       scene = scene >>> 0;
-      const total = m25HashCombine(m25HashCombine(rigid, constraint), scene);
+      let total = m25HashCombine(m25HashCombine(rigid, constraint), scene);
+      let particleHash = null, femHash = null;
+      if (raw.hasParticles) {
+        particleHash = m25HashWords(raw.particles, cfg.particleCapacity, 12, M25_PARTICLE_SKIP);
+        total = m25HashCombine(total, particleHash);
+      }
+      if (raw.hasFem) {
+        const volumeHash = m25HashWords(raw.volumes, Math.floor(raw.volumes.length / 9), 9, M25_VERTEX_SKIP);
+        const surfaceHash = m25HashWords(raw.surfaces, Math.floor(raw.surfaces.length / 9), 9, M25_VERTEX_SKIP);
+        femHash = m25HashCombine(volumeHash, surfaceHash);
+        total = m25HashCombine(total, femHash);
+      }
       return {
         rigidHash: m25HashHex(rigid),
-        particleHash: null,
-        femHash: null,
+        particleHash: particleHash === null ? null : m25HashHex(particleHash),
+        femHash: femHash === null ? null : m25HashHex(femHash),
         constraintHash: m25HashHex(constraint),
         sceneHash: m25HashHex(scene),
         totalStateHash: m25HashHex(total),
@@ -8702,14 +9576,57 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         await B.m20BodyIntegration({ resources: m20, dt });
       }
       if (m21 && reg.particleParams.some((p) => p.flags & 1)) {
-        await B.runM21Step(m21, {
+        const particleStep = {
           dt, gravity: cfg.gravity, contactDistance: cfg.particleContactDistance,
           damping: cfg.particleDamping, cellSize: cfg.cellSize, iterations: cfg.solverIterations,
-        });
+        };
+        if (profile.mode === "deterministic") await B.runM21StepDet(m21, particleStep);
+        else await B.runM21Step(m21, particleStep);
       }
       for (const [, rt] of deformableRuntime) {
-        await B.runM22Step(rt.res, { dt, gravity: rt.desc.gravity, damping: rt.desc.damping,
-          contactDistance: rt.desc.contactDistance, steps: 1 });
+        const m22Step = { dt, gravity: rt.desc.gravity, damping: rt.desc.damping,
+          contactDistance: rt.desc.contactDistance, steps: 1 };
+        if (profile.mode === "deterministic") await B.runM22StepDet(rt.res, m22Step);
+        else await B.runM22Step(rt.res, m22Step);
+      }
+      if (profile.mode === "deterministic") {
+        // Genuine two-way rigid <-> particle/deformable coupling. Fixed-order
+        // subsystem descriptors; all impulse math stays in WGSL (see
+        // M25_COUPLING_DET_WGSL). The rigid solve above integrates bodies, then
+        // coupling reads live sphere colliders and writes reaction impulses back
+        // into m20.bodiesBuffer for the next frame.
+        const subsystems = [];
+        if (m21) {
+          const n = cfg.particleCapacity;
+          const invMass = new Float32Array(n);
+          const radii = new Float32Array(n);
+          for (let i = 0; i < n; i++) {
+            const p = reg.particleParams[i];
+            if (p && (p.flags & 1) && !(p.flags & 2)) {
+              invMass[i] = p.invMass > 0 ? p.invMass : 0;
+              radii[i] = p.radius;
+            }
+          }
+          subsystems.push({ stateBuffer: m21.particleStateBuffer, elementCount: n, stride: 12,
+            posOffset: 0, velOffset: 8, invMassOffset: 0, flagsOffset: 0, fixedMask: 0,
+            invMassFromState: 0, activeMask: 0, invMass, radii });
+        }
+        // Deformable volumes and surfaces are concatenated in registry order so
+        // the gather order (and hence the f32 accumulation order) is fixed.
+        for (const d of reg.deformables) {
+          const rt = deformableRuntime.get(d.deformableId);
+          if (!rt) continue;
+          const dummyInv = new Float32Array(Math.max(1, d.vertexCount, d.surfaceVertexCount));
+          subsystems.push({ stateBuffer: rt.res.vertexStateBuffer, elementCount: d.vertexCount,
+            stride: 9, posOffset: 0, velOffset: 3, invMassOffset: 6, flagsOffset: 7,
+            fixedMask: 1, invMassFromState: 1, activeMask: 2,
+            invMass: dummyInv, radii: new Float32Array(d.vertexCount).fill(d.contactDistance) });
+          subsystems.push({ stateBuffer: rt.res.surfaceVertexStateBuffer, elementCount: d.surfaceVertexCount,
+            stride: 9, posOffset: 0, velOffset: 3, invMassOffset: 6, flagsOffset: 7,
+            fixedMask: 1, invMassFromState: 1, activeMask: 2,
+            invMass: dummyInv, radii: new Float32Array(d.surfaceVertexCount).fill(d.contactDistance) });
+        }
+        await runCouplingStep(subsystems);
       }
       await device.queue.onSubmittedWorkDone();
       frame++;
@@ -9209,8 +10126,15 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         assertAlive();
         const det = profile.mode === "deterministic";
         const unsupportedReasons = [];
-        if (cfg.particleCapacity > 0) unsupportedReasons.push("M21 particle pipelines use order-dependent atomic float accumulation; explicitly unsupported in the deterministic profile (no silent fallback)");
-        if (cfg.maxDeformables > 0) unsupportedReasons.push("M22 deformable force assembly uses order-dependent atomic float accumulation; explicitly unsupported in the deterministic profile (no silent fallback)");
+        // Genuine two-way rigid <-> particle/deformable coupling is implemented
+        // in the deterministic profile (M25_COUPLING_DET_WGSL). Live sphere
+        // colliders are read from the GPU body buffer; one uniquely-owned
+        // contribution record is produced per (element, body) pair and gathered
+        // in fixed ascending order on both sides. No f32 atomics and no CPU/JS
+        // physics are used, so the cross-subsystem impulse transfer is bitwise
+        // deterministic on the same device. It is wired only for deterministic
+        // scenes that actually have a couplable subsystem present.
+        const hasCouplable = cfg.particleCapacity > 0 || cfg.maxDeformables > 0;
         return {
           physicsMode: profile.mode,
           fixedTimeStep: profile.fixedTimeStep,
@@ -9226,9 +10150,13 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
             contacts: det ? "DETERMINISTIC_STABLE_ORDER" : "FAST",
             joints: det ? "DETERMINISTIC_STABLE_ORDER" : "FAST",
             m20Solver: det ? "DETERMINISTIC_FIXED_ORDER_GATHER" : "FAST_ATOMIC",
-            m21Particles: cfg.particleCapacity > 0 ? (det ? "UNSUPPORTED" : "FAST_ONLY") : "NOT_PRESENT",
-            m22Deformables: cfg.maxDeformables > 0 ? (det ? "UNSUPPORTED" : "FAST_ONLY") : "NOT_PRESENT",
+            m21Particles: cfg.particleCapacity > 0 ? (det ? "DETERMINISTIC_FIXED_ORDER_GATHER" : "FAST") : "NOT_PRESENT",
+            m22Deformables: cfg.maxDeformables > 0 ? (det ? "DETERMINISTIC_FIXED_ORDER_GATHER" : "FAST") : "NOT_PRESENT",
+            coupling: det
+              ? (hasCouplable ? "DETERMINISTIC_TWO_WAY_FIXED_ORDER_GATHER" : "NO_COUPLABLE_SUBSYSTEM_PRESENT")
+              : "FAST_PROFILE_NOT_COUPLED",
           },
+          twoWayCoupling: det && hasCouplable,
           unsupportedReasons,
           device: { vendor: summary.vendor, architecture: summary.architecture,
             device: summary.device, description: summary.description },
@@ -9253,12 +10181,14 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
           const bits = {
             scene: [raw.frame >>> 0, M25_F32_TO_U32(raw.time), raw.sceneGeneration >>> 0],
             bodies: [], constraints: [], bodyMap: [], counters: [raw.counters[0] >>> 0, raw.counters[1] >>> 0],
+            particles: [], volumes: [], surfaces: [],
           };
           const values = {
             scene: { frame: raw.frame, time: raw.time, sceneGeneration: raw.sceneGeneration },
             bodies: [], constraints: [], bodyMap: [], counters: [raw.counters[0], raw.counters[1]],
+            particles: [], volumes: [], surfaces: [],
           };
-          const identities = { bodies: [], constraints: [], bodyMap: [] };
+          const identities = { bodies: [], constraints: [], bodyMap: [], particles: [], volumes: [], surfaces: [] };
           for (let s = 0; s < nBodies; s++) {
             const base = s * 22;
             const rowBits = [];
@@ -9289,8 +10219,43 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
             values.bodyMap.push([raw.bodyMap[c * 2], raw.bodyMap[c * 2 + 1]]);
             identities.bodyMap.push(`contactBodyMap[contact=${c}]`);
           }
+          // M21 particles: slot-major, all 12 words captured for field alignment.
+          if (raw.hasParticles) {
+            for (let i = 0; i < cfg.particleCapacity; i++) {
+              const base = i * 12, rowBits = [], rowVals = {};
+              for (let w = 0; w < M25_PARTICLE_FIELDS.length; w++) {
+                const word = raw.particles[base + w] >>> 0;
+                rowBits.push(word);
+                rowVals[M25_PARTICLE_FIELDS[w]] = M25_U32_TO_F32(word);
+              }
+              bits.particles.push(rowBits);
+              values.particles.push(rowVals);
+              identities.particles.push(`particle[slot=${i}]`);
+            }
+          }
+          // M22 deformables: volume then surface vertex state, concatenated in
+          // registry order exactly as in the canonical hash.
+          const captureVertices = (data, key) => {
+            const rows = Math.floor(data.length / 9);
+            for (let i = 0; i < rows; i++) {
+              const base = i * 9, rowBits = [], rowVals = {};
+              for (let w = 0; w < M25_VERTEX_FIELDS.length; w++) {
+                const word = data[base + w] >>> 0;
+                rowBits.push(word);
+                rowVals[M25_VERTEX_FIELDS[w]] = M25_VERTEX_U32_WORDS.has(w) ? word : M25_U32_TO_F32(word);
+              }
+              bits[key].push(rowBits);
+              values[key].push(rowVals);
+              identities[key].push(`${key}[vertex=${i}]`);
+            }
+          };
+          if (raw.hasFem) {
+            captureVertices(raw.volumes, "volumes");
+            captureVertices(raw.surfaces, "surfaces");
+          }
           return { frame: raw.frame, time: raw.time, sceneGeneration: raw.sceneGeneration,
             timestep: dt, seed: profile.seed, physicsMode: profile.mode,
+            hasParticles: raw.hasParticles, hasFem: raw.hasFem,
             hashes, bits, values, identities };
         });
       },
@@ -9367,6 +10332,42 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         for (let i = 0; i < 2; i++) {
           const d = evalOne("counters", "counters", i === 0 ? "counter0" : "counter1",
             e.counters[i], a.counters[i], expected.values.counters[i], actual.values.counters[i], frame);
+          if (d) return d;
+        }
+        // Presence mismatches: a subsystem present in one snapshot only.
+        for (const flag of ["hasParticles", "hasFem"]) {
+          if (Boolean(expected[flag]) !== Boolean(actual[flag])) {
+            return { found: true, frame, subsystem: flag, identity: flag, field: "presence",
+              expected: expected[flag], actual: actual[flag], byteDiff: 0,
+              absoluteDiff: 0, relativeDiff: 0,
+              expectedBits: m25HashHex(expected[flag] ? 1 : 0),
+              actualBits: m25HashHex(actual[flag] ? 1 : 0) };
+          }
+        }
+        // M21 particles and M22 deformable vertices: slot-major, field-minor.
+        const compareRows = (subsystem, key, fields) => {
+          const eb = e[key] || [], ab = a[key] || [];
+          const n = Math.min(eb.length, ab.length);
+          for (let r = 0; r < n; r++) {
+            const id = (actual.identities?.[key]?.[r]) ?? `${key}[${r}]`;
+            for (let w = 0; w < fields.length; w++) {
+              const fn = fields[w];
+              const d = evalOne(subsystem, id, fn, eb[r][w], ab[r][w],
+                expected.values?.[key]?.[r]?.[fn], actual.values?.[key]?.[r]?.[fn], frame);
+              if (d) return d;
+            }
+          }
+          if (eb.length !== ab.length) {
+            return { found: true, frame, subsystem, identity: `${key}Count`, field: "count",
+              expected: eb.length, actual: ab.length, byteDiff: 4,
+              absoluteDiff: Math.abs(eb.length - ab.length), relativeDiff: 1,
+              expectedBits: m25HashHex(eb.length), actualBits: m25HashHex(ab.length) };
+          }
+          return null;
+        };
+        for (const [key, fields] of [["particles", M25_PARTICLE_FIELDS],
+          ["volumes", M25_VERTEX_FIELDS], ["surfaces", M25_VERTEX_FIELDS]]) {
+          const d = compareRows(key, key, fields);
           if (d) return d;
         }
         return { found: false, frame, note: "no exact divergence found" };
@@ -11015,16 +12016,25 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
      */
     async m22RunPipeline(entryPoint, label, workgroups, resources, bindings) {
       if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const detKernels = [
+        "m22DetClearCountsPipelinePromise", "m22DetCountTetRecordsPipelinePromise", "m22DetCountSurfRecordsPipelinePromise",
+        "m22DetPrefixTetPipelinePromise", "m22DetPrefixSurfPipelinePromise",
+        "m22DetScatterTetRecordsPipelinePromise", "m22DetScatterSurfRecordsPipelinePromise",
+        "m22DetSortTetRecordsPipelinePromise", "m22DetSortSurfRecordsPipelinePromise",
+        "m22ComputeForcesDetPipelinePromise", "m22ComputeSurfaceForcesDetPipelinePromise",
+        "m22DetGatherTetForcesPipelinePromise", "m22DetGatherSurfForcesPipelinePromise",
+      ];
       const valid = [
         "m22ClearForceAccumsPipelinePromise", "m22ComputeForcesPipelinePromise", "m22ComputeSurfaceForcesPipelinePromise",
         "m22IntegrateVerticesPipelinePromise", "m22IntegrateSurfacePipelinePromise",
         "m22CollidePlanesPipelinePromise", "m22CollideSpheresPipelinePromise",
         "m22CollideSurfacePlanesPipelinePromise", "m22CollideSurfaceSpheresPipelinePromise",
+        ...detKernels,
       ];
       if (!valid.includes(entryPoint)) throw new Error(`unknown M22 pipeline ${entryPoint}`);
       let pipelinePromise = m22PipelineCache[entryPoint];
       if (!pipelinePromise) {
-        const shader = device.createShaderModule({ label, code: M22_FEM_WGSL });
+        const shader = device.createShaderModule({ label, code: detKernels.includes(entryPoint) ? M22_FEM_DET_WGSL : M22_FEM_WGSL });
         const compilation = await shader.getCompilationInfo();
         const errors = compilation.messages.filter((m) => m.type === "error");
         if (errors.length) throw new Error(`${label} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
@@ -11129,6 +12139,166 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
             { binding: 10, resource: P(10) },
           ]);
         await this.m22RunPipeline("m22CollideSurfaceSpheresPipelinePromise", "physx-web-m22-collide-surface-spheres",
+          dispatch(resources.surfaceVertexCount), resources, [
+            { binding: 4, resource: P(4) }, { binding: 5, resource: P(5) }, { binding: 8, resource: P(8) },
+            { binding: 10, resource: P(10) },
+          ]);
+      }
+      return { synchronized: true };
+    },
+
+    /** Lazily allocate the extra scratch buffers used only by the M25
+     *  deterministic M22 path. The FAST resource object is not modified. */
+    ensureM22DetResources(resources) {
+      if (resources.detTetContribBuffer) return resources;
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const usage = globalThis.GPUBufferUsage;
+      const limits = summary.limits;
+      const tetRecords = resources.tetCount * 4;
+      const surfRecords = resources.surfaceTriCount * 6;
+      const specs = {
+        detTetContribBuffer: Math.max(16, tetRecords * 16),
+        detTetCountsBuffer: Math.max(4, resources.vertexCount * 4),
+        detTetOffsetsBuffer: Math.max(8, (resources.vertexCount + 1) * 4),
+        detTetCursorBuffer: Math.max(4, resources.vertexCount * 4),
+        detTetSortedBuffer: Math.max(4, tetRecords * 4),
+        detSurfContribBuffer: Math.max(16, surfRecords * 16),
+        detSurfCountsBuffer: Math.max(4, resources.surfaceVertexCount * 4),
+        detSurfOffsetsBuffer: Math.max(8, (resources.surfaceVertexCount + 1) * 4),
+        detSurfCursorBuffer: Math.max(4, resources.surfaceVertexCount * 4),
+        detSurfSortedBuffer: Math.max(4, surfRecords * 4),
+      };
+      for (const [name, size] of Object.entries(specs)) {
+        if (size > limits.maxStorageBufferBindingSize || size > limits.maxBufferSize) {
+          throw new RangeError(`M22 deterministic buffer ${name} exceeds adapter limits`);
+        }
+        resources[name] = device.createBuffer({ size, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+      }
+      return resources;
+    },
+
+    /** M25 deterministic FEM/deformable step. Force assembly uses uniquely
+     *  owned contribution records + a GPU counting sort + fixed-order gather;
+     *  integration and collision response use the unchanged production kernels.
+     *  No physics is removed, no JS/CPU physics is involved. */
+    async runM22StepDet(resources, {
+      dt = 1 / 60, gravity = [0, -9.81, 0], damping = 0.99, contactDistance = 0.02,
+      steps = 1,
+    } = {}) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      this.ensureM22DetResources(resources);
+      const dispatch = (count) => Math.max(1, Math.ceil(count / 64));
+      const maxWorkgroups = summary.limits.maxComputeWorkgroupsPerDimension;
+      const tetRecords = resources.tetCount * 4;
+      const surfRecords = resources.surfaceTriCount * 6;
+      const counts = [dispatch(resources.vertexCount), dispatch(resources.surfaceVertexCount),
+        dispatch(tetRecords), dispatch(surfRecords)];
+      if (Math.max(...counts) > maxWorkgroups) throw new RangeError("M22 deterministic dispatch exceeds adapter workgroup limit");
+      const P = (index) => this.m22Binding(index, resources);
+      const D = (name) => ({ buffer: resources[name] });
+
+      await this.writeM22Params(resources, { dt, gravity, damping, contactDistance,
+        vertexCount: resources.vertexCount, tetCount: resources.tetCount,
+        surfaceVertexCount: resources.surfaceVertexCount, surfaceTriCount: resources.surfaceTriCount,
+        planeCount: resources.planeCount, sphereCount: resources.sphereCount, boxCount: resources.boxCount });
+
+      for (let s = 0; s < steps; s++) {
+        await this.m22RunPipeline("m22ClearForceAccumsPipelinePromise", "physx-web-m22-det-clear-force-accums",
+          dispatch(Math.max(resources.vertexCount, resources.surfaceVertexCount)), resources, [
+            { binding: 1, resource: P(1) }, { binding: 5, resource: P(5) }, { binding: 10, resource: P(10) },
+          ]);
+        // Integer-atomic scratch allocation only: counts/cursors.
+        await this.m22RunPipeline("m22DetClearCountsPipelinePromise", "physx-web-m22-det-clear-counts",
+          dispatch(Math.max(resources.vertexCount, resources.surfaceVertexCount)), resources, [
+            { binding: 10, resource: P(10) }, { binding: 12, resource: D("detTetCountsBuffer") },
+            { binding: 14, resource: D("detTetCursorBuffer") }, { binding: 17, resource: D("detSurfCountsBuffer") },
+            { binding: 19, resource: D("detSurfCursorBuffer") },
+          ]);
+        await this.m22RunPipeline("m22DetCountTetRecordsPipelinePromise", "physx-web-m22-det-count-tet-records",
+          dispatch(tetRecords), resources, [
+            { binding: 2, resource: P(2) }, { binding: 10, resource: P(10) }, { binding: 12, resource: D("detTetCountsBuffer") },
+          ]);
+        await this.m22RunPipeline("m22DetCountSurfRecordsPipelinePromise", "physx-web-m22-det-count-surf-records",
+          dispatch(surfRecords), resources, [
+            { binding: 6, resource: P(6) }, { binding: 10, resource: P(10) }, { binding: 17, resource: D("detSurfCountsBuffer") },
+          ]);
+        await this.m22RunPipeline("m22DetPrefixTetPipelinePromise", "physx-web-m22-det-prefix-tet", 1, resources, [
+          { binding: 10, resource: P(10) }, { binding: 12, resource: D("detTetCountsBuffer") },
+          { binding: 13, resource: D("detTetOffsetsBuffer") },
+        ]);
+        await this.m22RunPipeline("m22DetPrefixSurfPipelinePromise", "physx-web-m22-det-prefix-surf", 1, resources, [
+          { binding: 10, resource: P(10) }, { binding: 17, resource: D("detSurfCountsBuffer") },
+          { binding: 18, resource: D("detSurfOffsetsBuffer") },
+        ]);
+        await this.m22RunPipeline("m22DetScatterTetRecordsPipelinePromise", "physx-web-m22-det-scatter-tet-records",
+          dispatch(tetRecords), resources, [
+            { binding: 2, resource: P(2) }, { binding: 10, resource: P(10) },
+            { binding: 13, resource: D("detTetOffsetsBuffer") }, { binding: 14, resource: D("detTetCursorBuffer") },
+            { binding: 15, resource: D("detTetSortedBuffer") },
+          ]);
+        await this.m22RunPipeline("m22DetScatterSurfRecordsPipelinePromise", "physx-web-m22-det-scatter-surf-records",
+          dispatch(surfRecords), resources, [
+            { binding: 6, resource: P(6) }, { binding: 10, resource: P(10) },
+            { binding: 18, resource: D("detSurfOffsetsBuffer") }, { binding: 19, resource: D("detSurfCursorBuffer") },
+            { binding: 20, resource: D("detSurfSortedBuffer") },
+          ]);
+        await this.m22RunPipeline("m22DetSortTetRecordsPipelinePromise", "physx-web-m22-det-sort-tet-records",
+          dispatch(resources.vertexCount), resources, [
+            { binding: 10, resource: P(10) }, { binding: 13, resource: D("detTetOffsetsBuffer") },
+            { binding: 15, resource: D("detTetSortedBuffer") },
+          ]);
+        await this.m22RunPipeline("m22DetSortSurfRecordsPipelinePromise", "physx-web-m22-det-sort-surf-records",
+          dispatch(resources.surfaceVertexCount), resources, [
+            { binding: 10, resource: P(10) }, { binding: 18, resource: D("detSurfOffsetsBuffer") },
+            { binding: 20, resource: D("detSurfSortedBuffer") },
+          ]);
+        await this.m22RunPipeline("m22ComputeForcesDetPipelinePromise", "physx-web-m22-det-compute-forces",
+          dispatch(resources.tetCount), resources, [
+            { binding: 0, resource: P(0) }, { binding: 2, resource: P(2) }, { binding: 3, resource: P(3) },
+            { binding: 10, resource: P(10) }, { binding: 11, resource: D("detTetContribBuffer") },
+          ]);
+        await this.m22RunPipeline("m22ComputeSurfaceForcesDetPipelinePromise", "physx-web-m22-det-compute-surface-forces",
+          dispatch(resources.surfaceTriCount), resources, [
+            { binding: 4, resource: P(4) }, { binding: 6, resource: P(6) }, { binding: 10, resource: P(10) },
+            { binding: 16, resource: D("detSurfContribBuffer") },
+          ]);
+        await this.m22RunPipeline("m22DetGatherTetForcesPipelinePromise", "physx-web-m22-det-gather-tet-forces",
+          dispatch(resources.vertexCount), resources, [
+            { binding: 1, resource: P(1) }, { binding: 10, resource: P(10) },
+            { binding: 11, resource: D("detTetContribBuffer") }, { binding: 13, resource: D("detTetOffsetsBuffer") },
+            { binding: 15, resource: D("detTetSortedBuffer") },
+          ]);
+        await this.m22RunPipeline("m22DetGatherSurfForcesPipelinePromise", "physx-web-m22-det-gather-surf-forces",
+          dispatch(resources.surfaceVertexCount), resources, [
+            { binding: 5, resource: P(5) }, { binding: 10, resource: P(10) },
+            { binding: 16, resource: D("detSurfContribBuffer") }, { binding: 18, resource: D("detSurfOffsetsBuffer") },
+            { binding: 20, resource: D("detSurfSortedBuffer") },
+          ]);
+        // Unchanged production integration + collision response kernels.
+        await this.m22RunPipeline("m22IntegrateVerticesPipelinePromise", "physx-web-m22-det-integrate-vertices",
+          dispatch(resources.vertexCount), resources, [
+            { binding: 0, resource: P(0) }, { binding: 1, resource: P(1) }, { binding: 10, resource: P(10) },
+          ]);
+        await this.m22RunPipeline("m22IntegrateSurfacePipelinePromise", "physx-web-m22-det-integrate-surface",
+          dispatch(resources.surfaceVertexCount), resources, [
+            { binding: 4, resource: P(4) }, { binding: 5, resource: P(5) }, { binding: 10, resource: P(10) },
+          ]);
+        await this.m22RunPipeline("m22CollidePlanesPipelinePromise", "physx-web-m22-det-collide-planes",
+          dispatch(resources.vertexCount), resources, [
+            { binding: 0, resource: P(0) }, { binding: 1, resource: P(1) }, { binding: 7, resource: P(7) },
+            { binding: 10, resource: P(10) },
+          ]);
+        await this.m22RunPipeline("m22CollideSpheresPipelinePromise", "physx-web-m22-det-collide-spheres",
+          dispatch(resources.vertexCount), resources, [
+            { binding: 0, resource: P(0) }, { binding: 1, resource: P(1) }, { binding: 8, resource: P(8) },
+            { binding: 10, resource: P(10) },
+          ]);
+        await this.m22RunPipeline("m22CollideSurfacePlanesPipelinePromise", "physx-web-m22-det-collide-surface-planes",
+          dispatch(resources.surfaceVertexCount), resources, [
+            { binding: 4, resource: P(4) }, { binding: 5, resource: P(5) }, { binding: 7, resource: P(7) },
+            { binding: 10, resource: P(10) },
+          ]);
+        await this.m22RunPipeline("m22CollideSurfaceSpheresPipelinePromise", "physx-web-m22-det-collide-surface-spheres",
           dispatch(resources.surfaceVertexCount), resources, [
             { binding: 4, resource: P(4) }, { binding: 5, resource: P(5) }, { binding: 8, resource: P(8) },
             { binding: 10, resource: P(10) },
@@ -11525,16 +12695,17 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
 
     async m21RunPipeline(entryPoint, label, workgroups, resources, bindings) {
       if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const detKernels = ["m21SortNeighborsDetPipelinePromise", "m21SortCellParticlesDetPipelinePromise", "m21PbdSolveDetPipelinePromise"];
       const valid = [
         "m21IntegratePredictPipelinePromise", "m21ClearCellCountsPipelinePromise", "m21CellCountPipelinePromise", "m21PrefixScanStepPipelinePromise",
         "m21FinalizeExclusivePipelinePromise", "m21ResetCellWritePosPipelinePromise", "m21CellFillPipelinePromise", "m21NeighborSearchPipelinePromise",
         "m21ConstraintPrepPipelinePromise", "m21CopyPositionsPipelinePromise", "m21PbdSolvePipelinePromise", "m21VelocityReconstructPipelinePromise",
-        "m21ClearConstraintCounterPipelinePromise",
+        "m21ClearConstraintCounterPipelinePromise", ...detKernels,
       ];
       if (!valid.includes(entryPoint)) throw new Error(`unknown M21 pipeline ${entryPoint}`);
       let pipelinePromise = m21PipelineCache[entryPoint];
       if (!pipelinePromise) {
-        const shader = device.createShaderModule({ label, code: M21_PARTICLES_WGSL });
+        const shader = device.createShaderModule({ label, code: detKernels.includes(entryPoint) ? M21_PARTICLES_DET_WGSL : M21_PARTICLES_WGSL });
         const compilation = await shader.getCompilationInfo();
         const errors = compilation.messages.filter((m) => m.type === "error");
         if (errors.length) throw new Error(`${label} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
@@ -11740,6 +12911,182 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
           { binding: 12, resource: P(resources.paramsBuffer) },
         ]);
 
+      return { synchronized: true };
+    },
+
+    /**
+     * M25 deterministic particle step. The production kernels for gravity,
+     * grid build, neighbour search and velocity reconstruction are unchanged;
+     * the order-dependent constraint append + float-CAS PBD solve are replaced
+     * by a stable neighbour sort and a single-owner fixed-order PBD gather.
+     * No physics is disabled and no JS/CPU physics is involved.
+     */
+    async runM21StepDet(resources, {
+      dt, gravity = [0, -9.81, 0], contactDistance, damping = 0.99,
+      cellSize, iterations = 8,
+    }) {
+      if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
+      const particleCount = resources.particleCount;
+      const gridCells = resources.gridCells;
+      const gridDimX = resources.gridDimX, gridDimY = resources.gridDimY, gridDimZ = resources.gridDimZ;
+      const maxNeighborsPerParticle = resources.maxNeighborsPerParticle;
+      const maxConstraints = resources.maxConstraints;
+      if (!Number.isInteger(iterations) || iterations < 1 || iterations > 64) throw new RangeError("invalid iterations");
+      const maxWorkgroups = summary.limits.maxComputeWorkgroupsPerDimension;
+      const dispatch = (n) => Math.max(1, Math.ceil(Math.max(1, n) / 64));
+      if (dispatch(particleCount) > maxWorkgroups || dispatch(gridCells) > maxWorkgroups) {
+        throw new RangeError("M21 dispatch exceeds adapter workgroup limit");
+      }
+      const base = {
+        dt, gravity, contactDistance, damping, cellSize,
+        totalIterations: iterations, particleCount, maxNeighborsPerParticle, maxConstraints,
+        gridDimX, gridDimY, gridDimZ, gridCells,
+      };
+      const paramsAt = (solveIteration, scanStep = 0) => this.writeM21Params(resources, {
+        ...base, solveIteration, scanStep, writeToParticleState: 0,
+      });
+      const P = (buf) => ({ buffer: buf });
+
+      await paramsAt(0);
+      await this.m21RunPipeline("m21IntegratePredictPipelinePromise", "physx-web-m21-det-integrate-predict",
+        dispatch(particleCount), resources, [
+          { binding: 0, resource: P(resources.particleStateBuffer) },
+          { binding: 1, resource: P(resources.particleParamsBuffer) },
+          { binding: 2, resource: P(resources.posABuffer) },
+          { binding: 3, resource: P(resources.posBBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+
+      // Integer-atomic grid scratch allocation only (no FP semantics).
+      await this.m21RunPipeline("m21ClearCellCountsPipelinePromise", "physx-web-m21-det-clear-cell-counts",
+        dispatch(gridCells), resources, [
+          { binding: 4, resource: P(resources.cellOffsetsBuffer) },
+          { binding: 5, resource: P(resources.cellWritePosBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+      await this.m21RunPipeline("m21CellCountPipelinePromise", "physx-web-m21-det-cell-count",
+        dispatch(particleCount), resources, [
+          { binding: 1, resource: P(resources.particleParamsBuffer) },
+          { binding: 2, resource: P(resources.posABuffer) },
+          { binding: 4, resource: P(resources.cellOffsetsBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+      const scanSteps = Math.max(1, Math.ceil(Math.log2(gridCells)));
+      let scanSrc = resources.cellOffsetsBuffer;
+      let scanDst = resources.cellWritePosBuffer;
+      for (let k = 0; k < scanSteps; k++) {
+        await paramsAt(0, k);
+        await this.m21RunPipeline("m21PrefixScanStepPipelinePromise", "physx-web-m21-det-prefix-scan-step",
+          dispatch(gridCells), resources, [
+            { binding: 4, resource: P(scanSrc) },
+            { binding: 5, resource: P(scanDst) },
+            { binding: 12, resource: P(resources.paramsBuffer) },
+          ]);
+        [scanSrc, scanDst] = [scanDst, scanSrc];
+      }
+      if (scanSteps % 2 === 0) {
+        await paramsAt(0);
+        await this.m21RunPipeline("m21ResetCellWritePosPipelinePromise", "physx-web-m21-det-reset-cell-write-pos",
+          dispatch(gridCells), resources, [
+            { binding: 4, resource: P(resources.cellOffsetsBuffer) },
+            { binding: 5, resource: P(resources.cellWritePosBuffer) },
+            { binding: 12, resource: P(resources.paramsBuffer) },
+          ]);
+      }
+      await paramsAt(0);
+      await this.m21RunPipeline("m21FinalizeExclusivePipelinePromise", "physx-web-m21-det-finalize-exclusive",
+        dispatch(gridCells), resources, [
+          { binding: 4, resource: P(resources.cellOffsetsBuffer) },
+          { binding: 5, resource: P(resources.cellWritePosBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+      await this.m21RunPipeline("m21ResetCellWritePosPipelinePromise", "physx-web-m21-det-reset-cell-write-pos-2",
+        dispatch(gridCells), resources, [
+          { binding: 4, resource: P(resources.cellOffsetsBuffer) },
+          { binding: 5, resource: P(resources.cellWritePosBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+      await this.m21RunPipeline("m21CellFillPipelinePromise", "physx-web-m21-det-cell-fill",
+        dispatch(particleCount), resources, [
+          { binding: 1, resource: P(resources.particleParamsBuffer) },
+          { binding: 2, resource: P(resources.posABuffer) },
+          { binding: 5, resource: P(resources.cellWritePosBuffer) },
+          { binding: 6, resource: P(resources.cellParticlesBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+      // Sort each cell's compact particle list by ascending id so the neighbor
+      // enumeration (and any maxNeighborsPerParticle truncation) is deterministic.
+      await paramsAt(0);
+      await this.m21RunPipeline("m21SortCellParticlesDetPipelinePromise", "physx-web-m21-det-sort-cell-particles",
+        dispatch(gridCells), resources, [
+          { binding: 4, resource: P(resources.cellOffsetsBuffer) },
+          { binding: 5, resource: P(resources.cellWritePosBuffer) },
+          { binding: 6, resource: P(resources.cellParticlesBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+      await this.m21RunPipeline("m21NeighborSearchPipelinePromise", "physx-web-m21-det-neighbor-search",
+        dispatch(particleCount), resources, [
+          { binding: 1, resource: P(resources.particleParamsBuffer) },
+          { binding: 2, resource: P(resources.posABuffer) },
+          { binding: 4, resource: P(resources.cellOffsetsBuffer) },
+          { binding: 5, resource: P(resources.cellWritePosBuffer) },
+          { binding: 6, resource: P(resources.cellParticlesBuffer) },
+          { binding: 7, resource: P(resources.neighborListBuffer) },
+          { binding: 8, resource: P(resources.neighborCountBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+
+      // Stable pair identity: ascending neighbour ids, independent of cell
+      // insertion / atomic scheduling order.
+      await paramsAt(0);
+      await this.m21RunPipeline("m21SortNeighborsDetPipelinePromise", "physx-web-m21-det-sort-neighbors",
+        dispatch(particleCount), resources, [
+          { binding: 7, resource: P(resources.neighborListBuffer) },
+          { binding: 8, resource: P(resources.neighborCountBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+
+      for (let s = 0; s < iterations; s++) {
+        await paramsAt(s);
+        await this.m21RunPipeline("m21CopyPositionsPipelinePromise", "physx-web-m21-det-copy-positions",
+          dispatch(particleCount), resources, [
+            { binding: 1, resource: P(resources.particleParamsBuffer) },
+            { binding: 2, resource: P(resources.posABuffer) },
+            { binding: 3, resource: P(resources.posBBuffer) },
+            { binding: 12, resource: P(resources.paramsBuffer) },
+          ]);
+        await this.m21RunPipeline("m21PbdSolveDetPipelinePromise", "physx-web-m21-det-pbd-solve",
+          dispatch(particleCount), resources, [
+            { binding: 1, resource: P(resources.particleParamsBuffer) },
+            { binding: 2, resource: P(resources.posABuffer) },
+            { binding: 3, resource: P(resources.posBBuffer) },
+            { binding: 7, resource: P(resources.neighborListBuffer) },
+            { binding: 8, resource: P(resources.neighborCountBuffer) },
+            { binding: 10, resource: P(resources.planesBuffer) },
+            { binding: 12, resource: P(resources.paramsBuffer) },
+          ]);
+      }
+      await paramsAt(iterations);
+      await this.m21RunPipeline("m21CopyPositionsPipelinePromise", "physx-web-m21-det-copy-positions-final",
+        dispatch(particleCount), resources, [
+          { binding: 1, resource: P(resources.particleParamsBuffer) },
+          { binding: 2, resource: P(resources.posABuffer) },
+          { binding: 3, resource: P(resources.posBBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
+
+      // Velocity reconstruction (gravity-settling normal projection) unchanged.
+      await paramsAt(0);
+      await this.m21RunPipeline("m21VelocityReconstructPipelinePromise", "physx-web-m21-det-velocity-reconstruct",
+        dispatch(particleCount), resources, [
+          { binding: 0, resource: P(resources.particleStateBuffer) },
+          { binding: 1, resource: P(resources.particleParamsBuffer) },
+          { binding: 2, resource: P(resources.posABuffer) },
+          { binding: 7, resource: P(resources.neighborListBuffer) },
+          { binding: 8, resource: P(resources.neighborCountBuffer) },
+          { binding: 10, resource: P(resources.planesBuffer) },
+          { binding: 12, resource: P(resources.paramsBuffer) },
+        ]);
       return { synchronized: true };
     },
 
