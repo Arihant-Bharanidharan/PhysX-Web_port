@@ -1,0 +1,31 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PhysX-Web M30 — Navier–Stokes Fluid Laboratory</title>
+<style>
+body{margin:0;background:#060a12;color:#cbd5e1;font:13px/1.4 ui-monospace,monospace;overflow:hidden}
+#wrap{display:flex;height:100vh}#side{width:430px;background:#0f172a;border-left:1px solid #1e293b;overflow:auto}
+h1{font:600 1rem system-ui;margin:0;padding:0.8rem;border-bottom:1px solid #1e293b;color:#e2e8f0}
+.sec{padding:0.8rem;border-bottom:1px solid #1e293b}.sec h2{font:600 .78rem system-ui;color:#93c5fd;text-transform:uppercase;margin:0 0 .5rem}
+button{background:#1d4ed8;color:#fff;border:0;border-radius:4px;padding:.4rem .7rem;margin:0 .3rem .3rem 0;cursor:pointer;font:inherit}
+#out{position:absolute;left:12px;right:12px;bottom:12px;max-height:52%;overflow:auto;background:#020617ee;border:1px solid #334155;padding:10px;white-space:pre-wrap}
+#view{flex:1;position:relative;background:radial-gradient(circle at 40% 35%,#123,#04060b 70%)}
+#status,#tele{white-space:pre-wrap;color:#86efac}.note{color:#94a3b8;margin-top:.5rem}
+</style></head><body>
+<div id="wrap"><div id="view"><pre id="out">M30 fluid laboratory: initializing…</pre></div>
+<aside id="side"><h1>M30 — Navier–Stokes Fluids</h1>
+<div class="sec"><h2>Production fluid domain</h2><button id="run">Run / Pause</button><button id="step">Step</button><button id="reset">Reset</button>
+<div class="note">Real WGSL compute: MAC grid, semi-Lagrangian advection, PCG pressure projection, FLIP/APIC particle transfer, buoyancy, combustion and two-way rigid coupling. Scientific validation cases run in headless mode.</div></div>
+<div class="sec"><h2>Status</h2><div id="status">Waiting…</div></div>
+<div class="sec"><h2>Numerical telemetry</h2><div id="tele">No data.</div></div>
+<div class="sec"><h2>Contract</h2><div class="note">Low-Mach incompressible approximation. Combustion is a simplified single-step reaction with thermal dilatation in the pressure RHS — not a chemically resolved reactive-flow solver. Engine memory accounting covers known GPU buffers only. M25 Tier A requires identical solver configuration and input schedules.</div></div>
+</aside></div>
+<script>
+window.addEventListener('error', function (e) {
+  var o = document.getElementById('out');
+  if (o) o.textContent = 'M30_NAVIER_STOKES_FLUIDS_FAIL\nPAGE ERROR: ' + (e.message || e) + '\n' + (e.filename || '') + ':' + (e.lineno || '');
+});
+window.addEventListener('unhandledrejection', function (e) {
+  var o = document.getElementById('out');
+  if (o) o.textContent = 'M30_NAVIER_STOKES_FLUIDS_FAIL\nREJECTION: ' + ((e.reason && (e.reason.stack || e.reason.message)) || e.reason);
+});
+</script>
+<script type="module" src="./main.js?m30_demo=1"></script></body></html>

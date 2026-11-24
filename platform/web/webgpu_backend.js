@@ -7,6 +7,9 @@ import { m28CreateKernelEngine, M28_PHASES } from "./m28_kernel_engine.js";
 // M29 streaming worlds. Region residency is owned by the world manager; the
 // backend owns exactly one real physics scene per streaming world.
 import { m29CreateStreamingWorld, M29_FORMAT_INFO } from "./m29_streaming_world.js";
+// M30 Navier–Stokes GPU fluid engine. Fluid kernels run in their own pipelines;
+// the backend only owns construction, lifecycle and the simulation hook.
+import { m30CreateFluidWorld, M30_FORMAT_INFO } from "./m30_fluid_engine.js";
 
 const LIMIT_NAMES = [
   "maxBindGroups",
@@ -8733,6 +8736,8 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     // M28/M26 bridge: the active recorder receives kernel lifecycle events so
     // they can be embedded in the recording without changing the M26 format.
     let activeM26Recorder = null;
+    // M30: fluid domains owned by this scene; stepped once per scene frame.
+    const fluidDomains = [];
     // Serialize all mutating operations. A rejected operation must not poison
     // the chain: later calls (e.g. after an intentionally invalid restore)
     // still execute against the unchanged world.
@@ -9623,7 +9628,17 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       // Validate + pack inputs (separate from checkpoint state).
       if (!Array.isArray(inputs)) throw new TypeError("simulate inputs must be an array");
       const records = [];
-      for (const inp of inputs) {
+      // M30: inject fluid-to-rigid forces computed on the previous frame as
+      // ordinary force inputs (op 1), so the real M20 solver applies them once.
+      const fluidInputs = [];
+      for (const domain of fluidDomains) {
+        if (typeof domain.consumeBodyForces !== "function") continue;
+        for (const f of domain.consumeBodyForces()) {
+          if (f && f.body && bodyById.has(f.body.id)) fluidInputs.push({ body: f.body, force: f.force, torque: [0, 0, 0] });
+        }
+      }
+      const mergedInputs = fluidInputs.concat(inputs || []);
+      for (const inp of mergedInputs) {
         if (!inp || typeof inp !== "object") throw new TypeError("each input must be an object");
         const h = inp.body;
         const body = h && bodyById.get(h.id);
@@ -9765,6 +9780,9 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       // M28 phase 4/4: post-step kernels observe the fully stepped state.
       // Their outputs are rejected at registration (read-only phase).
       if (m28Engine.hasActiveKernels("post-step")) await m28Engine.runPhase("post-step");
+      // M30: advance resident fluid domains once per scene frame. No fluid run
+      // occurs when the scene owns no domains, preserving pre-M30 paths.
+      for (const domain of fluidDomains) await domain.step(dt);
       await device.queue.onSubmittedWorkDone();
       frame++;
       time = frame * dt;
@@ -10721,6 +10739,8 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         if (!alive) return { destroyed: true };
         alive = false;
         try { m28Engine.destroy(); } catch { /* best effort */ }
+        for (const domain of fluidDomains) { try { domain.destroy(); } catch { /* best effort */ } }
+        fluidDomains.length = 0;
         for (const e of ring.entries) if (!e.cp.released) e.cp.released = true;
         for (const [, rt] of deformableRuntime) { try { B.destroyM22Resources(rt.res); } catch { /* best effort */ } }
         deformableRuntime.clear();
@@ -10739,6 +10759,14 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         return { destroyed: true, id: scene.id, frame };
       },
 
+      /** M30: create a GPU fluid domain owned by this scene. */
+      createFluidDomain(options = {}) {
+        assertAlive();
+        const domain = m30CreateFluidWorld(device, scene, options);
+        fluidDomains.push(domain);
+        try { activeM26Recorder?.recordFluidEvent?.({ type: "m30:fluid", action: "create", frame, id: options.id ?? "domain" }); } catch { /* best effort */ }
+        return domain;
+      },
       /** M29: forward streaming transitions to the active M26 recorder. */
       recordStreamingEvent(ev) {
         if (activeM26Recorder && typeof activeM26Recorder.recordStreamingEvent === "function") {
@@ -10785,7 +10813,9 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     supportsWebgpuRenderInterop: true,
     supportsUserPhysicsKernels: true,
     supportsStreamingWorlds: true,
+    supportsNavierStokesFluids: true,
     m26Format: M26_FORMAT,
+    m30Format: M30_FORMAT_INFO,
     m29Format: M29_FORMAT_INFO,
     supportsWebgpuSphereSpherePenetrationProbe: true,
     supportsWebgpuDefaultSimulationFilterProbe: true,

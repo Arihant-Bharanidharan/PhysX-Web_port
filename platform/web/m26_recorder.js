@@ -517,6 +517,18 @@ export function m26CreateRecorder(scene, backend, incoming = {}) {
       diagnostics.push({ frame: scene.frame, type: "m28:kernel", detail: clean });
     },
 
+    // M30: fluid configuration transitions are captured as diagnostics.
+    recordFluidEvent(ev) {
+      if (!ev || ev.type !== "m30:fluid") return;
+      if (scene.dead || !scene.alive) return;
+      if ("source" in ev || "code" in ev || "wgsl" in ev || "payload" in ev) {
+        throw new RangeError("M26 recordFluidEvent refuses source/payload-bearing events");
+      }
+      const clean = sanitize(ev);
+      account(256);
+      diagnostics.push({ frame: scene.frame, type: "m30:fluid", detail: clean });
+    },
+
     // M29: streaming transitions are captured as capability-scoped diagnostics,
     // with no embedded payload data and no raw handles.
     recordStreamingEvent(ev) {
@@ -538,6 +550,7 @@ export function m26CreateRecorder(scene, backend, incoming = {}) {
         checkpoints: checkpoints.length, hashes: hashes.length, bytesAccounted,
         kernelEvents: diagnostics.filter((d) => d.type === "m28:kernel").length,
         streamingEvents: diagnostics.filter((d) => d.type === "m29:stream").length,
+        fluidEvents: diagnostics.filter((d) => d.type === "m30:fluid").length,
         memoryBudgetBytes };
     },
   };
