@@ -517,10 +517,27 @@ export function m26CreateRecorder(scene, backend, incoming = {}) {
       diagnostics.push({ frame: scene.frame, type: "m28:kernel", detail: clean });
     },
 
+    // M29: streaming transitions are captured as capability-scoped diagnostics,
+    // with no embedded payload data and no raw handles.
+    recordStreamingEvent(ev) {
+      if (!ev || ev.type !== "m29:stream") return;
+      if (scene.dead || !scene.alive) return;
+      if ("source" in ev || "code" in ev || "wgsl" in ev || "payload" in ev) {
+        throw new RangeError("M26 recordStreamingEvent refuses source/payload-bearing events");
+      }
+      const clean = sanitize(ev);
+      account(256);
+      if (diagnostics.length > maxFrames * 20) {
+        throw new RangeError("M26 streaming-event diagnostics capacity exceeded");
+      }
+      diagnostics.push({ frame: scene.frame, type: "m29:stream", detail: clean });
+    },
+
     getStats() {
       return { state, options: opts, initialFrame, finalFrame, events: events.length,
         checkpoints: checkpoints.length, hashes: hashes.length, bytesAccounted,
         kernelEvents: diagnostics.filter((d) => d.type === "m28:kernel").length,
+        streamingEvents: diagnostics.filter((d) => d.type === "m29:stream").length,
         memoryBudgetBytes };
     },
   };
@@ -595,6 +612,13 @@ export async function m26LoadRecording(backend, bytes, options = {}) {
   // the recording. They are compiled into a fresh scene before any checkpoint
   // restore so that the M28 checkpoint section can validate identity/digest.
   const trustedKernels = Array.isArray(options.trustedKernels) ? options.trustedKernels : [];
+  // M29: streaming transitions are recorded as diagnostics. They are inert
+  // metadata on replay: region content always comes from owner-registered
+  // providers and is verified by digest, never from the recording.
+  const streamingEvents = diagnostics
+    .filter((d) => d && d.type === "m29:stream" && d.detail && typeof d.detail === "object")
+    .map((d) => d.detail)
+    .sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0));
 
   async function makeScene() {
     const scene = await backend.createPhysicsScene(replayOpts);
@@ -869,6 +893,7 @@ export async function m26LoadRecording(backend, bytes, options = {}) {
     // M28: curated kernel-event access. `getKernelEvents()` returns a defensive
     // copy of the recorded lifecycle events (no source, no raw handles).
     getKernelEvents() { return kernelEvents.map((e) => ({ ...e })); },
+    getStreamingEvents() { return streamingEvents.map((e) => ({ ...e })); },
 
     // Replay the recorded kernel lifecycle onto the pre-registered trusted
     // kernels. The engine enforces strict identity/version/digest validation and

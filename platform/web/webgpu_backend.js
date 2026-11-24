@@ -4,6 +4,9 @@ import { m26CreateRecorder, m26LoadRecording, M26_FORMAT } from "./m26_recorder.
 // M28 user-defined WGSL physics kernels. The engine is the only place third-party
 // WGSL is compiled/dispatched; the backend merely supplies authoritative buffers.
 import { m28CreateKernelEngine, M28_PHASES } from "./m28_kernel_engine.js";
+// M29 streaming worlds. Region residency is owned by the world manager; the
+// backend owns exactly one real physics scene per streaming world.
+import { m29CreateStreamingWorld, M29_FORMAT_INFO } from "./m29_streaming_world.js";
 
 const LIMIT_NAMES = [
   "maxBindGroups",
@@ -10666,6 +10669,10 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       async overlap(descriptor) { assertAlive(); await syncQueryPoses(); return B.overlap(m23Scene, descriptor); },
       async overlapBatch(descriptors) { assertAlive(); await syncQueryPoses(); return B.overlapBatch(m23Scene, descriptors); },
 
+      /** M29: curated live-body identities in the same order as getState().bodies.
+       *  No GPU handles or private registry objects are exposed. */
+      getBodyIdentities() { assertAlive(); return reg.bodies.map((b) => ({ id: b.id, generation: b.generation, slot: b.slot })); },
+
       // ---- M28 user-defined WGSL physics kernels --------------------------
       // Third-party WGSL is compiled and dispatched only inside the M28 engine.
       // The FAST path remains byte-identical until a kernel is both enabled and
@@ -10732,6 +10739,14 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         return { destroyed: true, id: scene.id, frame };
       },
 
+      /** M29: forward streaming transitions to the active M26 recorder. */
+      recordStreamingEvent(ev) {
+        if (activeM26Recorder && typeof activeM26Recorder.recordStreamingEvent === "function") {
+          activeM26Recorder.recordStreamingEvent(ev);
+        }
+        return { recorded: !!activeM26Recorder };
+      },
+
       /** M26: create a recorder that observes this scene through its public API. */
       createRecorder(options = {}) {
         const recorder = m26CreateRecorder(scene, B, options);
@@ -10769,7 +10784,9 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     supportsWebgpuRecording: true,
     supportsWebgpuRenderInterop: true,
     supportsUserPhysicsKernels: true,
+    supportsStreamingWorlds: true,
     m26Format: M26_FORMAT,
+    m29Format: M29_FORMAT_INFO,
     supportsWebgpuSphereSpherePenetrationProbe: true,
     supportsWebgpuDefaultSimulationFilterProbe: true,
     supportsWebgpuFilteredPrimitivePenetrationProbe: true,
@@ -10789,6 +10806,8 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     get lost() { return lost; },
     /** M24: create a full rollback-capable physics scene bound to this device. */
     createPhysicsScene(options = {}) { return m24CreateScene(this, options); },
+    /** M29: create a bounded streaming world over one real physics scene. */
+    createStreamingWorld(options = {}) { return m29CreateStreamingWorld(this, options); },
     /** M26: load a recording into a fresh, device-local replay scene. */
     loadRecording(bytes, options = {}) { return m26LoadRecording(this, bytes, options); },
     /** M24: number of live rollback scenes currently owned by this backend. */

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PhysX-Web M29 — Streaming Worlds</title>
+    <style>
+      body { margin: 0; background: #070b12; color: #cbd5e1; font: 13px/1.4 ui-monospace, monospace; overflow: hidden; }
+      #wrap { display: flex; height: 100vh; }
+      #viewport { flex: 1; position: relative; background: #05080e; }
+      canvas { display: block; width: 100%; height: 100%; }
+      #sidebar { width: 470px; background: #0f172a; border-left: 1px solid #1e293b; overflow-y: auto; }
+      h1 { font: 600 1rem/1.3 system-ui, sans-serif; margin: 0; padding: 0.75rem; border-bottom: 1px solid #1e293b; color: #e2e8f0; }
+      .section { padding: 0.75rem; border-bottom: 1px solid #1e293b; }
+      .section h2 { font: 600 0.78rem/1.3 system-ui, sans-serif; color: #93c5fd; margin: 0 0 0.5rem 0; text-transform: uppercase; letter-spacing: 0.05em; }
+      button { background: #1d4ed8; color: white; border: 0; border-radius: 4px; padding: 0.4rem 0.7rem; cursor: pointer; font: inherit; margin: 0 0.3rem 0.3rem 0; }
+      button:disabled { background: #334155; cursor: wait; }
+      input { background: #020617; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 0.3rem; font: inherit; width: 70px; }
+      #status, #telemetry, #residency { white-space: pre-wrap; }
+      #telemetry { color: #86efac; }
+      #residency { color: #fbbf24; }
+      #output { position: absolute; left: 12px; right: 12px; bottom: 12px; max-height: 45%; overflow: auto; margin: 0; padding: 10px; white-space: pre-wrap; color: #d1d5db; background: rgb(2 6 23 / 92%); border: 1px solid #334155; border-radius: 4px; }
+      .legend { color: #94a3b8; margin-top: 0.5rem; }
+      .warn { color: #fbbf24; margin-top: 0.5rem; }
+      .bad { color: #f87171; }
+    </style>
+  </head>
+  <body>
+    <div id="wrap">
+      <div id="viewport">
+        <canvas id="viz"></canvas>
+        <pre id="output">M29 streaming worlds: initializing…</pre>
+      </div>
+      <aside id="sidebar">
+        <h1>M29 — Streaming Worlds</h1>
+        <div class="section">
+          <h2>Traversal</h2>
+          <button id="run" type="button">Run / Pause</button>
+          <button id="stress" type="button">Stress traversal</button>
+          <button id="checkpoint" type="button">Checkpoint</button>
+          <button id="restore" type="button">Restore</button>
+          <button id="reset" type="button">Reset world</button>
+          <div>Speed: <input id="speed" type="number" value="40" step="5" /> u/s</div>
+          <div class="legend">The interest point traverses signed region coordinates. Real rigid bodies, particles and deformables are loaded into one bounded M20/M21/M22 scene; regions are persisted and evicted at explicit commit boundaries. Active regions share one global broadphase — there are no artificial collision walls.</div>
+        </div>
+        <div class="section">
+          <h2>Status</h2>
+          <div id="status">Waiting for WebGPU.</div>
+        </div>
+        <div class="section">
+          <h2>Residency / budgets</h2>
+          <div id="residency">No streaming data.</div>
+        </div>
+        <div class="section">
+          <h2>Physics + render telemetry</h2>
+          <div id="telemetry">No data.</div>
+        </div>
+        <div class="section">
+          <h2>Contract</h2>
+          <div class="legend">Inactive-world semantics: FREEZE_AND_PERSIST — unloaded regions do not advance physics. Async completions are staged and committed in stable region-key order; M25 determinism applies only with identical region content and committed streaming-event sequence. Streaming hash covers active regions, object identity and origin state. M27 forward path: 0 host readbacks / 0 sim→render copies / 0 staging copies.</div>
+          <div class="warn">Region asset uploads and persistence writes are reported separately and are not part of the zero-copy forward path. Browser/driver memory outside engine-owned buffers is not claimed.</div>
+        </div>
+      </aside>
+    </div>
+    <script type="module" src="./main.js?m29_streaming_demo=1"></script>
+  </body>
+</html>
