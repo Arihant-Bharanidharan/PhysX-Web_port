@@ -128,7 +128,7 @@ After the initial PARTIAL classification, a corrective pass addressed the priori
 
 **Blocker A (deformable-fluid coupling) — substantially closed within a documented scope.** Real M22 surface vertices become dynamic fluid solids at their measured positions; a trusted M28 kernel samples the GPU pressure gradient and contributes traction through the staged `deformable.force.<id>` channel, so the deformable moves through the real M22 force pipeline. Verified bidirectional: solid cells are created from the surface and the deformable responds.
 
-**Blocker D (M29 sparse fluid tiles) — OPEN.** Genuine bounded sparse fluid tile residency, halo exchange and coupled cross-tile pressure projection are not implemented. This remains the principal blocker preventing FULL classification.
+**Blocker D (M29 sparse fluid tiles) — substantially closed, validation incomplete.** A genuine sparse engine (`m30_sparse_fluid.js`) is implemented: a bounded pool of resident tiles, signed stable tile coordinates, a GPU tile table, neighbour indices that span tile seams, and one PCG system over the union of all resident cells. GPU buffers are sized by the resident pool (`maxTiles·8³` cells), not the logical world. Verified: exact pool-proportional allocation, two-tile activation, deterministic eviction/reactivation and bitwise repeatability. Still open: a manufactured divergent-field comparison proving dense/sparse numerical equivalence and interface-flux balance, predictive M29 scheduler integration, sparse checkpoint/replay, and rendering of sparse tiles.
 
 ## 11. Remaining limitations
 
@@ -138,7 +138,7 @@ After the initial PARTIAL classification, a corrective pass addressed the priori
 - Same-device bitwise fluid reproducibility is achieved only in the fixed-iteration deterministic mode; the FAST/adaptive path remains tolerance-based by design.
 - Memory accounting covers engine-owned GPU buffers only; total browser/driver allocation is not observable.
 - Deformable-fluid coupling is a partitioned approximation: surface vertices become solid cells and pressure-gradient traction is applied through M28's staged FEM force channel; it is not a full immersed-boundary/added-mass formulation.
-- Sparse fluid tile residency (M29 integration), long-run 1200-frame determinism, controlled M28 fluid write contributions, and the full mixed-system replay remain open.
+- Sparse fluid residency is implemented but dense/sparse numerical equivalence, predictive M29 scheduler integration, sparse checkpoint/replay and sparse rendering remain open; long-run 1200-frame determinism, controlled M28 fluid write contributions, and the full mixed-system replay also remain open.
 - Native NVIDIA Flow was inspected as a reference for gas simulation design; no fabricated CUDA benchmark is claimed.
 
 ---
@@ -173,18 +173,18 @@ After the initial PARTIAL classification, a corrective pass addressed the priori
 | M26 recording/replay | PASS |
 | M27 GPU rendering | PASS |
 | M28 custom WGSL | PARTIAL (fluid read resources + diagnostic kernel work; controlled writes/replay open) |
-| M29 streaming | FAIL — sparse fluid tile residency not implemented (principal blocker) |
+| M29 streaming | PARTIAL — real sparse pool implemented; scheduler/persistence/rendering integration open |
 | Scientific reference validation | PASS (analytical/numerical cases) |
 | Independent reviewer | PASS after fixes |
 | Clean committed-source gate | PASS (see clean-checkout section for corrective commit) |
 
-**M30 scenarios:** 41/41 (34 original + 7 corrective: transfer-mode bitwise equality, smoke/combustion bitwise equality, M28 fluid diagnostic kernel, deformable coupling, three diagnostic/consistency scenarios)
+**M30 scenarios:** 46/46 (34 original + corrective bitwise/M28/deformable/consistency + 5 sparse-tile scenarios)
 
 **Numerical evidence:** RMS divergence 1.099 → 1.805e-4 (99.98% reduction); independent CPU recomputation confirms `D·G = −A` to machine precision; PCG residual 2.39e-9 in 128 fixed iterations (deterministic mode); bitwise hashes for PIC/FLIP/APIC/smoke/combustion; deformable coupling creates real solid cells and FEM traction.
 
 **Hardware:** real WebGPU adapter `intel/gen-12lp`, headless Chrome; grids 8³/10×6×4/16×4×8/16³/32³/64³; max liquid particles tested 4,096; peak engine-owned GPU memory ~52.6 MiB (64³).
 
-**Remaining mandatory blocker:** sparse M29 fluid-tile residency with coupled cross-tile pressure projection (section 10). All other corrective items are closed or substantially closed with evidence.
+**Remaining work:** dense/sparse numerical equivalence validation, sparse scheduler/persistence/rendering integration, long-run and mixed-system bitwise equality, controlled M28 fluid writes. All four originally blocked capabilities now have substantive implementations; these validation/integration gaps keep M30 PARTIAL.
 
 **Commits:** `4fe1ebc` (original M30), `15fcdab` (corrective implementation), report commit (this file)
 
@@ -216,14 +216,14 @@ After the initial PARTIAL classification, a corrective pass addressed the priori
 
 **BLOCKER C — M28 FLUID WGSL:** substantially closed (read-only fluid ABI + working diagnostic kernel); controlled write contributions and deterministic fluid-kernel replay remain open.
 
-**BLOCKER D — M29 SPARSE FLUIDS:** OPEN — principal remaining mandatory blocker.
+**BLOCKER D — M29 SPARSE FLUIDS:** substantially closed (real bounded tile pool, cross-tile neighbour topology, one global PCG, bitwise repeatability); dense/sparse equivalence and scheduler/persistence/rendering integration remain open.
 
 **Original scenarios:** 34
-**Corrective scenarios:** 7
-**Total scenarios:** 41
-**Passed:** 41
+**Corrective scenarios:** 12
+**Total scenarios:** 46
+**Passed:** 46
 **Failed:** 0
 
-**Remaining mandatory blockers:** sparse fluid tile residency with cross-tile coupled pressure projection; long-run/mixed-system bitwise equality; controlled M28 fluid writes; full numerical acceptance matrix expansion.
+**Remaining work:** dense/sparse equivalence and interface-flux validation; sparse scheduler/persistence/rendering; long-run/mixed-system bitwise equality; controlled M28 fluid writes; full numerical acceptance matrix expansion.
 
 **Hardware:** real WebGPU `intel/gen-12lp`, headless Chrome.
