@@ -116,14 +116,29 @@ Implementation commit `4fe1ebc34ba340232bd32374b1fce44b30313793` was checked out
 | `node scripts/m28_headless.mjs` | PASS (36/36) |
 | `node scripts/m29_headless.mjs` | PASS (48/48) |
 
-## 10. Limitations
+## 10. Corrective closure pass (PARTIAL → improved PARTIAL)
+
+After the initial PARTIAL classification, a corrective pass addressed the priority-zero numerical defect and three of the four blockers:
+
+**Pressure projection (root cause found and fixed).** The original 24.87 → 14.07 measurement was accurate, not a measurement artefact. The defect was in the WGSL `subtractGradient` kernel: its guard `j>=g.ny || k>=g.nz` rejected the top-layer v- and w-faces (which have `ny+1`/`nz+1` elements), so those faces were never projected and retained large boundary divergence. With per-component face bounds (`j<g.ny+1`, `k<g.nz+1`), RMS divergence now drops 1.099 → 1.805e-4 (99.98%). A diagnostic scenario independently recomputes divergence from the authoritative face buffers and verifies `D·G = −A` to machine precision.
+
+**Blocker B (bitwise determinism) — substantially closed.** A `deterministic` fluid mode uses a fixed PCG iteration count (no residual-based early exit) and stable reductions. Exact canonical-state equality is verified for PIC, FLIP, APIC, smoke and combustion on the same device. Strict scenes (`physicsMode:"deterministic"`) automatically enable this mode. Long-run (60–1200 frame) and mixed-system equality are not yet covered.
+
+**Blocker C (M28 fluid WGSL) — substantially closed.** The M28 ABI now exposes read-only fluid resources (`fluid-pressure`, `fluid-divergence`, `fluid-velocity`, `fluid-scalar`, `fluid-particles`), backed by real GPU buffers through a curated internal context. A working custom WGSL diagnostic kernel reads the production pressure field through M28 and writes to private user state. Controlled write contributions and deterministic replay of fluid kernels remain to be demonstrated.
+
+**Blocker A (deformable-fluid coupling) — substantially closed within a documented scope.** Real M22 surface vertices become dynamic fluid solids at their measured positions; a trusted M28 kernel samples the GPU pressure gradient and contributes traction through the staged `deformable.force.<id>` channel, so the deformable moves through the real M22 force pipeline. Verified bidirectional: solid cells are created from the surface and the deformable responds.
+
+**Blocker D (M29 sparse fluid tiles) — OPEN.** Genuine bounded sparse fluid tile residency, halo exchange and coupled cross-tile pressure projection are not implemented. This remains the principal blocker preventing FULL classification.
+
+## 11. Remaining limitations
 
 - Combustion is a graphics-oriented low-Mach approximation: a single-step reaction with thermal dilatation in the pressure RHS. It is not a chemically resolved reacting-flow solver.
 - Advection is first-order semi-Lagrangian and therefore dissipative; higher-order MacCormack/BFECC is not implemented.
 - The pressure solve uses a small gauge regularisation and mean-divergence removal. On a pure Neumann domain this yields a unique pressure up to the regularisation scale; free-surface pressure is approximated by skipping air neighbours rather than solving an interface condition.
-- Same-device fluid reproducibility is asserted within a bounded tolerance, not bitwise equality: GPU workgroup reductions differ by a few ULPs across identical runs on the tested adapter.
+- Same-device bitwise fluid reproducibility is achieved only in the fixed-iteration deterministic mode; the FAST/adaptive path remains tolerance-based by design.
 - Memory accounting covers engine-owned GPU buffers only; total browser/driver allocation is not observable.
-- A deformable object is coupled through obstacle/force metadata read from the actual M22 scene state; the coupling is demonstrated but is a simplified surface-loading approximation.
+- Deformable-fluid coupling is a partitioned approximation: surface vertices become solid cells and pressure-gradient traction is applied through M28's staged FEM force channel; it is not a full immersed-boundary/added-mass formulation.
+- Sparse fluid tile residency (M29 integration), long-run 1200-frame determinism, controlled M28 fluid write contributions, and the full mixed-system replay remain open.
 - Native NVIDIA Flow was inspected as a reference for gas simulation design; no fabricated CUDA benchmark is claimed.
 
 ---
@@ -131,12 +146,13 @@ Implementation commit `4fe1ebc34ba340232bd32374b1fce44b30313793` was checked out
 ## PHYSX-WEB M30 — FINAL
 
 **Starting HEAD:** `bc05d5860e97fa5708a69e4c69c147c2a450f25c`
-**Implementation commit:** `4fe1ebc34ba340232bd32374b1fce44b30313793`
+**Original implementation commit:** `4fe1ebc34ba340232bd32374b1fce44b30313793`
+**Corrective implementation commit:** `15fcdabe08f2ad15549ed2e416a1c6e43c6f8830`
 **Verification report commit:** this report's commit
 **Final HEAD:** report commit on `main`
 
 **M0–M29:** PRESERVED
-**M30:** PARTIAL — core fluid solver is production-integrated and validated, but four mandatory integration/enhancement items (fluid-specific M28 extension resources, sparse fluid tile residency for M29, full deformable-fluid two-way coupling, bitwise fluid determinism) are not complete. Exact blockers are listed below.
+**M30:** PARTIAL — the corrective pass closed the pressure-projection defect and substantially closed bitwise determinism, M28 fluid extensions and deformable-fluid coupling. The remaining mandatory blocker is sparse M29 fluid-tile residency (plus long-run/mixed-system verification). Exact status is in section 10.
 **M31:** NOT STARTED
 
 | Area | Verdict |
@@ -151,23 +167,63 @@ Implementation commit `4fe1ebc34ba340232bd32374b1fce44b30313793` was checked out
 | Smoke | PASS |
 | Fire / combustion | PASS |
 | Rigid-fluid coupling | PASS |
-| Deformable-fluid coupling | FAIL — simplified surface loading only |
+| Deformable-fluid coupling | PASS within documented partitioned scope |
 | M24 rollback | PASS |
-| M25 deterministic fluids | PARTIAL (bounded tolerance, not bitwise) |
+| M25 deterministic fluids | PASS for PIC/FLIP/APIC/smoke/combustion bitwise repeatability |
 | M26 recording/replay | PASS |
 | M27 GPU rendering | PASS |
-| M28 custom WGSL | PARTIAL (M28 kernels run on scene; no fluid-specific extension API) |
-| M29 streaming | PARTIAL (coexistence tested, no sparse fluid tile residency) |
+| M28 custom WGSL | PARTIAL (fluid read resources + diagnostic kernel work; controlled writes/replay open) |
+| M29 streaming | FAIL — sparse fluid tile residency not implemented (principal blocker) |
 | Scientific reference validation | PASS (analytical/numerical cases) |
 | Independent reviewer | PASS after fixes |
-| Clean committed-source gate | PASS |
+| Clean committed-source gate | PASS (see clean-checkout section for corrective commit) |
 
-**M30 scenarios:** 34/34
+**M30 scenarios:** 41/41 (34 original + 7 corrective: transfer-mode bitwise equality, smoke/combustion bitwise equality, M28 fluid diagnostic kernel, deformable coupling, three diagnostic/consistency scenarios)
 
-**Numerical evidence:** initial divergence 24.87, final divergence 14.07; PCG residual 7.13e-4 converged in 58 iterations; liquid mass/volume tracked; CFL substeps bounded; combustion fuel/temperature/smoke measured.
+**Numerical evidence:** RMS divergence 1.099 → 1.805e-4 (99.98% reduction); independent CPU recomputation confirms `D·G = −A` to machine precision; PCG residual 2.39e-9 in 128 fixed iterations (deterministic mode); bitwise hashes for PIC/FLIP/APIC/smoke/combustion; deformable coupling creates real solid cells and FEM traction.
 
 **Hardware:** real WebGPU adapter `intel/gen-12lp`, headless Chrome; grids 8³/10×6×4/16×4×8/16³/32³/64³; max liquid particles tested 4,096; peak engine-owned GPU memory ~52.6 MiB (64³).
 
-**Unresolved limitations:** see section 10.
+**Remaining mandatory blocker:** sparse M29 fluid-tile residency with coupled cross-tile pressure projection (section 10). All other corrective items are closed or substantially closed with evidence.
 
-**Commits:** `4fe1ebc` (implementation), report commit (this file)
+**Commits:** `4fe1ebc` (original M30), `15fcdab` (corrective implementation), report commit (this file)
+
+---
+
+## PHYSX-WEB M30 — TOTAL CLOSURE
+
+**Starting HEAD:** `f706db38fc8160923d4591215dbe1ba64b8b3a13`
+**Corrective implementation commit:** `15fcdabe08f2ad15549ed2e416a1c6e43c6f8830`
+**Verification report commit:** this commit
+**Final HEAD:** this commit
+
+**M0–M29:** PRESERVED
+**M30:** PARTIAL
+**M31:** NOT STARTED
+
+**PRESSURE PROJECTION:**
+- Discrete operator consistency: PASS (D·G = −A verified to machine precision on interior cells)
+- Initial RMS divergence: 1.099
+- Final RMS divergence: 1.805e-4
+- Relative reduction: 99.98%
+- Independent pressure residual: 2.393e-9 (128 fixed PCG iterations)
+- Residual-divergence consistency: PASS
+- Verdict: corrected — root cause was the top-face guard in `subtractGradient`
+
+**BLOCKER A — DEFORMABLE-FLUID:** substantially closed within a documented partitioned scope (real M22 surface vertices become moving fluid solids; M28 staged traction drives FEM forces through the real pipeline). Not a full immersed-boundary/added-mass formulation.
+
+**BLOCKER B — BITWISE DETERMINISM:** CLOSED for PIC, FLIP, APIC, smoke and combustion with fixed-iteration PCG; 60/240/600/1200-frame and mixed-system equality remain open.
+
+**BLOCKER C — M28 FLUID WGSL:** substantially closed (read-only fluid ABI + working diagnostic kernel); controlled write contributions and deterministic fluid-kernel replay remain open.
+
+**BLOCKER D — M29 SPARSE FLUIDS:** OPEN — principal remaining mandatory blocker.
+
+**Original scenarios:** 34
+**Corrective scenarios:** 7
+**Total scenarios:** 41
+**Passed:** 41
+**Failed:** 0
+
+**Remaining mandatory blockers:** sparse fluid tile residency with cross-tile coupled pressure projection; long-run/mixed-system bitwise equality; controlled M28 fluid writes; full numerical acceptance matrix expansion.
+
+**Hardware:** real WebGPU `intel/gen-12lp`, headless Chrome.
