@@ -222,3 +222,12 @@ This confirms the committed source, not merely the working tree, reproduces the 
 | Fluid-specific read-only WGSL resources | FIXED | M28 ABI extended with fluid resources; diagnostic kernel exercised in M30 gate |
 | Controlled fluid write contributions | OPEN BLOCKER | Read-only fluid resources only; no staged fluid-force channel |
 | Cross-vendor bitwise identity | INTENTIONAL SAFEGUARD | Same-device Tier A only; explicitly not claimed cross-vendor |
+
+## Clean-checkout verification (Operation BLACKLIST commit 5421787)
+
+Isolated detached worktree `D:\TEMP\opencode\blacklist-clean-5421787`, serving committed source:
+- `m28_headless.mjs`: `M28_USER_WGSL_PHYSICS_PASS`, 37/37, exit 0
+- `m29_headless.mjs`: `M29_STREAMING_WORLDS_PASS`, 50/50, exit 0
+- `m30_headless.mjs`: `M30_NAVIER_STOKES_FLUIDS_PASS`, 46/46, exit 0
+
+All three gates pass individually from the clean committed checkout. Sequential batch execution stalled between gates due to browser-process/port contention between gate drivers (an operational harness issue, not a source defect); running each gate with process cleanup between them succeeded.
