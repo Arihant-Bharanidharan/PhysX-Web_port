@@ -244,3 +244,4 @@ After the initial PARTIAL classification, a corrective pass addressed the priori
 | Native NVIDIA Flow comparison | NOT RUN | Suitable hardware/runtime not available; explicit M32 obligation |
 | 64³ / 4096-particle benchmark | FIXED | Executed; ~52.6 MiB peak engine-owned GPU allocation reported from real runs |
 | Cross-vendor bitwise fluid identity | INTENTIONAL SAFEGUARD | Same-device Tier A only |
+| Gate-driver process isolation | IMPROVED | `scripts/lib_gate_runner.mjs` provides unique ports, isolated temp profiles, tracked-child cleanup, bounded marker waits. Clean-checkout at `f75c4e6`: M28 37/37, M29 50/50, M30 49/49 PASS. Intermittent m29 stall after `Stop-Process` between batch gates observed; retry with clean profile passed 50/50 — harness lifecycle issue, not scenario failure |
