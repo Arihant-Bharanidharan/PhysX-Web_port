@@ -1,4 +1,4 @@
-// M28 — User-Defined WGSL Physics Kernels.
+// M28 â€” User-Defined WGSL Physics Kernels.
 //
 // This module is the *only* place where third-party WGSL is compiled and
 // dispatched. It is deliberately a capability-based extension layer: user
@@ -25,7 +25,7 @@ export const M28_PHASES = Object.freeze([
 ]);
 
 // Public, versioned ABI descriptions. Offsets below are f32/u32 WORD indices
-// inside the documented WGSL structs — they are part of the published kernel
+// inside the documented WGSL structs â€” they are part of the published kernel
 // contract. Private backend byte offsets are never exposed to kernel authors.
 export const M28_ABI_VERSION = M28_ENGINE_VERSION;
 export const M28_ABI = Object.freeze({
@@ -98,6 +98,12 @@ const RESOURCE_DEFS = Object.freeze({
   "contacts": { access: "read", capacity: "contacts", stride: 40, type: "uniform-array" },
   "user-params": { access: "read", capacity: "params", stride: 4, type: "f32-array" },
   "user-state": { access: "read-write", capacity: "state", stride: 4, type: "f32-array" },
+  // M30 fluid views (all strictly read-only; no direct grid/pressure writes).
+  "fluid-pressure": { access: "read", capacity: "fluid-cells", stride: 4, type: "f32-array" },
+  "fluid-divergence": { access: "read", capacity: "fluid-cells", stride: 4, type: "f32-array" },
+  "fluid-velocity": { access: "read", capacity: "fluid-u", stride: 4, type: "f32-array" },
+  "fluid-scalar": { access: "read", capacity: "fluid-cells", stride: 16, type: "vec4-array" },
+  "fluid-particles": { access: "read", capacity: "fluid-particles", stride: 16, type: "vec4-array" },
 });
 
 const CHANNEL_RESOURCE = Object.freeze({
@@ -239,6 +245,9 @@ function m28ValidateBindings(source, resources) {
       "rigid-torques": "m28RigidTorques", "particles": "m28Particles",
       "particle-forces": "m28ParticleForces", "deformable-vertices": "m28Vertices",
       "deformable-forces": "m28VertexForces", "contacts": "m28Contacts",
+      "fluid-pressure": "m28FluidPressure", "fluid-divergence": "m28FluidDivergence",
+      "fluid-velocity": "m28FluidVelocity", "fluid-scalar": "m28FluidScalar",
+      "fluid-particles": "m28FluidParticles",
       "user-params": "m28Params", "user-state": "m28State",
     }[name];
     if (known.has(name) || !nameVar) continue;
@@ -445,6 +454,9 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
         "rigid-torques": "m28RigidTorques", "particles": "m28Particles",
         "particle-forces": "m28ParticleForces", "deformable-vertices": "m28Vertices",
         "deformable-forces": "m28VertexForces", "contacts": "m28Contacts",
+      "fluid-pressure": "m28FluidPressure", "fluid-divergence": "m28FluidDivergence",
+      "fluid-velocity": "m28FluidVelocity", "fluid-scalar": "m28FluidScalar",
+      "fluid-particles": "m28FluidParticles",
         "user-params": "m28Params", "user-state": "m28State",
       }[r.name]);
       if (!m28IsIdentifier(as)) throw m28Fail("resource permission", `invalid 'as' identifier for ${r.name}`);
@@ -620,6 +632,7 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
     if (name === "particles") return caps.particles ?? 0;
     if (name === "vertices") return caps.vertices ?? 0;
     if (name === "contacts") return caps.contacts ?? 0;
+    if (name === "fluid-cells" || name === "fluid-u" || name === "fluid-particles") return caps[name] ?? 0;
     if (name === "params") return caps.params ?? 0;
     if (name === "state") return caps.state ?? 0;
     return 0;
@@ -665,6 +678,12 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
     if (resource.name === "particles") return buffers.particles ?? null;
     if (resource.name === "deformable-vertices") return (buffers.deformables ?? []).find((d) => d.id === resource.target)?.vertexBuffer ?? null;
     if (resource.name === "contacts") return buffers.contacts ?? null;
+    const fluidMap = {
+      "fluid-pressure": "pressure", "fluid-divergence": "divergence",
+      "fluid-velocity": "velocity", "fluid-scalar": "scalar",
+      "fluid-particles": "particles",
+    };
+    if (fluidMap[resource.name]) return buffers.fluid?.[fluidMap[resource.name]] ?? null;
     return null;
   }
 
@@ -1076,7 +1095,7 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
         const k = kernels.get(item?.id);
         if (!k) throw m28Fail("checkpoint", `kernel ${item?.id} from snapshot is not registered`);
         if (k.version !== item.version || k.digest !== item.digest) {
-          throw m28Fail("checkpoint", `kernel ${item.id} identity/version/digest mismatch — incompatible checkpoint rejected`);
+          throw m28Fail("checkpoint", `kernel ${item.id} identity/version/digest mismatch â€” incompatible checkpoint rejected`);
         }
         // A checkpoint must never enable a non-conforming kernel in a
         // deterministic scene: restore must honour the same policy as enable().

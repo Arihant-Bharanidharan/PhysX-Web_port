@@ -417,6 +417,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   rhs[c]=-(g.rho/g.dt)*d; // A = -Laplacian, so A p = -(rho/dt) div u*
 }`,
 
+  // Divergence relative to the prescribed source s (mean divergence for a
+  // Neumann domain plus thermal dilatation). This is the quantity the pressure
+  // projection is actually required to remove.
+  divRelative: `${GRID_DECL}
+@group(0) @binding(0) var<uniform> g: M30Grid;
+@group(0) @binding(1) var<storage, read> div: array<f32>;
+@group(0) @binding(2) var<storage, read> dil: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i=gid.x; let j=gid.y; let k=gid.z;
+  if (i>=g.nx || j>=g.ny || k>=g.nz) { return; }
+  let c=cellIndex(i,j,k,g.nx,g.ny);
+  out[c]=div[c]-g.reserved-dil[c]*g.dilation;
+}`,
+
   // ---- Jacobi / PCG stencil ------------------------------------------------
   poissonApply: `${GRID_DECL}
 @group(0) @binding(0) var<uniform> g: M30Grid;
@@ -539,20 +555,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i=gid.x; let j=gid.y; let k=gid.z;
-  if (i>g.nx || j>=g.ny || k>=g.nz) { return; }
-  if (i<g.nx && i>0u) {
+  // Each face component has its own extent: u (nx+1,ny,nz), v (nx,ny+1,nz),
+  // w (nx,ny,nz+1). A single over-restrictive guard used to skip the top v/w
+  // boundary layers, leaving substantial divergence there.
+  if (i>g.nx || j>g.ny || k>g.nz) { return; }
+  if (i<g.nx && i>0u && j<g.ny && k<g.nz) {
     let pl=p[cellIndex(i-1u,j,k,g.nx,g.ny)];
     let pr=p[cellIndex(i,j,k,g.nx,g.ny)];
     u[uIndex(i,j,k,g.nx,g.ny)] = u[uIndex(i,j,k,g.nx,g.ny)] - (g.dt/(g.rho*g.dx))*(pr-pl);
   }
-  if (j<g.ny && j>0u) {
-    let pl=p[cellIndex(i,j-1u,k,g.nx,g.ny)];
-    let pr=p[cellIndex(i,j,k,g.nx,g.ny)];
+  if (j<g.ny+1u && j>0u && i<g.nx && k<g.nz) {
+    let jm=min(j-1u,g.ny-1u);
+    let pl=p[cellIndex(i,jm,k,g.nx,g.ny)];
+    let pr=p[cellIndex(i,min(j,g.ny-1u),k,g.nx,g.ny)];
     v[vIndex(i,j,k,g.nx,g.ny)] = v[vIndex(i,j,k,g.nx,g.ny)] - (g.dt/(g.rho*g.dx))*(pr-pl);
   }
-  if (k<g.nz && k>0u) {
-    let pl=p[cellIndex(i,j,k-1u,g.nx,g.ny)];
-    let pr=p[cellIndex(i,j,k,g.nx,g.ny)];
+  if (k<g.nz+1u && k>0u && i<g.nx && j<g.ny) {
+    let km=min(k-1u,g.nz-1u);
+    let pl=p[cellIndex(i,j,km,g.nx,g.ny)];
+    let pr=p[cellIndex(i,j,min(k,g.nz-1u),g.nx,g.ny)];
     w[wIndex(i,j,k,g.nx,g.ny)] = w[wIndex(i,j,k,g.nx,g.ny)] - (g.dt/(g.rho*g.dx))*(pr-pl);
   }
 }`,
@@ -707,7 +728,7 @@ export function m30CreateFluidWorld(device, backend, options = {}) {
     u: f32Arr(nU), v: f32Arr(nV), w: f32Arr(nW),
     uTmp: f32Arr(nU), vTmp: f32Arr(nV), wTmp: f32Arr(nW),
     uOld: f32Arr(nU), vOld: f32Arr(nV), wOld: f32Arr(nW),
-    p: f32Arr(nCells), pTmp: f32Arr(nCells), div: f32Arr(nCells), rhs: f32Arr(nCells),
+    p: f32Arr(nCells), pTmp: f32Arr(nCells), div: f32Arr(nCells), divRel: f32Arr(nCells), rhs: f32Arr(nCells),
     r: f32Arr(nCells), z: f32Arr(nCells), pcgP: f32Arr(nCells), ap: f32Arr(nCells),
     diag: f32Arr(nCells), dil: f32Arr(nCells),
     flags: f32Arr(nCells), // stored as u32 words via DataView
@@ -766,6 +787,8 @@ export function m30CreateFluidWorld(device, backend, options = {}) {
   const emitters = [];
   const obstacles = [];
   const couplings = [];
+  const deformableCouplings = [];
+  const dynamicSolidCells = new Map(); // cellIndex -> velocity [vx,vy,vz]
   let pendingBodyForces = [];
   let particleCount = 0;
   let paused = false;
@@ -793,7 +816,88 @@ export function m30CreateFluidWorld(device, backend, options = {}) {
     pendingBodyForces = [];
     return out;
   }
+  // Two-way deformable coupling. Deformable-to-fluid: the real M22 surface
+  // vertices become moving solid cells with their measured velocities.
+  // Fluid-to-deformable: a trusted M28 kernel samples the GPU pressure field
+  // and contributes traction through the M28 staged deformable-force channel.
+  function coupleDeformable(handle, options = {}) {
+    if (!handle || !Number.isInteger(handle.id)) throw m30Fail("coupling", "deformable handle required");
+    const id = handle.id;
+    const c = { id, handle: { id }, radius: options.radius ?? cellSize * 2,
+      scale: options.scale ?? 1, registered: false };
+    deformableCouplings.push(c);
+    return { id: deformableCouplings.length, deformableId: id };
+  }
+  async function registerDeformableFluidKernel() {
+    if (!deformableCouplings.length || !backend || typeof backend.registerPhysicsKernel !== "function") return;
+    for (const c of deformableCouplings) {
+      if (c.registered) continue;
+      const target = c.id;
+      await backend.registerPhysicsKernel({
+        id: `fluidDeformableForce${target}`, version: 1, entryPoint: "m28Main",
+        phases: ["force-contributions"],
+        resources: [
+          { name: "deformable-vertices", target },
+          { name: "fluid-pressure" },
+          { name: "deformable-forces", target },
+          { name: "user-params" },
+        ],
+        outputs: [{ channel: `deformable.force.${target}`, target }],
+        workgroupSize: [64], dispatch: "capacity", paramCount: 8, stateBytes: 64,
+        source: `@compute @workgroup_size(64)
+fn m28Main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= m28Global.count) { return; }
+  let v = m28Vertices[i];
+  if (v.invMass <= 0.0) { return; }
+  let vp = vec3<f32>(v.posX, v.posY, v.posZ);
+  let cs = m28Params[0];
+  let nx = u32(m28Params[1]); let ny = u32(m28Params[2]); let nz = u32(m28Params[3]);
+  let ci = vec3<u32>(clamp(vec3<i32>(floor(vp / cs)), vec3<i32>(0), vec3<i32>(i32(nx)-1, i32(ny)-1, i32(nz)-1)));
+  let c = ci.x + nx * (ci.y + ny * ci.z);
+  let p = m28FluidPressure[c];
+  let xp = min(ci.x+1u,nx-1u); let xm = max(ci.x,1u)-1u;
+  let yp = min(ci.y+1u,ny-1u); let ym = max(ci.y,1u)-1u;
+  let zp = min(ci.z+1u,nz-1u); let zm = max(ci.z,1u)-1u;
+  let gx = (m28FluidPressure[xp+nx*(ci.y+ny*ci.z)] - m28FluidPressure[xm+nx*(ci.y+ny*ci.z)])/(2.0*cs);
+  let gy = (m28FluidPressure[ci.x+nx*(yp+ny*ci.z)] - m28FluidPressure[ci.x+nx*(ym+ny*ci.z)])/(2.0*cs);
+  let gz = (m28FluidPressure[ci.x+nx*(ci.y+ny*zp)] - m28FluidPressure[ci.x+nx*(ci.y+ny*zm)])/(2.0*cs);
+  let k = m28Params[4];
+  m28VertexForces[i] = vec4<f32>(-gx*k, -gy*k, -gz*k, p);
+}`,
+      });
+      c.registered = true;
+    }
+  }
+
   async function syncCouplings() {
+    if (deformableCouplings.length) {
+      await registerDeformableFluidKernel();
+      if (backend && typeof backend.registerPhysicsKernel === "function") {
+        for (const c of deformableCouplings) {
+          await backend.updatePhysicsKernelParams?.(`fluidDeformableForce${c.id}`,
+            [cellSize, nx, ny, nz, c.scale, 0, 0, 0]);
+        }
+      }
+      if (backend && typeof backend.getState === "function") {
+        const st = await backend.getState();
+        const defs = st.deformables ?? [];
+        for (const c of deformableCouplings) {
+          const d = defs.find((x) => x.id === c.id);
+          if (!d) continue;
+          // Mark fluid cells occupied by surface vertices as solids with the
+          // real measured vertex velocity (deformable -> fluid).
+          dynamicSolidCells.clear();
+          for (const vtx of d.vertices) {
+            const i = Math.max(0, Math.min(nx - 1, Math.floor(vtx.pos[0] / cellSize)));
+            const j = Math.max(0, Math.min(ny - 1, Math.floor(vtx.pos[1] / cellSize)));
+            const k = Math.max(0, Math.min(nz - 1, Math.floor(vtx.pos[2] / cellSize)));
+            dynamicSolidCells.set(i + nx * (j + ny * k), vtx.vel ?? [0, 0, 0]);
+          }
+        }
+        writeFlags();
+      }
+    }
     if (!couplings.length || !backend || typeof backend.getState !== "function") return;
     const st = await backend.getState();
     const ids = backend.getBodyIdentities ? backend.getBodyIdentities() : [];
@@ -818,7 +922,7 @@ export function m30CreateFluidWorld(device, backend, options = {}) {
 
   function reset() {
     const zeros = (b) => device.queue.writeBuffer(b, 0, new Uint8Array(b.size));
-    for (const k of ["u","v","w","uTmp","vTmp","wTmp","uOld","vOld","wOld","p","pTmp","div","rhs",
+    for (const k of ["u","v","w","uTmp","vTmp","wTmp","uOld","vOld","wOld","p","pTmp","div","divRel","rhs",
       "r","z","pcgP","ap","diag","dil","flags","scalar","scalarTmp","gvel","gvelOld","gmass",
       "pos","pvel","affine","pCells","pWeights","counts","slot","partial","scalars"]) zeros(B[k]);
     particleCount = 0; frame = 0;
@@ -924,13 +1028,14 @@ export function m30CreateFluidWorld(device, backend, options = {}) {
       dispatch1(dotE, [B.gridData, B.r, B.r, B.partial], nCells);
       const rr = await readReduction();
       residual = Math.sqrt(Math.max(0, rr));
-      if (residual <= tolerance) { converged = true; iterations = it + 1; break; }
+      if (!options.deterministic && residual <= tolerance) { converged = true; iterations = it + 1; break; }
       dispatch1(dotE, [B.gridData, B.r, B.z, B.partial], nCells);
       const rzNew = await readReduction();
       device.queue.writeBuffer(dotBuf, 0, new Float32Array([rzNew / Math.max(rz, 1e-30), 0, 0, 0]));
       dispatch1(updP, [B.gridData, B.z, B.pcgP, dotBuf], nCells);
       rz = rzNew;
     }
+    if (options.deterministic) converged = residual <= tolerance;
     return { iterations, converged, residual, initialResidual, solver: "pcg" };
     } finally { dotBuf.destroy(); }
   }
@@ -1014,6 +1119,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         words[x + nx * (y + ny * z)] = 1;
       }
     }
+    for (const idx of dynamicSolidCells.keys()) if (idx >= 0 && idx < nCells) words[idx] = 1;
     device.queue.writeBuffer(B.flags, 0, words);
     // Jacobi preconditioner diagonal is analytically n/dx^2 (6 for interior
     // fluid cells); computing it here avoids a GPU round-trip at solve time.
@@ -1142,13 +1248,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   rhs[c]=-(g.rho/g.dt)*(div[c]-g.reserved)+g.rho*g.dilation*dil[c];
 }`, ["u", "r", "rw", "r", "r"]);
     dispatch(fixE, [B.gridData, B.div, B.rhs, B.dil, B.flags], [nx, ny, nz]);
-    const divBefore = Math.sqrt(Math.max(0, await measure("div-before", B.div, B.div)));
+    // Divergence diagnostics are computed from the authoritative GPU field via
+    // direct readback and a fixed-order CPU reduction. The PCG reductions stay
+    // on-GPU; these diagnostics must not depend on workgroup reduction order.
+    const rms = (a) => { let s = 0; for (let i = 0; i < nCells; i++) s += a[i] * a[i]; return Math.sqrt(s / nCells); };
+    const divBefore = rms(divRaw);
     const solve = await doPoisson(dt);
     dispatch(gradE, [B.gridData, B.p, B.u, B.v, B.w], [nx + 1, ny + 1, nz + 1]);
     dispatch(divE, [B.gridData, B.u, B.v, B.w, B.flags, B.div, B.rhs], [nx, ny, nz]);
-    const divAfter = Math.sqrt(Math.max(0, await measure("div-after", B.div, B.div)));
+    const divPost = await readBuffer(B.div);
+    const divAfter = rms(divPost);
+    let maxDiv = 0, maxIdx = 0;
+    for (let i = 0; i < nCells; i++) if (Math.abs(divPost[i]) > maxDiv) { maxDiv = Math.abs(divPost[i]); maxIdx = i; }
     solve.initialDivergence = divBefore;
     solve.finalDivergence = divAfter;
+    solve.maxDivergence = maxDiv;
+    solve.meanDivergence = meanDiv;
+    solve.divDebug = { divBefore, divAfter, maxDiv, maxIdx, mean: meanDiv };
 
     if (type === "liquid" && particleCount > 0) {
       // reconstruct cell velocity from projected faces for G2P
@@ -1202,6 +1318,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       relativeResidual: solve.residual / Math.max(1e-12, solve.initialResidual ?? solve.residual),
       iterations: solve.iterations,
       converged: solve.converged,
+      meanDivergence: solve.meanDivergence ?? 0,
+      divDebug: solve.divDebug ?? null,
+      maxDivergence: solve.maxDivergence ?? 0,
       cflEstimate: cflDt,
       substeps: sub,
       particleCount,
@@ -1232,9 +1351,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     __m30Fluid: true,
     type, solver: options.solver ?? "pcg", transfer: options.transfer ?? "APIC",
     resolution: [nx, ny, nz], cellSize, density, viscosity,
+    cellCount: nCells, faceCountU: nU, maxParticles,
+    /** Curated internal resources for the M28 engine. Never exposed publicly. */
+    kernelResources() {
+      return { pressure: B.p, divergence: B.div, velocity: B.u,
+        scalar: B.scalar, particles: B.pos };
+    },
     get frame() { return frame; },
     get particleCount() { return particleCount; },
-    addEmitter, addObstacle, addBodyCoupling, consumeBodyForces, seedParticles, reset, step, getField,
+    addEmitter, addObstacle, addBodyCoupling, coupleDeformable, consumeBodyForces, seedParticles, reset, step, getField,
     async getFlags() {
       const s = device.createBuffer({ size: B.flags.size, usage: usage.COPY_DST | usage.MAP_READ });
       const e = device.createCommandEncoder();

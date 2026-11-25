@@ -8853,6 +8853,9 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
           particles: m21 ? cfg.particleCapacity : 0,
           vertices: reg.deformables.reduce((m, d) => Math.max(m, d.vertexCount), 1),
           contacts: cfg.maxContacts,
+          "fluid-cells": fluidDomains[0]?.cellCount ?? 0,
+          "fluid-u": fluidDomains[0]?.faceCountU ?? 0,
+          "fluid-particles": fluidDomains[0]?.maxParticles ?? 0,
         },
         counts: {
           rigid: liveBodies(),
@@ -8863,6 +8866,7 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
           particles: m21 ? m21.particleStateBuffer : null,
           contacts: m24Contacts,
           deformables,
+          fluid: fluidDomains[0]?.kernelResources?.() ?? null,
         },
       };
     };
@@ -10762,7 +10766,10 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       /** M30: create a GPU fluid domain owned by this scene. */
       createFluidDomain(options = {}) {
         assertAlive();
-        const domain = m30CreateFluidWorld(device, scene, options);
+        // Strict scenes require the deterministic fluid schedule (fixed PCG
+        // iterations, no early exit) — never a silent FAST fallback.
+        const domain = m30CreateFluidWorld(device, scene,
+          { deterministic: profile.mode === "deterministic", ...options });
         fluidDomains.push(domain);
         try { activeM26Recorder?.recordFluidEvent?.({ type: "m30:fluid", action: "create", frame, id: options.id ?? "domain" }); } catch { /* best effort */ }
         return domain;
