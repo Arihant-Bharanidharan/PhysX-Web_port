@@ -215,7 +215,7 @@ This confirms the committed source, not merely the working tree, reproduces the 
 | Limitation | Classification | Evidence |
 |---|---|---|
 | Arbitrary WGSL termination cannot be guaranteed | INTENTIONAL SAFEGUARD | Trust model states capability-based, non-sandboxed; no termination claim |
-| Naga/Tint parser integration for full WGSL validation | PLATFORM CONSTRAINT | No Naga/Tint/WASM tooling or package manager in repo/build environment; evaluated and absent |
+| Naga/Tint parser integration for full WGSL validation | DEPENDENCY BLOCKER | No Naga/Tint/WASM tooling in repo; network is reachable (`git ls-remote` verified), so acquisition is possible but adding/building a pinned Rust/WASM parser is a separate dependency task |
 | RESTRICTED_BOUNDED_WGSL uses structural static-bound validation, not a full parser | IMPROVED | `m28ValidateBounded` rejects unbounded while/loop, dynamic bounds, discard; 37/37 gate includes adversarial cases |
 | FAST-only shaders in deterministic mode | FIXED | Structural classification; manifest flag never trusted |
 | DETERMINISTIC_WGSL with fast-only policy | FIXED | `normalizeManifest` explicit rejection; scenario added |

@@ -133,7 +133,7 @@ After the initial PARTIAL classification, a corrective pass addressed the priori
 ## 11. Remaining limitations
 
 - Combustion is a graphics-oriented low-Mach approximation: a single-step reaction with thermal dilatation in the pressure RHS. It is not a chemically resolved reacting-flow solver.
-- Advection is first-order semi-Lagrangian and therefore dissipative; higher-order MacCormack/BFECC is not implemented.
+- Advection defaults to first-order semi-Lagrangian; an optional bounded MacCormack correction is available for dense scalar transport. BFECC and conservative flux transport are not implemented.
 - The pressure solve uses a small gauge regularisation and mean-divergence removal. On a pure Neumann domain this yields a unique pressure up to the regularisation scale; free-surface pressure is approximated by skipping air neighbours rather than solving an interface condition.
 - Same-device bitwise fluid reproducibility is achieved only in the fixed-iteration deterministic mode; the FAST/adaptive path remains tolerance-based by design.
 - Memory accounting covers engine-owned GPU buffers only; total browser/driver allocation is not observable.
@@ -232,12 +232,12 @@ After the initial PARTIAL classification, a corrective pass addressed the priori
 
 | Limitation | Classification | Evidence |
 |---|---|---|
-| General chemistry (TChem/Tines/Cantera) | PLATFORM CONSTRAINT | No upstream chemistry source, package manager, or Python/Cantera runtime present; evaluated and unavailable. Graphics low-Mach profile retained |
-| Full WGSL parser (Naga/Tint) | PLATFORM CONSTRAINT | No Naga/Tint/WASM tooling present; M28 structural validator used with explicit scope |
+| General chemistry (TChem/Tines/Ccantera) | DEPENDENCY BLOCKER | `git ls-remote https://github.com/Cantera/cantera.git HEAD` succeeded (4e2d5c5b...), so the source is reachable; however no local checkout/build, no Python Cantera runtime, and no browser-compatible chemistry build is present. Integrating a pinned, licensed native/WASM chemistry backend into the SDK is a separate, substantial dependency task. Graphics low-Mach profile retained |
+| Full WGSL parser (Naga/Tint) | DEPENDENCY BLOCKER | No Naga/Tint/WASM tooling present in repo; network is available (`git ls-remote` works), so acquisition is possible but adding and building a pinned Rust/WASM parser is a separate dependency task. M28 structural validator used with explicit scope |
 | Quadratic sparse nearest lookup | FIXED | Replaced with tile-table O(1) lookup + 8-cell trilinear interpolation in `m30_sparse_fluid.js` |
 | Sparse tile pool / cross-tile PCG | FIXED | Bounded pool, tile table, cross-tile neighbour indices, one PCG system |
 | Dense/sparse numerical equivalence | NOT TESTED | Sparse seam validation currently checks topology and finiteness, not a manufactured divergent-field comparison |
-| Higher-order advection (MacCormack/BFECC) | OPEN BLOCKER | First-order semi-Lagrangian only |
+| Higher-order advection (MacCormack/BFECC) | IMPROVED | Bounded MacCormack correction kernel implemented for dense scalar transport; 49/49 gate exercises the path. BFECC and conservative flux transport remain OPEN |
 | Free-surface pressure (level-set/fractional) | IMPROVED | Air-neighbour skipping + gauge regularisation; not a full interface-pressure solve |
 | Deterministic adaptive PCG | IMPROVED | Fixed-iteration deterministic mode; adaptive mode remains tolerance-based |
 | Immersed-boundary added-mass coupling | IMPROVED | Partitioned surface-vertex solids + M28 traction; added-mass stability not established |

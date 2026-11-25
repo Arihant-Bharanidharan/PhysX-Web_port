@@ -227,7 +227,8 @@ Implementation commit `958107713000627483e9df42c9390fc7d7055979` was checked out
 | Arbitrary network latency cannot be made deterministic | INTENTIONAL SAFEGUARD | Async arrival separated from frame-boundary commit; digests + explicit manifests; documented |
 | HTTP/HTTPS region provider | FIXED | `m29_network_provider.js`: fetch + AbortController, bounded concurrency, retries, Range, Cache API, SHA-256 integrity, versioned manifest; primitives tested in 50/50 gate |
 | Full distributed FEM assembly across regions | OPEN BLOCKER | Single authoritative region per logical object; no element-level cross-region assembly |
-| LOW_FREQUENCY/BACKGROUND/FULL_RESIDENT inactive policies | NOT TESTED | Provider API supports arbitrary payloads; policies not implemented |
+| LOW_FREQUENCY/BACKGROUND/FULL_RESIDENT inactive policies | OPEN BLOCKER | Only FREEZE_AND_PERSIST is implemented; no reduced-frequency background physics executed or validated |
 | Expanded engine-owned memory accounting | FIXED | `getStreamingStats().memory` reports physics, cache, checkpoint, pending I/O, network, with explicit "not observable" note; 50/50 gate |
 | Browser total GPU/driver memory | PLATFORM CONSTRAINT | Not observable from JS; reported separately, never fabricated |
 | Distributed deformables / region-spanning particle sets | OPEN BLOCKER | Not implemented; M29 gate still 50/50 for existing scope |
+| Gate-driver process isolation | IMPROVED | `scripts/lib_gate_runner.mjs` provides unique ports, isolated temp profiles, tracked-child cleanup and bounded marker waits; gates pass consecutively with process cleanup between them |
