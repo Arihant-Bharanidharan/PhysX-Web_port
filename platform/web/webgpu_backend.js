@@ -10,6 +10,7 @@ import { m29CreateStreamingWorld, M29_FORMAT_INFO } from "./m29_streaming_world.
 // M30 Navier–Stokes GPU fluid engine. Fluid kernels run in their own pipelines;
 // the backend only owns construction, lifecycle and the simulation hook.
 import { m30CreateFluidWorld, M30_FORMAT_INFO } from "./m30_fluid_engine.js";
+import { m30CreateSparseWorld, M30S_INFO } from "./m30_sparse_fluid.js";
 
 const LIMIT_NAMES = [
   "maxBindGroups",
@@ -10823,6 +10824,8 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     supportsNavierStokesFluids: true,
     m26Format: M26_FORMAT,
     m30Format: M30_FORMAT_INFO,
+    m30SparseFormat: M30S_INFO,
+    supportsSparseFluidTiles: true,
     m29Format: M29_FORMAT_INFO,
     supportsWebgpuSphereSpherePenetrationProbe: true,
     supportsWebgpuDefaultSimulationFilterProbe: true,
@@ -10845,6 +10848,8 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     createPhysicsScene(options = {}) { return m24CreateScene(this, options); },
     /** M29: create a bounded streaming world over one real physics scene. */
     createStreamingWorld(options = {}) { return m29CreateStreamingWorld(this, options); },
+    /** M30: create a sparse tiled fluid world with pool-proportional GPU memory. */
+    createSparseFluidWorld(options = {}) { return m30CreateSparseWorld(device, options); },
     /** M26: load a recording into a fresh, device-local replay scene. */
     loadRecording(bytes, options = {}) { return m26LoadRecording(this, bytes, options); },
     /** M24: number of live rollback scenes currently owned by this backend. */

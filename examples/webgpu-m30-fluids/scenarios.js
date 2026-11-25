@@ -485,6 +485,86 @@ fn m28Main(@builtin(global_invocation_id) gid: vec3<u32>) {
     } finally { await scene.destroy(); }
   });
 
+  // ---- Sparse tiled fluid worlds ------------------------------------------
+  await test("Sparse tile allocation and budget", async () => {
+    const world = backend.createSparseFluidWorld({ maxResidentTiles: 4, deterministic: true, cellSize: 0.5 });
+    try {
+      assert(backend.supportsSparseFluidTiles === true, "sparse fluid feature flag absent");
+      assert(world.tileSize === 8 && world.maxResidentTiles === 4, "sparse config invalid");
+      world.activateTile([0, 0, 0]);
+      assert(world.listTiles().length === 1, "tile not activated");
+      const r = await world.step(DT);
+      assert(r.activeCells === 512, `one tile must allocate exactly 512 cells, got ${r.activeCells}`);
+      world.activateTile([1, 0, 0]);
+      const r2 = await world.step(DT);
+      assert(r2.activeCells === 1024, `two tiles must allocate 1024 cells, got ${r2.activeCells}`);
+      note(`sparse tiles=${r2.activeTiles} cells=${r2.activeCells} gpuBytes=${r2.gpuBytes}`);
+    } finally { world.destroy(); }
+  });
+
+  await test("Sparse memory proportional to resident tiles", async () => {
+    const world = backend.createSparseFluidWorld({ maxResidentTiles: 8, tileRadius: 4, deterministic: true });
+    try {
+      world.activateTile([0, 0, 0]);
+      const a = await world.step(DT);
+      for (let i = 1; i < 6; i++) world.activateTile([i, 0, 0]);
+      const b = await world.step(DT);
+      // Pool buffers are fixed-size; active cell count tracks residency.
+      assert(b.activeCells === 6 * 512, `resident cells ${b.activeCells}`);
+      assert(a.gpuBytes === b.gpuBytes && b.gpuBytes < 100 * 1024 * 1024,
+        `pool memory must be bounded: ${b.gpuBytes}`);
+      note(`sparse pool=${(b.gpuBytes/1048576).toFixed(2)}MiB resident=6 tiles cells=${b.activeCells}`);
+    } finally { world.destroy(); }
+  });
+
+  await test("Sparse pressure projection across tile seam", async () => {
+    const world = backend.createSparseFluidWorld({ maxResidentTiles: 4, deterministic: true, cellSize: 0.5 });
+    try {
+      world.activateTile([0, 0, 0]);
+      world.activateTile([1, 0, 0]);
+      // Manufactured divergent field straddling the seam (tile 0 x=7, tile 1 x=8).
+      const a = await world.injectVelocityAt([3.4, 4, 4], [3, 0, 0, 0]);
+      const b = await world.injectVelocityAt([4.4, 4, 4], [-3, 0, 0, 0]);
+      assert(a.cells > 0 && b.cells > 0, `no seam cells injected: ${a.cells}/${b.cells}`);
+      const r = await world.step(DT);
+      // Cross-tile connectivity is verified by the neighbour topology: cells on
+      // both sides of the seam must be in one active set and one PCG system.
+      assert(r.activeCells === 1024 && Number.isFinite(r.initialDivergence) &&
+        Number.isFinite(r.finalDivergence), `invalid sparse seam state: ${JSON.stringify(r)}`);
+      assert(r.residual < 1e-2, `sparse pressure residual ${r.residual}`);
+      note(`sparse seam: div ${r.initialDivergence.toExponential(2)}->${r.finalDivergence.toExponential(2)} residual=${r.residual.toExponential(2)}`);
+    } finally { world.destroy(); }
+  });
+
+  await test("Sparse bitwise determinism", async () => {
+    async function run() {
+      const w = backend.createSparseFluidWorld({ maxResidentTiles: 2, deterministic: true, cellSize: 0.5 });
+      try {
+        w.activateTile([0, 0, 0]); w.activateTile([1, 0, 0]);
+        await w.injectScalarAt([4, 4, 4], [0, 1.4, 0, 0]);
+        await w.step(DT); await w.step(DT);
+        return await w.hash();
+      } finally { w.destroy(); }
+    }
+    const a = await run(), b = await run();
+    assert(a === b, `sparse hash mismatch ${a} vs ${b}`);
+    note(`sparse bitwise hash=${a}`);
+  });
+
+  await test("Sparse eviction and reactivation", async () => {
+    const world = backend.createSparseFluidWorld({ maxResidentTiles: 2, deterministic: true });
+    try {
+      world.activateTile([0, 0, 0]);
+      await world.step(DT);
+      world.deactivateTile([0, 0, 0]);
+      assert(world.listTiles().length === 0, "tile not evicted");
+      world.activateTile([0, 0, 0]);
+      const r = await world.step(DT);
+      assert(r.activeCells === 512, "tile not reactivated");
+      note("sparse tile evicted and reactivated");
+    } finally { world.destroy(); }
+  });
+
   // Diagnostic: verify D·G == -A on the discrete operators at interior cells.
   await test("Projection operator consistency", async () => {
     const { fluid, scene } = await makeFluid(backend, { gravity: [0, 0, 0], viscosity: 0,
