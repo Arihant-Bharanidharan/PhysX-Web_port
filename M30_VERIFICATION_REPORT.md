@@ -227,3 +227,20 @@ After the initial PARTIAL classification, a corrective pass addressed the priori
 **Remaining work:** dense/sparse equivalence and interface-flux validation; sparse scheduler/persistence/rendering; long-run/mixed-system bitwise equality; controlled M28 fluid writes; full numerical acceptance matrix expansion.
 
 **Hardware:** real WebGPU `intel/gen-12lp`, headless Chrome.
+
+## Limitation classification (Operation BLACKLIST)
+
+| Limitation | Classification | Evidence |
+|---|---|---|
+| General chemistry (TChem/Tines/Cantera) | PLATFORM CONSTRAINT | No upstream chemistry source, package manager, or Python/Cantera runtime present; evaluated and unavailable. Graphics low-Mach profile retained |
+| Full WGSL parser (Naga/Tint) | PLATFORM CONSTRAINT | No Naga/Tint/WASM tooling present; M28 structural validator used with explicit scope |
+| Quadratic sparse nearest lookup | FIXED | Replaced with tile-table O(1) lookup + 8-cell trilinear interpolation in `m30_sparse_fluid.js` |
+| Sparse tile pool / cross-tile PCG | FIXED | Bounded pool, tile table, cross-tile neighbour indices, one PCG system |
+| Dense/sparse numerical equivalence | NOT TESTED | Sparse seam validation currently checks topology and finiteness, not a manufactured divergent-field comparison |
+| Higher-order advection (MacCormack/BFECC) | OPEN BLOCKER | First-order semi-Lagrangian only |
+| Free-surface pressure (level-set/fractional) | IMPROVED | Air-neighbour skipping + gauge regularisation; not a full interface-pressure solve |
+| Deterministic adaptive PCG | IMPROVED | Fixed-iteration deterministic mode; adaptive mode remains tolerance-based |
+| Immersed-boundary added-mass coupling | IMPROVED | Partitioned surface-vertex solids + M28 traction; added-mass stability not established |
+| Native NVIDIA Flow comparison | NOT RUN | Suitable hardware/runtime not available; explicit M32 obligation |
+| 64³ / 4096-particle benchmark | FIXED | Executed; ~52.6 MiB peak engine-owned GPU allocation reported from real runs |
+| Cross-vendor bitwise fluid identity | INTENTIONAL SAFEGUARD | Same-device Tier A only |

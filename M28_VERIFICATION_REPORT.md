@@ -209,3 +209,16 @@ This confirms the committed source, not merely the working tree, reproduces the 
 
 **Implementation commit:** `a61249e25f2e82dc3b3f3465f8c590ddacbe95db` (8 files, 3199 insertions, 11 deletions)
 **Report commit:** this report is committed as a separate follow-up commit by explicit path.
+
+## Limitation classification (Operation BLACKLIST)
+
+| Limitation | Classification | Evidence |
+|---|---|---|
+| Arbitrary WGSL termination cannot be guaranteed | INTENTIONAL SAFEGUARD | Trust model states capability-based, non-sandboxed; no termination claim |
+| Naga/Tint parser integration for full WGSL validation | PLATFORM CONSTRAINT | No Naga/Tint/WASM tooling or package manager in repo/build environment; evaluated and absent |
+| RESTRICTED_BOUNDED_WGSL uses structural static-bound validation, not a full parser | IMPROVED | `m28ValidateBounded` rejects unbounded while/loop, dynamic bounds, discard; 37/37 gate includes adversarial cases |
+| FAST-only shaders in deterministic mode | FIXED | Structural classification; manifest flag never trusted |
+| DETERMINISTIC_WGSL with fast-only policy | FIXED | `normalizeManifest` explicit rejection; scenario added |
+| Fluid-specific read-only WGSL resources | FIXED | M28 ABI extended with fluid resources; diagnostic kernel exercised in M30 gate |
+| Controlled fluid write contributions | OPEN BLOCKER | Read-only fluid resources only; no staged fluid-force channel |
+| Cross-vendor bitwise identity | INTENTIONAL SAFEGUARD | Same-device Tier A only; explicitly not claimed cross-vendor |
