@@ -224,6 +224,38 @@ function m28DetectFeatures(source) {
   for (const [re, label] of blocked) if (re.test(source)) throw m28Fail("unsupported feature", `${label} are not permitted in M28 kernels`);
 }
 
+/**
+ * Structural bounded-execution validator for RESTRICTED_BOUNDED_WGSL.
+ * This is NOT a full WGSL parser: it validates a conservative syntactic subset
+ * whose loops have statically visible bounds and whose control flow is simple.
+ * Established compilers (Naga/Tint) are not available in this repository/build
+ * environment; their absence is recorded as a platform constraint, not hidden
+ * by claiming a general termination guarantee. Only bounded algorithmic work
+ * for this subset is asserted.
+ */
+function m28ValidateBounded(source, limits = {}) {
+  const maxLoopBound = Number.isInteger(limits.maxBoundedLoop) ? limits.maxBoundedLoop : 4096;
+  const issues = [];
+  // Unbounded while/loop constructs are rejected in the restricted subset.
+  if (/\bwhile\s*\(/.test(source)) issues.push("while loops are not in the restricted subset");
+  if (/\bloop\s*\{/.test(source)) issues.push("loop constructs are not in the restricted subset");
+  // For loops must have a literal/const upper bound (no runtime dispatch sizes).
+  const forRe = /\bfor\s*\([^)]*?;\s*[^;]*?<\s*([0-9]+)[a-z0-9_]*u?\s*;/g;
+  let m;
+  const allFor = (source.match(/\bfor\s*\(/g) ?? []).length;
+  let bounded = 0;
+  while ((m = forRe.exec(source)) !== null) {
+    bounded++;
+    const n = Number(m[1]);
+    if (!Number.isFinite(n) || n > maxLoopBound) issues.push(`loop bound ${n} exceeds ${maxLoopBound}`);
+  }
+  if (bounded !== allFor) issues.push(`${allFor - bounded} for-loop(s) lack a static literal bound`);
+  if (/\bdiscard\b/.test(source)) issues.push("discard is not supported");
+  if (/\bbreak\s+if\b/.test(source)) issues.push("break-if is not in the restricted subset");
+  if (issues.length) throw m28Fail("bounded execution", issues.join("; "));
+  return { loops: bounded, maxLoopBound };
+}
+
 function m28ValidateBindings(source, resources) {
   const declared = new Set([0]);
   for (const r of resources) declared.add(r.binding);
@@ -514,6 +546,13 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
       // engine-owned uniform region and can be updated for recording.
     }
     m28DetectFeatures(source);
+    if (incoming.executionProfile === "RESTRICTED_BOUNDED_WGSL") {
+      incoming.__boundedCheck = m28ValidateBounded(source, cfgLimits);
+    }
+    if (incoming.executionProfile === "DETERMINISTIC_WGSL" &&
+        incoming.determinismPolicy === "fast-only") {
+      throw m28Fail("deterministic mode", "DETERMINISTIC_WGSL cannot declare a fast-only policy");
+    }
     m28ValidateBindings(source, normalized);
     // Identity must cover the whole capability manifest, not just source text:
     // two kernels sharing source but declaring different phases/outputs/policy
@@ -537,7 +576,10 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
       paramNames: Array.isArray(incoming.paramNames) ? incoming.paramNames.slice(0, paramCount) : null,
       config: incoming.config && typeof incoming.config === "object" ? { ...incoming.config } : {},
       claimDeterministic: incoming.deterministic === true,
+      boundedCheck: incoming.__boundedCheck ?? null,
       determinismPolicy: incoming.determinismPolicy === "fast-only" ? "fast-only" : "deterministic-compatible",
+      executionProfile: ["TRUSTED_NATIVE_WGSL", "RESTRICTED_BOUNDED_WGSL", "DETERMINISTIC_WGSL"]
+        .includes(incoming.executionProfile) ? incoming.executionProfile : "TRUSTED_NATIVE_WGSL",
       description: typeof incoming.description === "string" ? incoming.description : "",
     };
   }

@@ -161,26 +161,50 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
   if(yp>=0){ v[c]=v[c]-k*(p[u32(yp)]-p[c]); }
   if(zp>=0){ w[c]=w[c]-k*(p[u32(zp)]-p[c]); }
 }`,
-  // Semi-Lagrangian scalar/velocity advection by nearest resident cell.
+  // O(1) semi-Lagrangian advection: tile-table lookup plus 8-cell trilinear
+  // interpolation. No O(activeCells^2) nearest scan.
   advect: `${GRID}
 @group(0) @binding(0) var<uniform> g:G;
-@group(0) @binding(1) var<storage,read> cells:array<vec4<f32>>; // global cell centers + slot
+@group(0) @binding(1) var<storage,read> cells:array<vec4<f32>>;
 @group(0) @binding(2) var<storage,read> src:array<vec4<f32>>;
 @group(0) @binding(3) var<storage,read_write> dst:array<vec4<f32>>;
-fn nearest(q:vec3<f32>)->u32{
-  var best=0u; var bd=1e30;
-  for(var i=0u;i<g.active;i++){
-    let d=distance(cells[i].xyz,q);
-    if(d<bd){bd=d;best=i;}
+@group(0) @binding(4) var<storage,read> tileTable:array<i32>;
+fn tileSlot(tx:i32,ty:i32,tz:i32)->i32{
+  let R=i32(g.radius);
+  let a=tx+R; let b=ty+R; let c=tz+R;
+  let n=2*R+1;
+  if(a<0||b<0||c<0||a>=n||b>=n||c>=n){return -1;}
+  return tileTable[u32(a+n*(b+n*c))];
+}
+fn globalCell(gx:i32,gy:i32,gz:i32)->i32{
+  let tx=floor(gx/${TS}i); let ty=floor(gy/${TS}i); let tz=floor(gz/${TS}i);
+  let slot=tileSlot(tx,ty,tz);
+  if(slot<0){return -1;}
+  let lx=clamp(gx-tx*${TS}i,0,${TS-1});
+  let ly=clamp(gy-ty*${TS}i,0,${TS-1});
+  let lz=clamp(gz-tz*${TS}i,0,${TS-1});
+  return slot*${TS3}+lx+${TS}*(ly+${TS}*lz);
+}
+fn sample(q:vec3<f32>)->vec4<f32>{
+  let gx=q.x/g.dx-0.5; let gy=q.y/g.dx-0.5; let gz=q.z/g.dx-0.5;
+  let ix=i32(floor(gx)); let iy=i32(floor(gy)); let iz=i32(floor(gz));
+  let tx=clamp(gx-f32(ix),0.0,1.0); let ty=clamp(gy-f32(iy),0.0,1.0); let tz=clamp(gz-f32(iz),0.0,1.0);
+  var acc=vec4<f32>(0.0); var wsum=0.0;
+  for(var d=0u;d<8u;d++){
+    let ox=i32((d>>0u)&1u); let oy=i32((d>>1u)&1u); let oz=i32((d>>2u)&1u);
+    let idx=globalCell(ix+ox,iy+oy,iz+oz);
+    if(idx<0){continue;}
+    let w=select(1.0-tx,tx,ox==1)*select(1.0-ty,ty,oy==1)*select(1.0-tz,tz,oz==1);
+    acc=acc+w*src[u32(idx)]; wsum=wsum+w;
   }
-  return best;
+  if(wsum<=1e-8){return vec4<f32>(0.0);}
+  return acc/wsum;
 }
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>){
   let c=gid.x; if(c>=g.active){return;}
   let vel=src[c].xyz;
-  let q=cells[c].xyz-vel*g.dt;
-  dst[c]=src[nearest(q)];
+  dst[c]=sample(cells[c].xyz-vel*g.dt);
 }`,
   // External gravity + buoyancy applied to cell-centred velocity.
   forces: `${GRID}
@@ -246,8 +270,8 @@ export function m30CreateSparseWorld(device, options = {}) {
   gf[4] = dx; gf[6] = density; gf[7] = viscosity;
   gf[8] = gravity[0]; gf[9] = gravity[1]; gf[10] = gravity[2];
   gf[11] = 0.6; gf[12] = 0; gf[13] = 0.1; gf[14] = 2; gf[15] = 3;
-  gf[16] = 0.5; gf[17] = 0.05; gf[20] = 1;
-  gu[23] = tableSize;
+  gf[16] = 0.5; gf[17] = 0.05; gf[18] = radius; gf[20] = 1;
+  gu[19] = tableSize;
 
   const cache = new Map();
   function pipeline(name, code, bindings) {
@@ -345,7 +369,7 @@ export function m30CreateSparseWorld(device, options = {}) {
     rebuildTopology();
     gf[5] = dt;
     device.queue.writeBuffer(B.grid, 0, gd);
-    const adv = pipeline("advect", WGSL.advect, ["u", "r", "rw"]);
+    const adv = pipeline("advect", WGSL.advect, ["u", "r", "r", "rw", "r"]);
     const frc = pipeline("forces", WGSL.forces, ["u", "r", "rw"]);
     const divE = pipeline("divergence", WGSL.divergence, ["u", "r", "r", "r", "r", "rw", "rw"]);
     const app = pipeline("poissonApply", WGSL.poissonApply, ["u", "r", "r", "rw", "rw"]);
@@ -362,7 +386,7 @@ export function m30CreateSparseWorld(device, options = {}) {
       return s;
     };
 
-    dispatch(adv, [B.grid, B.cells, B.vel, B.velTmp], activeCells);
+    dispatch(adv, [B.grid, B.cells, B.vel, B.velTmp, B.tileTable], activeCells);
     {
       const e = device.createCommandEncoder();
       e.copyBufferToBuffer(B.velTmp, 0, B.vel, 0, B.vel.size);

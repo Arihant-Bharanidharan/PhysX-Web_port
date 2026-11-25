@@ -161,6 +161,7 @@ fn m28Main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---- scene / state helpers --------------------------------------------------
+function makeSceneOpts(overrides = {}) { return { ...BASE, ...overrides }; }
 async function makeScene(backend, overrides = {}) {
   return backend.createPhysicsScene({ ...BASE, ...overrides });
 }
@@ -887,6 +888,45 @@ fn m28Main(@builtin(global_invocation_id) gid: vec3<u32>) {
       assert(s.particles[0].pos[0] > 1e-4, "particle subsystem unaffected");
       assert(s.deformables[0].vertices[0].pos[1] > 3 + 1e-4, "deformable subsystem unaffected");
       note(`subsystems: bodyY=${s.bodies[0].posY.toFixed(4)} particleX=${s.particles[0].pos[0].toExponential(2)} vertexY=${s.deformables[0].vertices[0].pos[1].toFixed(4)}`);
+    } finally { await scene.destroy(); }
+  });
+
+  // A1 — bounded execution profiles.
+  await test("Bounded WGSL execution profile", async () => {
+    const scene = await backend.createPhysicsScene(makeSceneOpts());
+    try {
+      const good = rigidGravity("boundedOk");
+      good.executionProfile = "RESTRICTED_BOUNDED_WGSL";
+      good.source = `@compute @workgroup_size(64)
+fn m28Main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= m28Global.count) { return; }
+  var acc = 0.0;
+  for (var k = 0u; k < 4u; k = k + 1u) { acc = acc + 1.0; }
+  m28RigidForces[i] = vec4<f32>(0.0, -acc, 0.0, 0.0);
+}`;
+      const r = await scene.registerPhysicsKernel(good);
+      assert(r.digest, "bounded kernel rejected");
+      const bad = rigidGravity("boundedBad");
+      bad.executionProfile = "RESTRICTED_BOUNDED_WGSL";
+      bad.source = `@compute @workgroup_size(64)
+fn m28Main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  var i = 0u;
+  while (i < m28Global.count) { i = i + 1u; }
+}`;
+      await rejectsAsync(() => scene.registerPhysicsKernel(bad), "unbounded while", /bounded execution|while/i);
+      const dyn = rigidGravity("boundedDynamic");
+      dyn.executionProfile = "RESTRICTED_BOUNDED_WGSL";
+      dyn.source = `@compute @workgroup_size(64)
+fn m28Main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  for (var k = 0u; k < m28Global.count; k = k + 1u) { }
+}`;
+      await rejectsAsync(() => scene.registerPhysicsKernel(dyn), "dynamic loop bound", /static literal bound/i);
+      const det = rigidGravity("detProfile");
+      det.executionProfile = "DETERMINISTIC_WGSL";
+      det.determinismPolicy = "fast-only";
+      await rejectsAsync(() => scene.registerPhysicsKernel(det), "deterministic profile with fast-only", /fast-only|deterministic/i);
+      note(`bounded profiles: accepted=1 rejected=3`);
     } finally { await scene.destroy(); }
   });
 }

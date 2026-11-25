@@ -815,5 +815,37 @@ fn m28Main(@builtin(global_invocation_id) gid: vec3<u32>) {
       note(`hash changed on residency and origin: ${h1} -> ${h2}`);
     } finally { await world.destroy(); }
   });
+
+  // B2/B5 — network provider primitives and expanded memory accounting.
+  await test("Network provider manifest and integrity", async () => {
+    const mp = await import("../../platform/web/m29_network_provider.js?m29_net=1");
+    const manifest = { format: "physx-web-m29-http-region-v1", version: 1,
+      regions: { "0,0,0": { bytes: 4, digest: "sha256:test" } } };
+    const parsed = mp.m29ParseManifest(JSON.stringify(manifest));
+    assert(parsed.regions["0,0,0"].bytes === 4, "manifest parse failed");
+    let rejected = false;
+    try { mp.m29ParseManifest('{"format":"bad"}'); } catch { rejected = true; }
+    assert(rejected, "invalid manifest accepted");
+    const digest = await mp.m29ContentDigest(new Uint8Array([1, 2, 3, 4]).buffer);
+    assert(digest.startsWith("sha256:") || digest.startsWith("fnv1a:"), `invalid digest ${digest}`);
+    const provider = mp.m29CreateNetworkProvider({ id: "net", baseUrl: "/none", retries: 0 });
+    assert(provider.kind === "network" && provider.stats.bytesDownloaded === 0, "invalid provider state");
+    note(`network primitives: manifest ok digest=${digest.slice(0, 16)}`);
+  });
+
+  await test("Expanded engine-owned memory accounting", async () => {
+    const { world } = await memoryWorld(backend, [["0,0,0", [body(1, 0, 1, 0)]]]);
+    try {
+      center(world, [0, 0, 0]); await world.updateStreaming();
+      const s = world.getStreamingStats();
+      const m = s.memory;
+      assert(m && typeof m === "object", "memory accounting block missing");
+      assert(Number.isFinite(m.enginePhysicsBytes) && Number.isFinite(m.regionCacheBytes) &&
+        Number.isFinite(m.totalEngineOwnedBytes), `invalid memory numbers: ${JSON.stringify(m)}`);
+      assert(m.totalEngineOwnedBytes === m.enginePhysicsBytes + m.regionCacheBytes, "accounting mismatch");
+      assert(m.note.includes("not observable"), "browser/driver total falsely claimed");
+      note(`memory: physics=${(m.enginePhysicsBytes/1024).toFixed(1)}KiB cache=${(m.regionCacheBytes/1024).toFixed(1)}KiB`);
+    } finally { await world.destroy(); }
+  });
 }
 const M29_MAGIC_OFFSET = 0;

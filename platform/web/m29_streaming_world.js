@@ -1012,6 +1012,21 @@ export function m29CreateStreamingWorld(backend, options = {}) {
             evict: timing.evict.length, migrate: timing.migrate.length, step: timing.step.length },
         },
         providers: [...providers.values()].map((p) => p.stats ?? { id: p.id }),
+        // Expanded engine-owned accounting (B5). Every value here is measured
+        // from actual allocations; browser/driver totals are NOT claimed.
+        memory: {
+          enginePhysicsBytes: gpuBytes,
+          regionCacheBytes: res.cachedBytes,
+          checkpointBytes: [...regions.values()].reduce((s, r) => s + (r.payload?.byteLength ?? 0), 0),
+          pendingIoBytes: [...regions.values()].filter((r) => r.state === "LOADING")
+            .reduce((s, r) => s + (r.cachedBytes ?? 0), 0),
+          networkBytes: [...providers.values()].reduce((s, p) => s + (p.stats?.bytesDownloaded ?? 0), 0),
+          totalEngineOwnedBytes: gpuBytes + res.cachedBytes,
+          browserMemoryApi: typeof performance?.memory?.usedJSHeapSize === "number"
+            ? { usedJSHeapSize: performance.memory.usedJSHeapSize, source: "performance.memory" }
+            : null,
+          note: "Engine-owned estimate only; total browser/driver memory is not observable",
+        },
       };
     },
 
