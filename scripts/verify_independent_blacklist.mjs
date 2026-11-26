@@ -303,44 +303,74 @@ check("E8 M27 scenario asserts zero forward readbacks/copies",
 info("E9 M26 canonical hash excludes fluid", "normalizeHash() carries total/rigid/constraint/scene/particle/fem only; fluid.hash() asserted separately in the mixed harness");
 info("E10 real checkpoint/replay/render gates are documented-only", "no WebGPU device available in the Lane D worktree");
 
-// ===== SECTION F: Lane A process-isolation adversarial checks (static) ========
-console.log("\n--- F. Lane A process-isolation adversarial review (static) ---");
+// ===== SECTION F: Gate-isolation supervisor adversarial checks (static) =======
+console.log("\n--- F. Gate-isolation supervisor adversarial review (static) ---");
 const GI = "scripts/verify_gate_isolation.mjs";
 const LR = "scripts/lib_gate_runner2.mjs";
+const SUP = "scripts/lib_gate_supervisor.mjs";
+
+// The unified supervisor deliberately replaced fixed ports/profiles and a
+// natural-exit-only runner with OS-assigned ports, mkdtemp temp profiles, an
+// owned PID tree, a bounded wall-clock deadline with forced tree cleanup, and
+// an explicit real-WebGPU adapter check.  These checks assert the STRONGER
+// invariants; no gate assertion is relaxed (PASS still needs exit code 0 plus
+// the gate's own terminal pass marker, with no forced kill or spawn error).
 check("F1 isolation order is strictly M28 -> M29 -> M30",
-  has(GI, 'const order = ["M28", "M29", "M30"]'));
+  hasAll(GI, ['const SEQUENCE = ["M28", "M29", "M30"]', "for (const name of SEQUENCE)"]));
 check("F2 non-overlap proved from recorded start/end timestamps",
-  has(GI, "if (i > 0 && r.startedAt < results[i - 1].endedAt) contiguous = false") &&
-  has(GI, "each gate used a freshly removed profile"));
-check("F3 each gate removes its profile dir before launch",
-  has(LR, "fs.rmSync(profileDir, { recursive: true, force: true })") &&
-  has(LR, "profileWasClean"));
-check("F4 three distinct fixed chrome profiles declared",
-  hasAll(LR, ["build/m28-chrome-profile", "build/m29-chrome-profile", "build/m30-chrome-profile"]));
-check("F5 three distinct fixed ports declared (8096/8097/8099)",
-  hasAll(LR, ["port: 8096", "port: 8097", "port: 8099"]));
-check("F6 natural exit only: awaits child close, no force-kill",
-  has(LR, 'child.once("close", (code, signal) => resolve({ code, signal, stdout, stderr }))') &&
-  has(LR, "No force-kill timer, no process-group kill"));
-check("F7 no force-kill primitive invoked in runner",
-  hasNone(LR, ["process.kill", "kill(-", "detached: true"]) &&
-  has(LR, "No SIGKILL / taskkill of any process is performed here"));
-check("F8 pass asserted from terminal marker + zero exit code only",
-  has(LR, "const passed = result.code === 0 && markerFound") &&
-  hasAll(GI, ["ISOLATION_MARKER:", "GATE_ISOLATION_PASS", "GATE_ISOLATION_FAIL"]));
-check("F9 gate-isolation still has no PASS marker in ROADMAP (INCOMPLETE)",
+  hasAll(GI, ["function intervalsOverlap", "a.startedAt < b.endedAt && b.startedAt < a.endedAt",
+    "results[i].startedAt < results[i - 1].endedAt", "function resourcesDisjoint"]));
+check("F3 every gate gets a unique OS-temp profile and removes only its own",
+  hasAll(LR, ["createProfileDir(name.toLowerCase())", "env.PHYSX_GATE_PROFILE = profileDir"]) &&
+  hasAll(SUP, ["export function createProfileDir", "fs.mkdtempSync",
+    "export function isOwnedProfile", "export function removeOwnedProfile",
+    "refused: not an execution-owned temp profile"]));
+check("F4 ports are OS-assigned via listen(0), never fixed/bound-raced",
+  hasAll(SUP, ["export function allocatePort", 'server.listen(0, "127.0.0.1"',
+    "export function parsePortOverride", "server.close"]) &&
+  hasAll(LR, ["const port = await allocatePort();", "env.PHYSX_GATE_PORT = String(port)"]));
+check("F5 resource disjointness asserted in every phase (port/http/cdp/profile)",
+  hasAll(GI, ["function resourcesOf", "function resourcesDisjoint",
+    "disjointPorts", "disjointHttp", "disjointCdp", "disjointProfiles",
+    "global: all execution profiles unique"]));
+check("F6 bounded wall-clock deadline force-cleans ONLY the owned PID tree",
+  hasAll(LR, ["const deadlineMs = timeoutSeconds * 1000 + graceMs", "const deadlineTimer = setTimeout",
+    "timedOut = true", "forced = true", "detached: !IS_WIN",
+    "forceCleanupGate({ childPid: child.pid, pidFile, tag: name.toLowerCase(), profileDir })"]) &&
+  hasAll(SUP, ["export class OwnedProcessSet", "export async function forceCleanupGate",
+    'spawn("taskkill", ["/PID", String(pid), "/T", "/F"]', "const targets = group ? [-pid, pid] : [pid]",
+    "taskkill /PID <pid> /T /F"]));
+check("F7 HTTP/CDP are explicitly shut down and shell-neutral (PowerShell/WSL)",
+  hasAll(SUP, ["await cdp.close()",
+    "No shell builtins are used, so this works under PowerShell and WSL alike"]));
+check("F8 unrelated sentinel survival proves no name-based/global browser kill",
+  hasAll(GI, ["async function spawnSentinel", "sentinel spawned",
+    "sentinel pid never killed", "sentinel still alive",
+    "!r.cleanup.killedPids.includes(sentinelPid)", "!r.cleanup.recordedPids.includes(sentinelPid)"]));
+check("F9 PASS asserted from terminal marker + zero exit code only (no forced/spawn-error)",
+  has(LR, "const passed = code === 0 && markerFound && !forced && !spawnError") &&
+  hasAll(GI, ["terminalMarkerPresent(r)", "PHYSX_GATE_ISOLATION_PASS", "PHYSX_GATE_ISOLATION_FAIL",
+    "process.exitCode = pass ? 0 : 1"]));
+check("F10 intentional gate failure injects marker, is not PASS, then re-runs clean",
+  hasAll(SUP, ['process.env.PHYSX_GATE_INJECT_FAIL === "1"']) &&
+  hasAll(LR, ["opts.injectFailure", 'env.PHYSX_GATE_INJECT_FAIL = "1"']) &&
+  hasAll(GI, ["injectFailure: true", "emitted fail marker", "not counted as passed",
+    "passed after earlier injected failure"]));
+check("F11 WebGPU adapter identity checked; no software adapter claimed",
+  hasAll(SUP, ["export async function checkWebGpuAdapter", "navigator.gpu.requestAdapter()",
+    "no software adapter is used or claimed", "adapterInfo = await checkWebGpuAdapter(cdp.send)",
+    "--enable-unsafe-webgpu"]));
+check("F12 gate-isolation remains INCOMPLETE in ROADMAP (no terminal PASS yet)",
   has("ROADMAP.md", "Gate isolation remains INCOMPLETE with no terminal marker") &&
   has("ROADMAP.md", "D:/TEMP/gate-iso-final.log`, exit 1"));
-info("F10 adversarial: profiles and ports are FIXED constants, not randomized",
-  "isolation rests on per-run rmSync cleanup, not unique ports/profiles; a leaked child holding a port would not be detected by the runner");
-info("F11 adversarial: isolation proof performs no WebGPU adapter check",
-  "verify_gate_isolation.mjs and lib_gate_runner2.mjs never inspect adapter identity; intel/gen-12lp comes only from separate gate logs");
+info("F13 adversarial: offline audit never claims a browser PASS",
+  "the supervisor requires a real requestAdapter() result; no browser/WASM/GPU ran in this worktree");
 const SELF = "scripts/verify_independent_blacklist.mjs";
 const cpNeedle = "child" + "_process";
 const wsNeedle = "Web" + "Socket";
-check("F12 harness is pure static audit (no process/socket imports)",
+check("F14 harness is pure static audit (no process/socket imports)",
   hasNone(SELF, [cpNeedle, wsNeedle]));
-info("F13 gate-isolation terminal result is FAIL/exit-1 in documented evidence",
+info("F15 gate-isolation terminal result is FAIL/exit-1 in documented evidence",
   "no browser gate was run in this worktree; INCOMPLETE is carried forward, not upgraded to PASS");
 
 // ===== SECTION G: full regression matrix inventory + terminal markers =========
