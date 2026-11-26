@@ -129,7 +129,7 @@ Adapter: `intel/gen-12lp` (real WebGPU, `adapterFallback=false`). `--enable-unsa
 ## 10. Remaining limitations
 
 - Combustion is a graphics-oriented low-Mach approximation, not a chemically resolved reacting-flow solver.
-- Advection defaults to first-order semi-Lagrangian; the bounded MacCormack correction is available for dense scalar transport. BFECC and conservative flux transport are not implemented.
+- Advection defaults to first-order semi-Lagrangian; the bounded MacCormack correction is available for dense scalar transport. BFECC (`m30_fluid_engine.js:214`, active at `:1385`) and conservative flux transport (`:262`, active at `:1394`) are implemented and exercised in `final-numerics.log` (`bfecc: mode=bfecc`, `flux: residual=0.0000e+0 massDrift=9.9341e-9`); both are EXTENDED research capabilities, not part of the original M30 CORE acceptance, and neither is claimed as CORE-complete here.
 - The pressure solve uses a small gauge regularisation and mean-divergence removal; free-surface pressure is approximated by skipping air neighbours rather than solving an interface condition.
 - Same-device bitwise fluid reproducibility is achieved only in the fixed-iteration deterministic mode; the FAST/adaptive path remains tolerance-based by design.
 - Memory accounting covers engine-owned GPU buffers only; total browser/driver allocation is not observable.
@@ -145,7 +145,7 @@ Adapter: `intel/gen-12lp` (real WebGPU, `adapterFallback=false`). `--enable-unsa
 | Controlled staged force contributions | FIXED | §9: staged/validated/applied/cleared; staged-force WGSL repaired, assertion unchanged |
 | Quadratic sparse nearest lookup | FIXED | O(1) tile-table lookup + 8-cell trilinear interpolation |
 | Dense/sparse numerical equivalence | FIXED | mean-removed pressure centered-rms ratio 1.0004; 1024-cell fixture div ratio 1.000 |
-| Higher-order advection (MacCormack/BFECC/conservative flux) | IMPROVED | Bounded MacCormack exercised at 49/49 and in `M30_FLUID_NUMERICS_PASS`; BFECC and conservative flux transport remain OPEN BLOCKER |
+| Higher-order advection (MacCormack/BFECC/conservative flux) | IMPROVED | Bounded MacCormack exercised at 49/49 and in `M30_FLUID_NUMERICS_PASS`; BFECC (`:214`) and conservative flux transport (`:262`) are implemented and active (`final-numerics.log`) but remain EXTENDED, not CORE-complete |
 | Free-surface pressure (level-set/fractional) | IMPROVED | Air-neighbour skipping + gauge regularisation; not a full interface-pressure solve |
 | Deterministic adaptive PCG | IMPROVED | Fixed-iteration deterministic mode; adaptive mode remains tolerance-based |
 | Immersed-boundary added-mass coupling | IMPROVED | Partitioned surface-vertex solids + staged traction; added-mass stability not established |
