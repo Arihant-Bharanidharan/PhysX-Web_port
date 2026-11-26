@@ -1,12 +1,28 @@
-﻿// Shared clean-profile gate runner for isolation verification.
-// Launches each headless gate in its own freshly-cleaned Chrome profile,
-// waits for NATURAL exit (never force-kills Chrome), and returns a complete
-// record of stdout/stderr, timing, and terminal-marker status.
+﻿// Unified gate execution supervisor for isolation verification.
+//
+// Unlike the old natural-exit-only runner, this supervisor:
+//   * allocates a distinct OS-assigned port and a unique temp profile per gate;
+//   * passes them to the headless driver via PHYSX_GATE_PORT / PHYSX_GATE_PROFILE;
+//   * enforces a wall-clock deadline (timeoutSeconds + grace) with forced
+//     cleanup of ONLY the owned process tree;
+//   * keeps the natural-exit fast path so a gate that finishes is reaped
+//     normally without force-killing anything;
+//   * always emits a real terminal marker plus full failure diagnostics.
+// Gate PASS is still asserted from exit code 0 + the gate's own pass marker.
+// No gate assertion is ever relaxed here.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  allocatePort,
+  createProfileDir,
+  forceCleanupGate,
+  parsePortFromUrl,
+  DEFAULT_GRACE_MS,
+  IS_WIN,
+} from "./lib_gate_supervisor.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -14,96 +30,174 @@ export const GATES = Object.freeze({
   M28: Object.freeze({
     label: "M28 User-WGSL physics kernels",
     script: "scripts/m28_headless.mjs",
-    profile: "build/m28-chrome-profile",
     passMarker: "M28_USER_WGSL_PHYSICS_PASS",
-    port: 8096,
+    failMarker: "M28_USER_WGSL_PHYSICS_FAIL",
+    legacyPort: 8096, // kept only as a documented default; never used for allocation
   }),
   M29: Object.freeze({
     label: "M29 Streaming worlds",
     script: "scripts/m29_headless.mjs",
-    profile: "build/m29-chrome-profile",
     passMarker: "M29_STREAMING_WORLDS_PASS",
-    port: 8097,
+    failMarker: "M29_STREAMING_WORLDS_FAIL",
+    legacyPort: 8097,
   }),
   M30: Object.freeze({
     label: "M30 Navier-Stokes fluids",
     script: "scripts/m30_headless.mjs",
-    profile: "build/m30-chrome-profile",
     passMarker: "M30_NAVIER_STOKES_FLUIDS_PASS",
-    port: 8099,
+    failMarker: "M30_NAVIER_STOKES_FLUIDS_FAIL",
+    legacyPort: 8099,
   }),
 });
 
+function pickPortFromStdout(stdout, tag) {
+  const serverMatch = stdout.match(new RegExp(`\\[${tag}-headless\\] server: (http://127\\.0\\.0\\.1:\\d+)`));
+  const cdpMatch = stdout.match(new RegExp(`\\[${tag}-headless\\] cdp port: (\\d+)`));
+  return {
+    httpPort: serverMatch ? parsePortFromUrl(serverMatch[1]) : null,
+    cdpPort: cdpMatch ? Number(cdpMatch[1]) : null,
+  };
+}
+
+function tail(text, limit = 1200) {
+  const value = String(text ?? "");
+  return value.length > limit ? value.slice(-limit) : value;
+}
+
 /**
- * Run one gate from a clean profile and wait for its natural exit.
- * No SIGKILL / taskkill of any process is performed here: the headless driver
- * owns and reaps its own server + Chrome children, and we only await `close`.
+ * Run one gate with its own port, profile and owned process tree.
  *
  * @param {keyof typeof GATES} name
- * @param {{ timeoutSeconds?: number }} [opts]
- * @returns {Promise<{name:string,label:string,profile:string,port:number,
- *   code:number|null,signal:string|null,stdout:string,stderr:string,
- *   passed:boolean,markerFound:boolean,startedAt:number,endedAt:number,
- *   elapsedMs:number,profileWasClean:boolean}>}
+ * @param {{timeoutSeconds?:number, exampleDir?:string, injectFailure?:boolean,
+ *          graceMs?:number}} [opts]
  */
 export async function runGateIsolated(name, opts = {}) {
   const gate = GATES[name];
   if (!gate) throw new Error(`unknown gate: ${name}`);
   const timeoutSeconds = Math.max(1, Number(opts.timeoutSeconds ?? 1200));
-  const profileDir = path.join(repoRoot, gate.profile);
+  const graceMs = Math.max(1000, Number(opts.graceMs ?? DEFAULT_GRACE_MS));
+  const deadlineMs = timeoutSeconds * 1000 + graceMs;
 
-  // Clean profile: remove the fixed profile dir so the gate cannot inherit
-  // cached WebGPU state, service workers, or a stale DevToolsActivePort.
-  let profileWasClean = true;
-  try {
-    if (fs.existsSync(profileDir)) {
-      fs.rmSync(profileDir, { recursive: true, force: true });
-      profileWasClean = true;
-    }
-  } catch (error) {
-    profileWasClean = false;
-    process.stderr.write(`[runner2] WARNING: could not clean profile ${profileDir}: ${error.message}\n`);
-  }
-  fs.mkdirSync(path.dirname(profileDir), { recursive: true });
+  // Fresh, distinct resources for this single gate execution.
+  const port = await allocatePort();
+  const profileDir = createProfileDir(name.toLowerCase());
+  const pidFile = path.join(profileDir, "gate-owned-pids.json");
 
   const startedAt = Date.now();
-  process.stdout.write(`[runner2] ${name} launch: clean profile ${gate.profile} (removed=${profileWasClean}), port ${gate.port}, timeout ${timeoutSeconds}s\n`);
+  process.stdout.write(`[runner2] ${name} launch: port ${port}, profile ${profileDir}, timeout ${timeoutSeconds}s (+${graceMs}ms grace)\n`);
 
-  const result = await new Promise((resolve, reject) => {
-    // Headless gates read argv[2] as exampleDir and argv[3] as timeoutSeconds.
-    // An empty argv[2] selects each gate's default example directory; passing
-    // the timeout in argv[2] would resolve a non-existent page and hang.
-    const child = spawn(process.execPath, [path.join(repoRoot, gate.script), "", String(timeoutSeconds)], {
-      cwd: repoRoot,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (c) => { stdout += c.toString(); });
-    child.stderr.on("data", (c) => { stderr += c.toString(); });
-    child.once("error", reject);
-    // Await natural exit ONLY. No force-kill timer, no process-group kill.
-    child.once("close", (code, signal) => resolve({ code, signal, stdout, stderr }));
+  const env = { ...process.env };
+  env.PHYSX_GATE_PORT = String(port);
+  env.PHYSX_GATE_PROFILE = profileDir;
+  env.PHYSX_GATE_PIDFILE = pidFile;
+  if (opts.injectFailure) env.PHYSX_GATE_INJECT_FAIL = "1";
+  else delete env.PHYSX_GATE_INJECT_FAIL;
+
+  // argv[2] = exampleDir (empty selects the gate default), argv[3] = timeout.
+  const child = spawn(process.execPath, [
+    path.join(repoRoot, gate.script),
+    opts.exampleDir ?? "",
+    String(timeoutSeconds),
+  ], {
+    cwd: repoRoot,
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: IS_WIN,
+    detached: !IS_WIN, // own process group on POSIX; taskkill /T covers win32
   });
 
+  let stdout = "";
+  let stderr = "";
+  let settled = false;
+  let forced = false;
+  let timedOut = false;
+  let spawnError = null;
+  let code = null;
+  let signal = null;
+  let cleanup = null;
+  let resolveRun;
+  const finished = new Promise((resolve) => { resolveRun = resolve; });
+
+  const settle = () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(deadlineTimer);
+    resolveRun();
+  };
+
+  const onClose = (closeCode, closeSignal) => {
+    code = closeCode;
+    signal = closeSignal;
+    settle();
+  };
+  child.once("close", onClose);
+  child.once("error", (error) => {
+    spawnError = error;
+    stderr += `\n[runner2] spawn error: ${error?.stack ?? error}\n`;
+    settle();
+  });
+  child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
+  child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+
+  const deadlineTimer = setTimeout(() => {
+    if (settled) return;
+    timedOut = true;
+    forced = true;
+    process.stdout.write(`[runner2] ${name} wall-clock deadline ${deadlineMs}ms exceeded; force-cleaning owned tree\n`);
+    settle();
+  }, deadlineMs);
+  deadlineTimer.unref?.();
+
+  await finished;
+
+  // Natural exit or forced: always clean up recorded children and profile.
+  cleanup = await forceCleanupGate({ childPid: child.pid, pidFile, tag: name.toLowerCase(), profileDir });
   const endedAt = Date.now();
-  const markerFound = result.stdout.includes(gate.passMarker);
-  const passed = result.code === 0 && markerFound;
-  process.stdout.write(`[runner2] ${name} exited naturally: code=${result.code} signal=${result.signal ?? "none"} marker=${markerFound} elapsed=${((endedAt - startedAt) / 1000).toFixed(1)}s\n`);
+  const ports = pickPortFromStdout(stdout, name);
+  const markerFound = stdout.includes(gate.passMarker);
+  const failMarkerFound = stdout.includes(gate.failMarker);
+  const passed = code === 0 && markerFound && !forced && !spawnError;
+  const elapsedMs = endedAt - startedAt;
+
+  const diagnostics = [
+    `[runner2:${name}] TERMINAL gate=${name} label="${gate.label}" code=${code} signal=${signal ?? "none"}`,
+    `[runner2:${name}] marker=${markerFound ? gate.passMarker : failMarkerFound ? gate.failMarker : "NONE"} passed=${passed} forced=${forced} timedOut=${timedOut}`,
+    `[runner2:${name}] profile=${profileDir} serverPort=${port} httpPort=${ports.httpPort ?? "unknown"} cdpPort=${ports.cdpPort ?? "unknown"}`,
+    `[runner2:${name}] elapsedMs=${elapsedMs} cleanupSucceeded=${cleanup.succeeded} remainingPids=${JSON.stringify(cleanup.remaining)}`,
+    `[runner2:${name}] stderrTail=${JSON.stringify(tail(stderr))}`,
+    `[runner2:${name}] stdoutTail=${JSON.stringify(tail(stdout))}`,
+  ].join("\n");
+  process.stdout.write(`${diagnostics}\n`);
+
   return {
     name,
     label: gate.label,
-    profile: gate.profile,
-    port: gate.port,
-    code: result.code,
-    signal: result.signal,
-    stdout: result.stdout,
-    stderr: result.stderr,
+    script: gate.script,
+    passMarker: gate.passMarker,
+    failMarker: gate.failMarker,
+    port,
+    httpPort: ports.httpPort,
+    cdpPort: ports.cdpPort,
+    profile: profileDir,
+    code,
+    signal,
+    stdout,
+    stderr,
     passed,
     markerFound,
+    failMarkerFound,
+    forced,
+    timedOut,
+    spawnError: spawnError ? String(spawnError) : null,
     startedAt,
     endedAt,
-    elapsedMs: endedAt - startedAt,
-    profileWasClean,
+    elapsedMs,
+    cleanup,
+    diagnostics,
   };
+}
+
+/** Run several gates concurrently; each call allocates its own resources. */
+export function runGatesParallel(names, opts = {}) {
+  return Promise.all(names.map((name) => runGateIsolated(name, opts)));
 }

@@ -1,16 +1,26 @@
-// Local-only static server for the browser M19 diagnostic.  It deliberately
+// Local-only static server for the browser headless gates.  It deliberately
 // has no upload endpoint and is not part of a production runtime.
+//
+// Port selection (in priority order):
+//   1. explicit argv[3] (the supervisor passes its OS-assigned port here);
+//   2. PHYSX_GATE_PORT env override ("0" asks the OS for a free port);
+//   3. legacy hardcoded default 8088.
+// A request for port 0 binds an OS-assigned port and prints the ACTUAL bound
+// URL, which the headless driver parses before starting Chrome.  Nonzero ports
+// keep the original "try port+1" fallback when the requested port is busy.
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
 
 const root = path.resolve(process.argv[2] || ".");
-const requestedPort = Number(process.argv[3] || 8088);
+const portArg = process.argv[3];
+const rawPort = portArg !== undefined && portArg !== "" ? portArg : process.env.PHYSX_GATE_PORT;
+const requestedPort = rawPort !== undefined && rawPort !== "" ? Number(rawPort) : 8088;
 const maxPort = Math.min(requestedPort + 20, 65535);
 const mime = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json", ".css": "text/css" };
 
-if (!Number.isInteger(requestedPort) || requestedPort < 1 || requestedPort > 65535) {
-  throw new Error(`invalid port: ${process.argv[3]}`);
+if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
+  throw new Error(`invalid port: ${rawPort}`);
 }
 
 function createServer() {
@@ -29,7 +39,9 @@ function createServer() {
 function listen(port) {
   const server = createServer();
   server.once("error", (error) => {
-    if (error.code === "EADDRINUSE" && port < maxPort) {
+    // Port 0 is OS-assigned and cannot be "busy"; only apply the legacy
+    // incremental fallback to explicit nonzero ports.
+    if (port !== 0 && error.code === "EADDRINUSE" && port < maxPort) {
       console.warn(`M19 local server port ${port} is occupied; trying ${port + 1}.`);
       listen(port + 1);
       return;
@@ -38,7 +50,10 @@ function listen(port) {
     process.exitCode = 1;
   });
   server.listen(port, "127.0.0.1", () => {
-    console.log(`M19 local server http://127.0.0.1:${port}`);
+    // Report the bound address, not the requested one, so port 0 works.
+    const address = server.address();
+    const boundPort = address && address.port ? address.port : port;
+    console.log(`M19 local server http://127.0.0.1:${boundPort}`);
   });
 }
 
