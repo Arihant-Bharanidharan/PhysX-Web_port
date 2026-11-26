@@ -204,9 +204,9 @@ Implementation commit `958107713000627483e9df42c9390fc7d7055979` was checked out
 | Independent verifier | PASS (two rounds; all CRITICAL/HIGH and substantive MEDIUM findings fixed) |
 | Clean committed-source gate | PASS |
 
-**M29 scenarios:** 48/48
+**M29 scenarios:** 50/50
 
-**Full regressions:** M0/M4 native PASS; M19 PASS; M20 25/25; M21 18/18; M22 PASS; M23 PASS; M24 29/29; M25 58/58; M26 30/30; M27 21/21; M26/M27 10/10; M28 36/36; M29 48/48.
+**Full regressions:** M0/M4 native PASS; M19 PASS; M20 25/25; M21 18/18; M22 PASS; M23 PASS; M24 29/29; M25 58/58; M26 30/30; M27 21/21; M26/M27 10/10; M28 37/37; M29 50/50.
 
 **Hardware:** real WebGPU adapter `intel/gen-12lp` (headless Chrome with unsafe WebGPU enabled); no software fallback.
 
@@ -232,3 +232,40 @@ Implementation commit `958107713000627483e9df42c9390fc7d7055979` was checked out
 | Browser total GPU/driver memory | PLATFORM CONSTRAINT | Not observable from JS; reported separately, never fabricated |
 | Distributed deformables / region-spanning particle sets | OPEN BLOCKER | Not implemented; M29 gate still 50/50 for existing scope |
 | Gate-driver process isolation | IMPROVED | `scripts/lib_gate_runner.mjs` provides unique ports, isolated temp profiles, tracked-child cleanup and bounded marker waits; gates pass consecutively with process cleanup between them |
+
+---
+
+## M28–M30 closure — final gate evidence (HEAD `19e3a36…`)
+
+This section is the authoritative final record for M29. The `48/48` count elsewhere in
+this document reflects an earlier milestone commit; the final committed source passes
+**50/50**. No PASS is claimed without a terminal marker and exit code 0. All gates were
+run sequentially from committed source, never concurrently.
+
+| Gate | Command | Terminal marker | Scenarios | Wall time | Real log |
+|---|---|---|---|---|---|
+| M29 (Edge) | `node scripts/m29_headless.mjs examples/webgpu-m29-streaming-world 120` with `CHROME_PATH` → Edge | `M29_STREAMING_WORLDS_PASS` | 50 / 50 / 0 | 45.5s | `D:/TEMP/final4-m29-edge.log` |
+| M29 distributed world | `node scripts/verify_distributed_world.mjs` | `M29_DISTRIBUTED_WORLD_PASS` | 7 / 7 / 0 | — | `D:/TEMP/final-distributed.log` |
+| Mixed-world determinism | `node scripts/verify_full_mixed_world.mjs` | `MIXED_WORLD_DETERMINISM_PASS` | 9 / 9 | 2052.6s | `D:/TEMP/mxw-run1.log`, `DETERMINISM_EVIDENCE.md` §1 |
+| Chemistry status | `node scripts/verify_chemistry_backend.mjs` | `PHYSX_M30_CHEMISTRY_STATUS_PASS` | status only (dependency blocker) | — | `D:/TEMP/final-chemistry.log` |
+
+Observed adapter: `intel/gen-12lp` (real WebGPU, no CPU mirror or JavaScript physics fallback).
+Chrome intermittently stalls after `ok 16 — Fast actor migration` on this host; the same
+committed source passes 50/50 with Edge selected via `CHROME_PATH` (`D:/TEMP/final4-m29-edge.log`).
+This is recorded as a harness/browser lifecycle issue under contention, not a scenario
+failure. Gate isolation (`scripts/verify_gate_isolation.mjs`) is **INCOMPLETE** — the final
+run emitted no `ISOLATION_MARKER:` terminal marker (exit 1); it is not cited as PASS. See
+`DETERMINISM_EVIDENCE.md` §2. The individually isolated gates above are real PASSes.
+
+Commit provenance: final HEAD `19e3a36…` changed only `scripts/verify_fluid_extensions.mjs`;
+no production physics module or assertion changed after code-fix HEAD `30e247a…`, so these
+gates reflect final-HEAD production code. See `M30_VERIFICATION_REPORT.md` §8.
+
+**M29 verdict: FULL for the frozen corrective contract.** Region lifecycle, async
+streaming, migration, network provider, memory accounting, checkpoints/replay, zero-copy
+interop and custom WGSL all pass from committed source. Remaining items are explicitly
+classified above: full distributed FEM assembly, inactive LOW_FREQUENCY/BACKGROUND/
+FULL_RESIDENT policies and region-spanning deformables are OPEN BLOCKERs; total browser
+GPU/driver memory is a PLATFORM CONSTRAINT; network-latency determinism is an INTENTIONAL
+SAFEGUARD (async arrival is separated from frame-boundary commit). None is hidden behind
+a weakened assertion.

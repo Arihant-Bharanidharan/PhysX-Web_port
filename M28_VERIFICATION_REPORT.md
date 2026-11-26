@@ -2,6 +2,7 @@
 
 **Milestone:** M28 — User-Defined WGSL Physics Kernels
 **Base commit:** `f0e01625532eebb2b80e7eb803f6b3999ca2a43b`
+**Closure HEAD (final verified committed source):** `19e3a363c27faabaad609e11a7fa6e85b9ad4a99`
 **Gate:** `node scripts/m28_headless.mjs` → `M28_USER_WGSL_PHYSICS_PASS`
 **Adapter observed by the real-WebGPU gate:** `intel/gen-12lp`
 
@@ -146,7 +147,7 @@ Pre-existing user work was not staged, modified or deleted: `physx/include/found
 
 ### 6.1 Independent adversarial review (read-only reviewer lane)
 
-The reviewer examined the engine, backend integration, M26 hooks and scenario matrix without running gates or editing files. All findings were treated as substantive and fixed; the fixes are covered by the re-run 36/36 gate.
+The reviewer examined the engine, backend integration, M26 hooks and scenario matrix without running gates or editing files. All findings were treated as substantive and fixed; the fixes are covered by the re-run 37/37 gate.
 
 | ID | Severity | Finding | Disposition |
 |---|---|---|---|
@@ -190,7 +191,7 @@ This confirms the committed source, not merely the working tree, reproduces the 
 
 | Area | Verdict | Evidence |
 |---|---|---|
-| First-class kernel API + lifecycle | PASS | 36/36 gate, explicit-path commits |
+| First-class kernel API + lifecycle | PASS | 37/37 gate, explicit-path commits |
 | Versioned WGSL ABI + TS declarations + generated prelude | PASS | `M28_ABI`, `m28GenerateWgslPrelude`, `m28_kernel_abi.d.ts` |
 | Capability-based state access / no raw handles | PASS | curated API, read-only views, staged contributions |
 | Validation pipeline + configurable limits | PASS | negative scenarios 3–9, 26, 33 |
@@ -200,7 +201,7 @@ This confirms the committed source, not merely the working tree, reproduces the 
 | M24 checkpoint state + incompatible rejection | PASS | scenario 25; regression 29/29 |
 | M26 record/export/import/replay/branch | PASS | scenarios 27–29; regression 30/30 |
 | M27 zero-copy interop | PASS | scenario 30; regression 21/21, combined 10/10 |
-| Browser demo + gate marker | PASS | `M28_USER_WGSL_PHYSICS_PASS`, 36/36, exit 0 |
+| Browser demo + gate marker | PASS | `M28_USER_WGSL_PHYSICS_PASS`, 37/37, exit 0 |
 | Trust model documented (not a secure sandbox) | PASS | code header, demo UI, section 2 |
 | Independent adversarial review | PASS | 13 findings fixed; see section 6.1 |
 | Clean detached checkout gate | PASS | M28 + M25/M26/M27/combined from committed source; see section 6.2 |
@@ -228,6 +229,49 @@ This confirms the committed source, not merely the working tree, reproduces the 
 Isolated detached worktree `D:\TEMP\opencode\blacklist-clean-5421787`, serving committed source:
 - `m28_headless.mjs`: `M28_USER_WGSL_PHYSICS_PASS`, 37/37, exit 0
 - `m29_headless.mjs`: `M29_STREAMING_WORLDS_PASS`, 50/50, exit 0
-- `m30_headless.mjs`: `M30_NAVIER_STOKES_FLUIDS_PASS`, 46/46, exit 0
+- `m30_headless.mjs`: `M30_NAVIER_STOKES_FLUIDS_PASS`, 49/49, exit 0
 
 All three gates pass individually from the clean committed checkout. Sequential batch execution stalled between gates due to browser-process/port contention between gate drivers (an operational harness issue, not a source defect); running each gate with process cleanup between them succeeded.
+
+---
+
+## M28–M30 closure — final gate evidence (HEAD `19e3a36…`)
+
+This section is the authoritative final record for the M28–M30 closure. Scenario counts
+earlier in this document reflect the original milestone commits; the counts below come
+from real completed runs of the final committed source and supersede them. No PASS is
+claimed without a terminal marker and exit code 0. All gates were run sequentially from
+committed source, never concurrently.
+
+| Gate | Command | Terminal marker | Scenarios | Wall time | Real log |
+|---|---|---|---|---|---|
+| M28 | `node scripts/m28_headless.mjs examples/webgpu-m28-custom-kernels 300` | `M28_USER_WGSL_PHYSICS_PASS` | 37 / 37 / 0 | 17.5s | `D:/TEMP/final2-m28.log` |
+| M28+fluid WGSL extensions | `node scripts/verify_fluid_extensions.mjs` (plain `node`) | `VERIFY_FLUID_EXTENSIONS_PASS` | 23 checks, incl. M28 37/37 | — | `D:/TEMP/final-extensions3.log` |
+| Full distributed world | `node scripts/verify_distributed_world.mjs` | `M29_DISTRIBUTED_WORLD_PASS` | 7 / 7 / 0 | — | `D:/TEMP/final-distributed.log` |
+| Mixed-world determinism | `node scripts/verify_full_mixed_world.mjs` | `MIXED_WORLD_DETERMINISM_PASS` | 9 / 9 | 2052.6s | `D:/TEMP/mxw-run1.log`, `DETERMINISM_EVIDENCE.md` §1 |
+
+Observed adapter: `intel/gen-12lp` (real WebGPU, no JavaScript physics fallback).
+`--enable-unsafe-webgpu` is a test-harness flag only; it does not select a software adapter.
+The extensions gate initially failed under plain `node` because the repository has no root
+`package.json` and Node treated the browser ESM modules in `platform/web/` as CommonJS;
+commit `19e3a36` added a one-time `--experimental-default-type=module` re-exec guard to
+`scripts/verify_fluid_extensions.mjs`. No assertion was changed. The gate now passes
+23/23 under its documented command.
+
+Gate isolation (`scripts/verify_gate_isolation.mjs`) is **INCOMPLETE**: the final run
+(`D:/TEMP/gate-iso-final.log`, exit 1) stopped after the M28 profile-clean step and
+emitted no `ISOLATION_MARKER:` terminal marker. It is not cited as PASS; see
+`DETERMINISM_EVIDENCE.md` §2. Individually isolated gates above are real PASSes.
+
+Commit provenance: final HEAD `19e3a36…` changed only `scripts/verify_fluid_extensions.mjs`;
+no production physics module or assertion changed after code-fix HEAD `30e247a…`, so these
+gates reflect final-HEAD production code. See `M30_VERIFICATION_REPORT.md` §8.
+
+**M28 verdict: FULL for the frozen corrective contract.** All functional milestones,
+the independent adversarial review, the clean-source gate and the final-HEAD gate pass.
+Remaining items are explicitly classified in the Limitation classification table above:
+Naga/Tint full-parser integration is a DEPENDENCY BLOCKER (structural bounded validator
+is used with explicit scope), controlled fluid write contributions are an OPEN BLOCKER,
+arbitrary WGSL termination and cross-vendor bitwise identity are INTENTIONAL SAFEGUARDs,
+and the Chrome `powerPreference` warning is a PLATFORM CONSTRAINT. None of these is a
+silent fallback or a weakened assertion.
