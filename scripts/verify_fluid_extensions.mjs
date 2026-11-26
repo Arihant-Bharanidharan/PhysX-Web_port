@@ -14,8 +14,21 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
-import { m28sValidate } from "../platform/web/m28_wgsl_structural.js";
-import { m28CreateKernelEngine } from "../platform/web/m28_kernel_engine.js";
+// This repository has no root package.json, so Node treats the browser ESM
+// modules in platform/web/ as CommonJS and named imports fail. Re-exec once
+// with ESM-by-default so the Node-side imports resolve. Browser execution is
+// unaffected: the served pages load these files as <script type="module">.
+if (!process.execArgv.includes("--experimental-default-type=module")) {
+  const child = spawnSync(process.execPath, [
+    "--experimental-default-type=module",
+    fileURLToPath(import.meta.url),
+    ...process.argv.slice(2),
+  ], { cwd: process.cwd(), stdio: "inherit", env: process.env });
+  process.exit(child.status ?? 1);
+}
+
+const { m28sValidate } = await import("../platform/web/m28_wgsl_structural.js");
+const { m28CreateKernelEngine } = await import("../platform/web/m28_kernel_engine.js");
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 let checks = 0;
