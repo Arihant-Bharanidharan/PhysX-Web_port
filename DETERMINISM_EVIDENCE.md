@@ -103,14 +103,52 @@ page console/errors (last 40):
 ## 2. Gate isolation (M28 / M29 / M30, clean profiles)
 
 **Scripts:** `scripts/lib_gate_runner2.mjs`, `scripts/verify_gate_isolation.mjs`
-**Command actually run:**
+**Command actually run (final attempt):**
 
 ```
-node scripts/verify_gate_isolation.mjs 1800 2>&1 | Tee-Object -FilePath 'D:/TEMP/gate-isolation-run1.log'
+node scripts/verify_gate_isolation.mjs 300 > D:/TEMP/gate-iso-final.log 2>&1
 ```
 
-STATUS: RUNNING - real output will be pasted here when the background command completes.
-No PASS is claimed for this gate until that output exists.
+Run in worktree `D:/TEMP/opencode/closure-verification` as true-background shell
+`sh_216e5e9e3001hYlwq2kTq6YDHU`.
+
+**STATUS: INCOMPLETE — NO GATE WAS OBSERVED TO PASS. NO ISOLATION PASS IS CLAIMED.**
+
+The run did **not** reach completion. It stopped while awaiting M28's natural exit:
+the runner never wrote its `M28 exited naturally` line, so M29 and M30 were never
+launched. No terminal marker (`ISOLATION_MARKER: GATE_ISOLATION_PASS` or
+`GATE_ISOLATION_FAIL`) was emitted, and no per-gate verdict table or timing table
+was produced. The controlling shell reported **exit code 1**.
+
+### Real output (verbatim — complete contents of the log, 626 bytes)
+
+```
+=== GATE ISOLATION VERIFICATION ===
+timeout=300s order=M28 -> M29 -> M30 mode=sequential-clean-profile
+
+----- M28 (M28 User-WGSL physics kernels) : PREPARE -----
+[runner2] M28 launch: clean profile build/m28-chrome-profile (removed=true), port 8096, example=examples/webgpu-m28-custom-kernels, timeout 300s
+```
+
+### Recorded fields (from real output only)
+
+| Field | Real value |
+|---|---|
+| Terminal marker | none observed (no `ISOLATION_MARKER:` line in the log) |
+| M28 `M28_USER_WGSL_PHYSICS_PASS` | not observed |
+| M29 `M29_STREAMING_WORLDS_PASS` | not launched; not observed |
+| M30 `M30_NAVIER_STOKES_FLUIDS_PASS` | not launched; not observed |
+| Per-gate PASS/FAIL verdict | none produced for any gate |
+| Exit code | `1` (shell result) |
+| Gate timings | none produced |
+| Exact log path | `D:/TEMP/gate-iso-final.log` |
+| Log created / last written | 2026-11-26 13:37:12 / 13:38:18 (≈66 s of output) |
+
+The M28 profile-clean step did succeed (`removed=true`). No force-kill of Chrome was
+issued by this lane. Earlier attempts are likewise **not** isolation evidence:
+`D:/TEMP/gate-isolation-run1.log` (404 on `/1800/index.html`, from a since-fixed
+runner argv bug), `D:/TEMP/gate-isolation-run2.log` and `D:/TEMP/gate-iso-3.log`
+(interrupted before completion). None of them is cited as a PASS.
 
 ## 3. Limitation classification
 
