@@ -487,7 +487,7 @@ fn m28Main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   await test("MacCormack bounded advection", async () => {
     const { fluid, scene } = await makeFluid(backend, { type: "gas", gravity: [0, 0, 0],
-      viscosity: 0, advection: "macCormack" });
+      viscosity: 0, advection: "macCormack", maxPressureIterations: 80 });
     try {
       fluid.addEmitter({ position: [2, 2, 2], radius: 0.5, rate: 64, kind: "smoke" });
       const r = await fluid.step(DT);
@@ -499,7 +499,8 @@ fn m28Main(@builtin(global_invocation_id) gid: vec3<u32>) {
   });
 
   await test("Controlled fluid WGSL contributions", async () => {
-    const { fluid, scene } = await makeFluid(backend, { type: "gas", gravity: [0, 0, 0], viscosity: 0 });
+    const { fluid, scene } = await makeFluid(backend, { type: "gas", gravity: [0, 0, 0], viscosity: 0,
+      maxPressureIterations: 160 });
     try {
       let rejected = false;
       try { fluid.setFluidContribution("pressure", [1, 2, 3]); } catch { rejected = true; }

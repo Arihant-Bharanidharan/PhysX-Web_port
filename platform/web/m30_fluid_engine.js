@@ -1441,7 +1441,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     const stagedForces = fluidContributions.force ?? [];
     if (stagedForces.length) {
       const forceE = pipeline("applyStagedForce", `${GRID_DECL}
-@group(0) @binding(0) var<uniform> g:G;
+@group(0) @binding(0) var<uniform> g:M30Grid;
 @group(0) @binding(1) var<storage,read> f:array<vec4<f32>>;
 @group(0) @binding(2) var<storage,read_write> u:array<f32>;
 @group(0) @binding(3) var<storage,read_write> v:array<f32>;
@@ -1457,7 +1457,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
   w[wIndex(i,j,k,g.nx,g.ny)]=w[wIndex(i,j,k,g.nx,g.ny)]+a.z;
 }`, ["u", "r", "rw", "rw", "rw"]);
       for (const f of stagedForces) {
-        const arr = new Float32Array(Math.max(4, nCells * 16));
+        const arr = new Float32Array(Math.max(4, nCells * 4));
         for (let i = 0; i < Math.min(nCells, Math.floor(f.length / 3)); i++) {
           arr[i*4]=f[i*3]; arr[i*4+1]=f[i*3+1]; arr[i*4+2]=f[i*3+2];
         }
@@ -1472,7 +1472,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
     ];
     if (stagedScalar.length) {
       const scalarE = pipeline("applyStagedScalar", `${GRID_DECL}
-@group(0) @binding(0) var<uniform> g:G;
+@group(0) @binding(0) var<uniform> g:M30Grid;
 @group(0) @binding(1) var<storage,read> f:array<vec4<f32>>;
 @group(0) @binding(2) var<uniform> off:vec4<f32>;
 @group(0) @binding(3) var<storage,read_write> s:array<vec4<f32>>;
@@ -1490,7 +1490,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
 }`, ["u", "r", "u", "rw"]);
       const offBuf = device.createBuffer({ size: 16, usage: usage.UNIFORM | usage.COPY_DST });
       for (const { a, o } of stagedScalar) {
-        const arr = new Float32Array(Math.max(4, nCells * 16));
+        const arr = new Float32Array(Math.max(4, nCells * 4));
         for (let i = 0; i < Math.min(nCells, a.length); i++) arr[i*4] = a[i];
         device.queue.writeBuffer(B.scalarMacro, 0, arr);
         device.queue.writeBuffer(offBuf, 0, new Float32Array([o, 0, 0, 0]));
