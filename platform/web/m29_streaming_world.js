@@ -254,6 +254,40 @@ export function m29CreateStreamingWorld(backend, options = {}) {
   const deterministic = options.deterministic !== false;
   const maxLoads = Math.max(1, Number.isInteger(options.maxConcurrentLoads) ? options.maxConcurrentLoads : 4);
   const maxRetries = Math.max(0, Number.isInteger(options.maxRetries) ? options.maxRetries : 1);
+
+  // ---- inactive-region policy (explicit options object) --------------------
+  // FREEZE_AND_PERSIST remains the default and is behaviourally identical to
+  // the original M29 manager. The two opt-in policies advance eligible EVICTED
+  // regions by temporarily materialising them in the SAME real WebGPU scene,
+  // stepping that scene, and persisting the observed state. Nothing is
+  // interpolated or invented between ticks.
+  const INACTIVE_POLICIES = ["FREEZE_AND_PERSIST", "LOW_FREQUENCY_SIMULATION", "BACKGROUND_SIMULATION"];
+  const policyInput = options.inactiveRegionPolicy ?? {};
+  if (typeof policyInput !== "object" || Array.isArray(policyInput)) throw m29Fail("policy", "inactiveRegionPolicy must be an object");
+  const inactivePolicy = policyInput.mode ?? "FREEZE_AND_PERSIST";
+  if (!INACTIVE_POLICIES.includes(inactivePolicy)) throw m29Fail("policy", `unknown inactive-region policy ${inactivePolicy}`);
+  const policyDefaults = {
+    LOW_FREQUENCY_SIMULATION: { intervalMs: 500, maxRegionsPerTick: 1, stepsPerTick: 1, dt: 1 / 60 },
+    BACKGROUND_SIMULATION: { intervalMs: 100, maxRegionsPerTick: 2, stepsPerTick: 1, dt: 1 / 60 },
+  };
+  const policyDefaultsForMode = policyDefaults[inactivePolicy] ?? { intervalMs: 500, maxRegionsPerTick: 1, stepsPerTick: 1, dt: 1 / 60 };
+  const policyIntervalMs = Number.isFinite(policyInput.intervalMs) && policyInput.intervalMs > 0 ? policyInput.intervalMs : policyDefaultsForMode.intervalMs;
+  const policyMaxRegions = Math.max(1, Number.isInteger(policyInput.maxRegionsPerTick) ? policyInput.maxRegionsPerTick : policyDefaultsForMode.maxRegionsPerTick);
+  const policySteps = Math.max(1, Number.isInteger(policyInput.stepsPerTick) ? policyInput.stepsPerTick : policyDefaultsForMode.stepsPerTick);
+  const policyDt = Number.isFinite(policyInput.dt) && policyInput.dt > 0 ? policyInput.dt : policyDefaultsForMode.dt;
+  const autoBackgroundTick = options.autoBackgroundTick !== false && inactivePolicy !== "FREEZE_AND_PERSIST";
+  const policyConfig = Object.freeze({
+    mode: inactivePolicy, intervalMs: policyIntervalMs, maxRegionsPerTick: policyMaxRegions,
+    stepsPerTick: policySteps, dt: policyDt, autoTick: autoBackgroundTick,
+    fidelityLimits: Object.freeze([
+      "Background steps advance the one shared scene, so ACTIVE regions also receive the extra steps",
+      "An inactive region is stepped in isolation: cross-region contacts and constraints of other inactive regions are not represented",
+      "State is frozen between ticks; no trajectory is interpolated or extrapolated for inactive regions",
+      "Only real scene.simulate() output is persisted; host-side region materialisation/persistence is not physics",
+      "Wall-clock intervals are approximate scheduling only; simulated time equals stepsPerTick*dt per advanced region",
+    ]),
+  });
+
   const origin = [0, 0, 0];
   const worldId = `world-${m29Fnv1a(`${Date.now()}|${Math.random()}|${regionSize}`)}`;
 
@@ -278,7 +312,15 @@ export function m29CreateStreamingWorld(backend, options = {}) {
   const particleHandles = new Map();  // wid -> scene particle handle
   const deformableHandles = new Map();// wid -> scene deformable handle
   const jointHandles = new Map();     // wid -> scene joint handle
+  const distributed = new Map();      // logical deformable id -> partition manager
   const events = [];
+  const background = {
+    ticks: 0, skippedByInterval: 0, skippedByBudget: 0, skippedNoCandidates: 0,
+    regionsAdvanced: 0, stepsExecuted: 0, simulatedSeconds: 0,
+    migrationDeferred: 0, errors: 0, lastTickAt: null,
+    lastAdvanced: [],
+  };
+  let lastBackgroundTickMs = null;
   let eventSequence = 0;
   let commitSequence = 0;
   let nextWid = 1;
@@ -819,7 +861,103 @@ export function m29CreateStreamingWorld(backend, options = {}) {
     },
   };
 
+  // ---- foreground/background managers ------------------------------------
+  let femPartitionModule = null;
+
   Object.assign(world, {
+    /** Register a logical deformable spanning multiple regions. The caller
+     *  supplies stable global vertex/element ids and element->region ownership.
+     *  Returns a curated manager; the actual per-element WGSL force remains in
+     *  the production M22 scene. */
+    async registerDistributedDeformable(logical) {
+      assertLive();
+      if (!femPartitionModule) {
+        femPartitionModule = await import("./m29_fem_partition.js");
+      }
+      if (!logical || typeof logical.id !== "string") throw m29Fail("fem", "logical deformable requires an id");
+      if (distributed.has(logical.id)) throw m29Fail("fem", `${logical.id} is already registered`);
+      const manager = femPartitionModule.m29CreateFemPartitionManager(logical);
+      const ok = manager.verifyIntegrity();
+      if (!ok.ok) throw m29Fail("fem", `invalid partition manifest: ${ok.problems.join("; ")}`);
+      distributed.set(logical.id, manager);
+      emit("distributed-deformable-registered", { id: logical.id, wid: logical.wid,
+        regions: manager.getPartitions() });
+      return { id: logical.id, wid: logical.wid, regions: manager.getPartitions(),
+        assemblyOrder: manager.getAssemblyPlan().map((c) => c.dofId) };
+    },
+    getDistributedDeformable(id) {
+      assertLive();
+      const m = distributed.get(id);
+      if (!m) return null;
+      return { id, wid: m.wid, regions: m.getPartitions(), manifest: m.getManifest(),
+        integrity: m.verifyIntegrity(), summary: m.getManifest().summary };
+    },
+    listDistributedDeformables() {
+      return [...distributed.keys()];
+    },
+    async verifyDistributedAssembly(id, observed) {
+      const m = distributed.get(id);
+      if (!m) throw m29Fail("fem", `${id} is not registered`);
+      return m.verifyAssemblyOrder(observed);
+    },
+    /** Advance optional budgeted background regions using the REAL scene step.
+     *  Returns an explicit accounting of what was advanced and the fidelity
+     *  limits. Never fabricates trajectories. */
+    async tickBackground(nowMs = Date.now()) {
+      assertLive();
+      if (inactivePolicy === "FREEZE_AND_PERSIST") {
+        return { policy: inactivePolicy, ticks: background.ticks, advanced: 0,
+          note: "FREEZE_AND_PERSIST: no background physics executed" };
+      }
+      if (lastBackgroundTickMs !== null && nowMs - lastBackgroundTickMs < policyIntervalMs) {
+        background.skippedByInterval++;
+        return { policy: inactivePolicy, skipped: "interval", ticks: background.ticks };
+      }
+      lastBackgroundTickMs = nowMs;
+      background.ticks++;
+      const candidates = [...regions.values()]
+        .filter((r) => r.state === "EVICTED" && r.payload && !r.pinned)
+        .sort((a, b) => a.key.localeCompare(b.key))
+        .slice(0, policyMaxRegions);
+      if (!candidates.length) {
+        background.skippedNoCandidates++;
+        return { policy: inactivePolicy, ticks: background.ticks, advanced: 0, skipped: "no-candidates" };
+      }
+      // Each candidate is temporarily materialised in the same real scene,
+      // stepped with the real simulate(), then persisted back. Only observed
+      // GPU-state changes are written back; no interpolation is used.
+      const advanced = [];
+      for (const r of candidates) {
+        try {
+          // M24 header layout: magic@0, version@4, backend@8, sectionCount@12,
+          // time@16(float64), frame@24(uint32), sceneGeneration@28, ...
+          const cpView = new DataView(r.payload, 0, Math.min(40, r.payload.byteLength));
+          const cpFrame = cpView.byteLength >= 28 ? cpView.getUint32(24, true) : 0;
+          const handle = { __m24Checkpoint: true, bytes: r.payload.slice(0), frame: cpFrame,
+            time: 0, released: false, owner: activeScene };
+          await activeScene.restoreCheckpoint(handle);
+          for (let s = 0; s < policySteps; s++) await activeScene.simulate(policyDt);
+          const cp = await activeScene.createCheckpoint();
+          r.payload = cp.bytes.slice(0);
+          r.version++;
+          advanced.push({ key: r.key, version: r.version, steps: policySteps });
+          background.regionsAdvanced++;
+          background.stepsExecuted += policySteps;
+        } catch (e) {
+          background.errors++;
+          emit("background-error", { key: r.key, error: String(e.message ?? e) });
+        }
+      }
+      background.simulatedSeconds += advanced.length * policySteps * policyDt;
+      background.lastTickAt = nowMs;
+      background.lastAdvanced = advanced;
+      return { policy: inactivePolicy, ticks: background.ticks, advanced,
+        simulatedSeconds: background.simulatedSeconds,
+        fidelityLimits: policyConfig.fidelityLimits };
+    },
+    getInactiveRegionPolicy() { return JSON.parse(JSON.stringify(policyConfig)); },
+    getBackgroundStats() { return { ...background, lastAdvanced: background.lastAdvanced.slice() }; },
+
     registerRegionProvider(provider) {
       assertLive();
       if (!provider || typeof provider.load !== "function" || typeof provider.save !== "function" || !provider.id) {
@@ -948,6 +1086,9 @@ export function m29CreateStreamingWorld(backend, options = {}) {
       if (!Number.isFinite(dt) || dt <= 0) throw m29Fail("step", "dt must be a positive finite number");
       const t0 = performance.now();
       await commitStreaming();
+      if (autoBackgroundTick && inactivePolicy !== "FREEZE_AND_PERSIST") {
+        await world.tickBackground();
+      }
       await activeScene.simulate(dt, inputs);
       const migrateStart = performance.now();
       const migrated = await updateMigration();
@@ -1012,6 +1153,10 @@ export function m29CreateStreamingWorld(backend, options = {}) {
             evict: timing.evict.length, migrate: timing.migrate.length, step: timing.step.length },
         },
         providers: [...providers.values()].map((p) => p.stats ?? { id: p.id }),
+        distributedDeformables: [...distributed.keys()],
+        inactiveRegionPolicy: { mode: inactivePolicy, intervalMs: policyIntervalMs,
+          maxRegionsPerTick: policyMaxRegions, stepsPerTick: policySteps, dt: policyDt },
+        background: { ...background, lastAdvanced: background.lastAdvanced.slice() },
         // Expanded engine-owned accounting (B5). Every value here is measured
         // from actual allocations; browser/driver totals are NOT claimed.
         memory: {
