@@ -174,11 +174,10 @@ fn sampleField(source: ptr<storage, array<vec4<f32>>, read>, p: vec3<f32>) -> ve
   let b = vec3<u32>(floor(c));
   let t = clamp(c - vec3<f32>(b), vec3<f32>(0.0), vec3<f32>(1.0));
   let b1 = min(b + vec3<u32>(1u), vec3<u32>(g.nx-1u, g.ny-1u, g.nz-1u));
-  let f = (*source);
-  let c00 = mix(f[cellIndex(b.x,b.y,b.z,g.nx,g.ny)], f[cellIndex(b1.x,b.y,b.z,g.nx,g.ny)], t.x);
-  let c10 = mix(f[cellIndex(b.x,b1.y,b.z,g.nx,g.ny)], f[cellIndex(b1.x,b1.y,b.z,g.nx,g.ny)], t.x);
-  let c01 = mix(f[cellIndex(b.x,b.y,b1.z,g.nx,g.ny)], f[cellIndex(b1.x,b.y,b1.z,g.nx,g.ny)], t.x);
-  let c11 = mix(f[cellIndex(b.x,b1.y,b1.z,g.nx,g.ny)], f[cellIndex(b1.x,b1.y,b1.z,g.nx,g.ny)], t.x);
+  let c00 = mix((*source)[cellIndex(b.x,b.y,b.z,g.nx,g.ny)], (*source)[cellIndex(b1.x,b.y,b.z,g.nx,g.ny)], t.x);
+  let c10 = mix((*source)[cellIndex(b.x,b1.y,b.z,g.nx,g.ny)], (*source)[cellIndex(b1.x,b1.y,b.z,g.nx,g.ny)], t.x);
+  let c01 = mix((*source)[cellIndex(b.x,b.y,b1.z,g.nx,g.ny)], (*source)[cellIndex(b1.x,b.y,b1.z,g.nx,g.ny)], t.x);
+  let c11 = mix((*source)[cellIndex(b.x,b1.y,b1.z,g.nx,g.ny)], (*source)[cellIndex(b1.x,b1.y,b1.z,g.nx,g.ny)], t.x);
   return mix(mix(c00,c10,t.y), mix(c01,c11,t.y), t.z);
 }
 @compute @workgroup_size(64)
@@ -206,6 +205,87 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   corrected=clamp(corrected,lo,hi);
   dst[cellIndex(i,j,k,g.nx,g.ny)]=corrected;
+}`,
+
+  // BFECC (Selle et al., 2008): advect forward, estimate the advection error by
+  // tracing the forward field backwards, compensate the SOURCE by half that
+  // error, then re-advect. The correction is clamped to the source-neighbourhood
+  // extrema so the transport stays monotone (no new extrema are introduced).
+  bfeccCorrect: `${GRID_DECL}
+@group(0) @binding(0) var<uniform> g: M30Grid;
+@group(0) @binding(1) var<storage, read> uF: array<f32>;
+@group(0) @binding(2) var<storage, read> vF: array<f32>;
+@group(0) @binding(3) var<storage, read> wF: array<f32>;
+@group(0) @binding(4) var<storage, read> phi0: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> forward: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> dst: array<vec4<f32>>;
+fn sampleField(source: ptr<storage, array<vec4<f32>>, read>, p: vec3<f32>) -> vec4<f32> {
+  let c = clamp(p / g.dx - 0.5, vec3<f32>(0.0), vec3<f32>(f32(g.nx-1u), f32(g.ny-1u), f32(g.nz-1u)));
+  let b = vec3<u32>(floor(c));
+  let t = clamp(c - vec3<f32>(b), vec3<f32>(0.0), vec3<f32>(1.0));
+  let b1 = min(b + vec3<u32>(1u), vec3<u32>(g.nx-1u, g.ny-1u, g.nz-1u));
+  let c00 = mix((*source)[cellIndex(b.x,b.y,b.z,g.nx,g.ny)], (*source)[cellIndex(b1.x,b.y,b.z,g.nx,g.ny)], t.x);
+  let c10 = mix((*source)[cellIndex(b.x,b1.y,b.z,g.nx,g.ny)], (*source)[cellIndex(b1.x,b1.y,b.z,g.nx,g.ny)], t.x);
+  let c01 = mix((*source)[cellIndex(b.x,b.y,b1.z,g.nx,g.ny)], (*source)[cellIndex(b1.x,b.y,b1.z,g.nx,g.ny)], t.x);
+  let c11 = mix((*source)[cellIndex(b.x,b1.y,b1.z,g.nx,g.ny)], (*source)[cellIndex(b1.x,b1.y,b1.z,g.nx,g.ny)], t.x);
+  return mix(mix(c00,c10,t.y), mix(c01,c11,t.y), t.z);
+}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i=gid.x; let j=gid.y; let k=gid.z;
+  if (i>=g.nx || j>=g.ny || k>=g.nz) { return; }
+  let p=(vec3<f32>(f32(i),f32(j),f32(k))+0.5)*g.dx;
+  let u=vec3<f32>(uF[uIndex(i,j,k,g.nx,g.ny)],vF[vIndex(i,j,k,g.nx,g.ny)],wF[wIndex(i,j,k,g.nx,g.ny)]);
+  let c=cellIndex(i,j,k,g.nx,g.ny);
+  let phi=phi0[c];
+  // Reverse-time error: trace the forward advected field back by +dt.
+  let phihat=sampleField(&forward, p+u*g.dt);
+  var corrected=phi+(phi-phihat)*0.5;
+  // Monotonicity limiter from the ORIGINAL source neighbourhood.
+  var lo=phi; var hi=phi;
+  let im=select(0u,i-1u,i>0u); let ip=min(i+1u,g.nx-1u);
+  let jm=select(0u,j-1u,j>0u); let jp=min(j+1u,g.ny-1u);
+  let km=select(0u,k-1u,k>0u); let kp=min(k+1u,g.nz-1u);
+  let nb=array<u32,6>(cellIndex(im,j,k,g.nx,g.ny),cellIndex(ip,j,k,g.nx,g.ny),
+    cellIndex(i,jm,k,g.nx,g.ny),cellIndex(i,jp,k,g.nx,g.ny),
+    cellIndex(i,j,km,g.nx,g.ny),cellIndex(i,j,kp,g.nx,g.ny));
+  for (var d=0u;d<6u;d++) { let nv=phi0[nb[d]]; lo=min(lo,nv); hi=max(hi,nv); }
+  dst[c]=clamp(corrected,lo,hi);
+}`,
+
+  // Conservative finite-volume transport: first-order upwind face fluxes with
+  // a no-flux domain boundary. dst = src - (dt/dx) * sum(face fluxes), and the
+  // per-cell signed net flux is written to `fluxOut` for a conservation audit.
+  // Because boundary faces are skipped, the face fluxes telescope exactly:
+  // sum(net flux) == 0 up to floating-point rounding, which is the residual
+  // reported in stats/diagnostics.
+  fluxAdvect: `${GRID_DECL}
+@group(0) @binding(0) var<uniform> g: M30Grid;
+@group(0) @binding(1) var<storage, read> uF: array<f32>;
+@group(0) @binding(2) var<storage, read> vF: array<f32>;
+@group(0) @binding(3) var<storage, read> wF: array<f32>;
+@group(0) @binding(4) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> dst: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> fluxOut: array<vec4<f32>>;
+fn sc(i:i32,j:i32,k:i32)->vec4<f32> {
+  let a=u32(clamp(i,0,i32(g.nx)-1)); let b=u32(clamp(j,0,i32(g.ny)-1)); let c=u32(clamp(k,0,i32(g.nz)-1));
+  return src[cellIndex(a,b,c,g.nx,g.ny)];
+}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i=gid.x; let j=gid.y; let k=gid.z;
+  if (i>=g.nx || j>=g.ny || k>=g.nz) { return; }
+  let s=src[cellIndex(i,j,k,g.nx,g.ny)];
+  var net=vec4<f32>(0.0);
+  if (i+1u<g.nx) { let uf=uF[uIndex(i+1u,j,k,g.nx,g.ny)]; net=net+uf*select(sc(i32(i)+1,i32(j),i32(k)),s,uf>0.0); }
+  if (i>0u)      { let uf=uF[uIndex(i,j,k,g.nx,g.ny)];       net=net-uf*select(s,sc(i32(i)-1,i32(j),i32(k)),uf>0.0); }
+  if (j+1u<g.ny) { let vf=vF[vIndex(i,j+1u,k,g.nx,g.ny)]; net=net+vf*select(sc(i32(i),i32(j)+1,i32(k)),s,vf>0.0); }
+  if (j>0u)      { let vf=vF[vIndex(i,j,k,g.nx,g.ny)];       net=net-vf*select(s,sc(i32(i),i32(j)-1,i32(k)),vf>0.0); }
+  if (k+1u<g.nz) { let wf=wF[wIndex(i,j,k+1u,g.nx,g.ny)]; net=net+wf*select(sc(i32(i),i32(j),i32(k)+1),s,wf>0.0); }
+  if (k>0u)      { let wf=wF[wIndex(i,j,k,g.nx,g.ny)];       net=net-wf*select(s,sc(i32(i),i32(j),i32(k)-1),wf>0.0); }
+  let c=cellIndex(i,j,k,g.nx,g.ny);
+  dst[c]=s-(g.dt/g.dx)*net;
+  fluxOut[c]=net;
 }`,
 
   externalForces: `${GRID_DECL}
@@ -504,8 +584,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!inCell(q.x,q.y,q.z,g.nx,g.ny,g.nz)) { continue; }
     let nc=cellIndex(u32(q.x),u32(q.y),u32(q.z),g.nx,g.ny);
     if ((flags[nc]&1u)!=0u) { continue; }
-    // free surface / air: Dirichlet p = 0
-    if ((flags[nc]&2u)==0u) { continue; }
+    // Free-surface / air neighbour: the pressure is pinned to p=0 (Dirichlet).
+    // Counting the neighbour in the stencil while contributing no value to the
+    // sum is exactly A p = n*p_c - sum(p_fluid) with p_air = 0. When the free-surface
+    // BC is disabled (g.alpha < 0.5) air neighbours are skipped entirely
+    // (Neumann-at-interface). Both variants keep the operator nonsingular.
+    if ((flags[nc]&2u)==0u) {
+      if (g.alpha > 0.5) { n=n+1.0; }
+      continue;
+    }
     sum=sum+x[nc]; n=n+1.0;
   }
   if ((flags[c]&2u)==0u) { ax[c]=x[c]; diag[c]=1.0; }
@@ -625,6 +712,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pr=p[cellIndex(i,j,min(k,g.nz-1u),g.nx,g.ny)];
     w[wIndex(i,j,k,g.nx,g.ny)] = w[wIndex(i,j,k,g.nx,g.ny)] - (g.dt/(g.rho*g.dx))*(pr-pl);
   }
+}`,
+
+  // Poisson RHS assembly: remove mean divergence for Neumann solvability,
+  // zero solid cells, and apply the free-surface Dirichlet BC (air p=0).
+  fixRhs: `${GRID_DECL}
+@group(0) @binding(0) var<uniform> g: M30Grid;
+@group(0) @binding(1) var<storage, read> div: array<f32>;
+@group(0) @binding(2) var<storage, read_write> rhs: array<f32>;
+@group(0) @binding(3) var<storage, read> dil: array<f32>;
+@group(0) @binding(4) var<storage, read> flags: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i=gid.x; let j=gid.y; let k=gid.z;
+  if (i>=g.nx || j>=g.ny || k>=g.nz) { return; }
+  let c=cellIndex(i,j,k,g.nx,g.ny);
+  if ((flags[c]&1u)!=0u) { rhs[c]=0.0; return; }
+  // Air cell with the free-surface Dirichlet BC: pressure is pinned to p=0,
+  // so its RHS must be zero (poissonApply already treats it as identity).
+  if (g.alpha > 0.5 && (flags[c]&2u)==0u) { rhs[c]=0.0; return; }
+  // Low-Mach thermal dilatation enters the Poisson RHS as a source.
+  rhs[c]=-(g.rho/g.dt)*(div[c]-g.reserved)+g.rho*g.dilation*dil[c];
 }`,
 
   // ---- G2P + particle advection -------------------------------------------
@@ -782,6 +890,7 @@ export function m30CreateFluidWorld(device, backend, options = {}) {
     diag: f32Arr(nCells), dil: f32Arr(nCells),
     flags: f32Arr(nCells), // stored as u32 words via DataView
     scalar: vec4Arr(nCells), scalarTmp: vec4Arr(nCells), scalarMacro: vec4Arr(nCells),
+    flux: vec4Arr(nCells), // conservative transport net face flux (vec4 audit field)
     gvel: vec4Arr(nCells), gvelOld: vec4Arr(nCells), gmass: f32Arr(nCells),
     pos: vec4Arr(maxParticles), pvel: vec4Arr(maxParticles), affine: vec4Arr(maxParticles * 3),
     pCells: f32Arr(maxParticles * 8), pWeights: vec4Arr(maxParticles * 2),
@@ -802,7 +911,10 @@ export function m30CreateFluidWorld(device, backend, options = {}) {
   gf[12] = options.ambient ?? 0.0; gf[13] = options.cooling ?? 0.1;
   gf[14] = options.burnRate ?? 2.0; gf[15] = options.heatRelease ?? 3.0;
   gf[16] = options.smokeYield ?? 0.5; gf[17] = options.dissipation ?? 0.05;
-  gf[18] = 0.0;
+  // g.alpha (gf[18]) gates the free-surface Dirichlet pressure BC in
+  // poissonApply. Default on; the whole-domain fluid case is unaffected
+  // because there are no air neighbours in that configuration.
+  gf[18] = options.freeSurface === false ? 0.0 : 1.0;
   gf[20] = 1.0; // thermal dilatation coupling scale
   device.queue.writeBuffer(B.gridData, 0, grid);
 
@@ -841,6 +953,9 @@ export function m30CreateFluidWorld(device, backend, options = {}) {
   const dynamicSolidCells = new Map(); // cellIndex -> velocity [vx,vy,vz]
   let pendingBodyForces = [];
   let particleCount = 0;
+  // Optional host-defined fluid mask (1 = fluid, 0 = air). When null every
+  // non-solid cell is fluid (the original whole-domain behaviour).
+  let fluidMask = null;
   let paused = false;
   let destroyed = false;
   let deviceLost = false;
@@ -974,7 +1089,8 @@ fn m28Main(@builtin(global_invocation_id) gid: vec3<u32>) {
     const zeros = (b) => device.queue.writeBuffer(b, 0, new Uint8Array(b.size));
     for (const k of ["u","v","w","uTmp","vTmp","wTmp","uOld","vOld","wOld","p","pTmp","div","divRel","rhs",
       "r","z","pcgP","ap","diag","dil","flags","scalar","scalarTmp","gvel","gvelOld","gmass",
-      "pos","pvel","affine","pCells","pWeights","counts","slot","partial","scalars","scalarMacro"]) zeros(B[k]);
+      "pos","pvel","affine","pCells","pWeights","counts","slot","partial","scalars","scalarMacro","flux"]) zeros(B[k]);
+    fluidMask = null;
     particleCount = 0; frame = 0;
   }
   reset();
@@ -1159,7 +1275,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     const words = new Uint32Array(nCells);
     for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) {
       const c = x + nx * (y + ny * z);
-      words[c] = 2; // fluid candidate; air cells get p=0 through the stencil
+      // bit 1 flags a fluid cell (participates in the pressure solve); bit 0
+      // flags a solid. With no explicit mask every non-solid cell is fluid —
+      // identical to the pre-free-surface behaviour.
+      words[c] = fluidMask ? (fluidMask[c] ? 2 : 0) : 2;
     }
     for (const o of obstacles) {
       const x0 = Math.max(0, Math.floor(o.min[0] / cellSize)), x1 = Math.min(nx - 1, Math.ceil(o.max[0] / cellSize));
@@ -1188,8 +1307,43 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   writeFlags();
 
+  // ---- projection-only substep (dense/sparse equivalence fixture) ---------
+  // Projects an externally-staged face velocity field without advection or
+  // forces. Reuses the very same Poisson + RHS + gradient kernels as substep.
+  async function projectionSubstep(dt) {
+    setGrid(dt);
+    const divE = pipeline("divergence", WGSL.divergence, ["u", "r", "r", "r", "rw", "rw"]);
+    const gradE = pipeline("subtractGradient", WGSL.subtractGradient, ["u", "rw", "rw", "rw"]);
+
+    dispatch(divE, [B.gridData, B.u, B.v, B.w, B.flags, B.div, B.rhs], [nx, ny, nz]);
+    const divRaw = await readBuffer(B.div);
+    let meanDiv = 0;
+    for (let i = 0; i < nCells; i++) meanDiv += divRaw[i];
+    meanDiv /= nCells;
+    device.queue.writeBuffer(B.gridData, 76, new Float32Array([meanDiv]));
+    const fixE = pipeline("fixRhs", WGSL.fixRhs, ["u", "r", "rw", "r", "r"]);
+    dispatch(fixE, [B.gridData, B.div, B.rhs, B.dil, B.flags], [nx, ny, nz]);
+
+    const rms = (a) => { let s = 0; for (let i = 0; i < nCells; i++) s += a[i] * a[i]; return Math.sqrt(s / nCells); };
+    const divBefore = rms(divRaw);
+    const solve = await doPoisson(dt);
+    dispatch(gradE, [B.gridData, B.p, B.u, B.v, B.w], [nx + 1, ny + 1, nz + 1]);
+    dispatch(divE, [B.gridData, B.u, B.v, B.w, B.flags, B.div, B.rhs], [nx, ny, nz]);
+    const divPost = await readBuffer(B.div);
+    const divAfter = rms(divPost);
+    let maxDiv = 0, maxIdx = 0;
+    for (let i = 0; i < nCells; i++) if (Math.abs(divPost[i]) > maxDiv) { maxDiv = Math.abs(divPost[i]); maxIdx = i; }
+    solve.initialDivergence = divBefore;
+    solve.finalDivergence = divAfter;
+    solve.maxDivergence = maxDiv;
+    solve.meanDivergence = meanDiv;
+    solve.divDebug = { divBefore, divAfter, maxDiv, maxIdx, mean: meanDiv };
+    return solve;
+  }
+
   // ---- one numerical substep ----------------------------------------------
   async function substep(dt) {
+    if (options.projectionOnly === true) return projectionSubstep(dt);
     setGrid(dt);
     const advE = pipeline("advectVelocity", WGSL.advectVelocity, ["u", "r", "r", "r", "rw", "rw", "rw"]);
     const advS = pipeline("advectScalar", WGSL.advectScalar, ["u", "r", "r", "r", "rw"]);
@@ -1224,11 +1378,41 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     applyEmitters(dt);
+    const advMode = options.advection ?? "semi-lagrangian";
+    let advectionStats = null;
     if (options.advect !== false) {
       dispatch(advE, [B.gridData, B.u, B.v, B.w, B.uTmp, B.vTmp, B.wTmp], [nx, ny, nz]);
-      if ((options.advection ?? "semi-lagrangian") === "macCormack") {
+      if (advMode === "bfecc") {
+        // Genuine 4-stage BFECC: forward advect (scalar->scalarTmp), compensate
+        // the source by half the reverse-trace error (scalar->scalarMacro),
+        // re-advect the corrected source (scalarMacro->scalarTmp), then copy.
+        dispatch(advS, [B.gridData, B.uTmp, B.vTmp, B.wTmp, B.scalar, B.scalarTmp], [nx, ny, nz]);
+        const bfeccE = pipeline("bfeccCorrect", WGSL.bfeccCorrect,
+          ["u", "r", "r", "r", "r", "r", "rw"]);
+        dispatch(bfeccE, [B.gridData, B.uTmp, B.vTmp, B.wTmp, B.scalar, B.scalarTmp, B.scalarMacro], [nx, ny, nz]);
+        dispatch(advS, [B.gridData, B.uTmp, B.vTmp, B.wTmp, B.scalarMacro, B.scalarTmp], [nx, ny, nz]);
+      } else if (advMode === "flux") {
+        // Conservative first-order upwind finite-volume transport. The GPU
+        // kernel writes per-cell net face fluxes to B.flux; the residual and
+        // density mass drift are computed from authoritative buffer readback.
+        const before = await readBuffer(B.scalar);
+        const fluxE = pipeline("fluxAdvect", WGSL.fluxAdvect,
+          ["u", "r", "r", "r", "r", "rw", "rw"]);
+        dispatch(fluxE, [B.gridData, B.uTmp, B.vTmp, B.wTmp, B.scalar, B.scalarTmp, B.flux], [nx, ny, nz]);
+        const [flux, after] = await Promise.all([readBuffer(B.flux), readBuffer(B.scalarTmp)]);
+        let net = 0, abs = 0, massBefore = 0, massAfter = 0;
+        for (let i = 0; i < nCells; i++) {
+          net += flux[i * 4]; abs += Math.abs(flux[i * 4]);
+          massBefore += before[i * 4]; massAfter += after[i * 4];
+        }
+        advectionStats = {
+          fluxResidual: Math.abs(net) / (abs + 1e-12),
+          massDrift: Math.abs(massAfter - massBefore) / (Math.abs(massBefore) + 1e-12),
+        };
+      } else if (advMode === "macCormack") {
         // First-order forward pass -> scalarTmp, then bounded MacCormack
         // correction using src (pre-advection) and forward (post-advection).
+        dispatch(advS, [B.gridData, B.uTmp, B.vTmp, B.wTmp, B.scalar, B.scalarTmp], [nx, ny, nz]);
         const macE = pipeline("advectMacCormack", WGSL.advectScalarMacCormack,
           ["u", "r", "r", "r", "r", "r", "rw"]);
         dispatch(macE, [B.gridData, B.uTmp, B.vTmp, B.wTmp, B.scalar, B.scalarTmp, B.scalarMacro], [nx, ny, nz]);
@@ -1355,21 +1539,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
     for (let i = 0; i < nCells; i++) meanDiv += divRaw[i];
     meanDiv /= nCells;
     device.queue.writeBuffer(B.gridData, 76, new Float32Array([meanDiv]));
-    const fixE = pipeline("fixRhs", `${GRID_DECL}
-@group(0) @binding(0) var<uniform> g: M30Grid;
-@group(0) @binding(1) var<storage, read> div: array<f32>;
-@group(0) @binding(2) var<storage, read_write> rhs: array<f32>;
-@group(0) @binding(3) var<storage, read> dil: array<f32>;
-@group(0) @binding(4) var<storage, read> flags: array<u32>;
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let i=gid.x; let j=gid.y; let k=gid.z;
-  if (i>=g.nx || j>=g.ny || k>=g.nz) { return; }
-  let c=cellIndex(i,j,k,g.nx,g.ny);
-  if ((flags[c]&1u)!=0u) { rhs[c]=0.0; return; }
-  // Low-Mach thermal dilatation enters the Poisson RHS as a source.
-  rhs[c]=-(g.rho/g.dt)*(div[c]-g.reserved)+g.rho*g.dilation*dil[c];
-}`, ["u", "r", "rw", "r", "r"]);
+    const fixE = pipeline("fixRhs", WGSL.fixRhs, ["u", "r", "rw", "r", "r"]);
     dispatch(fixE, [B.gridData, B.div, B.rhs, B.dil, B.flags], [nx, ny, nz]);
     // Divergence diagnostics are computed from the authoritative GPU field via
     // direct readback and a fixed-order CPU reduction. The PCG reductions stay
@@ -1388,6 +1558,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     solve.maxDivergence = maxDiv;
     solve.meanDivergence = meanDiv;
     solve.divDebug = { divBefore, divAfter, maxDiv, maxIdx, mean: meanDiv };
+
+    if (advectionStats) {
+      solve.fluxResidual = advectionStats.fluxResidual;
+      solve.massDrift = advectionStats.massDrift;
+    }
 
     if (type === "liquid" && particleCount > 0) {
       // reconstruct cell velocity from projected faces for G2P
@@ -1447,7 +1622,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       cflEstimate: cflDt,
       substeps: sub,
       particleCount,
-      massDrift: 0,
+      fluxResidual: solve.fluxResidual ?? 0,
+      massDrift: solve.massDrift ?? 0,
       solver: solve.solver,
     };
     frame++;
@@ -1455,7 +1631,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   async function getField(which = "pressure") {
-    const map = { pressure: B.p, divergence: B.div, density: B.scalar,
+    const map = { pressure: B.p, divergence: B.div, density: B.scalar, flux: B.flux,
       velocity: B.u, velocityU: B.u, velocityV: B.v, velocityW: B.w, flags: B.flags,
       rhs: B.rhs, diag: B.diag, ap: B.ap, partial: B.partial, pcgP: B.pcgP, residual: B.r };
     const buffer = map[which];
@@ -1527,11 +1703,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       device.queue.writeBuffer(target, 0, data);
       return { written: data.length };
     },
-    getDiagnostics() { return { ...lastDiagnostics, emitters: emitters.length, obstacles: obstacles.length }; },
+    /** Define the free-surface fluid/air classification (1 = fluid, 0 = air).
+     *  Regenerates flags so poissonApply/fixRhs apply the Dirichlet p=0 BC to
+     *  fluid cells adjacent to air. Passing null restores whole-domain fluid. */
+    setFluidMask(values) {
+      if (values === null) { fluidMask = null; writeFlags(); return { fluidCells: nCells }; }
+      const data = values instanceof Uint8Array ? new Uint8Array(values) : new Uint8Array(values);
+      if (data.length !== nCells) throw m30Fail("inspection", "fluid mask size mismatch");
+      fluidMask = data;
+      writeFlags();
+      let fluidCells = 0; for (const v of data) if (v) fluidCells++;
+      return { fluidCells };
+    },
+    getDiagnostics() {
+      return { ...lastDiagnostics, advection: options.advection ?? "semi-lagrangian",
+        freeSurface: options.freeSurface !== false, emitters: emitters.length, obstacles: obstacles.length };
+    },
     getStats() {
       return { frame, particleCount, maxParticles, gridCells: nCells, faces: nU + nV + nW,
         knownGpuBytes: Object.values(B).reduce((s, b) => s + b.size, 0),
-        pipelines: pipelineCache.size, emitters: emitters.length, obstacles: obstacles.length };
+        pipelines: pipelineCache.size, emitters: emitters.length, obstacles: obstacles.length,
+        advection: options.advection ?? "semi-lagrangian",
+        freeSurface: options.freeSurface !== false,
+        fluxResidual: lastDiagnostics.fluxResidual, massDrift: lastDiagnostics.massDrift };
     },
     pause() { paused = true; return { paused }; },
     resume() { paused = false; return { paused }; },

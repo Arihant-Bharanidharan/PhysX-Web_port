@@ -31,7 +31,7 @@ export function m30sSplitCell(gx, gy, gz) {
 
 const GRID = `
 struct G {
-  nx:u32, ny:u32, nz:u32, active:u32,   // nx=TS, ny=TS, nz=TS, active cell count
+  nx:u32, ny:u32, nz:u32, cellCount:u32,   // nx=TS, ny=TS, nz=TS, active cell count
   dx:f32, dt:f32, rho:f32, viscosity:f32,
   gx:f32, gy:f32, gz:f32, buoyancy:f32,
   ambient:f32, cooling:f32, burnRate:f32, heatRelease:f32,
@@ -64,7 +64,7 @@ const WGSL = {
 @group(0) @binding(6) var<storage,read_write> rhs:array<f32>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>){
-  let c=gid.x; if(c>=g.active){return;}
+  let c=gid.x; if(c>=g.cellCount){return;}
   let xm=nb[c*6u]; let ym=nb[c*6u+2u]; let zm=nb[c*6u+4u];
   let xp=nb[c*6u+1u]; let yp=nb[c*6u+3u]; let zp=nb[c*6u+5u];
   // u[c] is the +x face owned by cell c (zero flux at domain boundary).
@@ -86,7 +86,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
 @group(0) @binding(4) var<storage,read_write> diag:array<f32>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>){
-  let c=gid.x; if(c>=g.active){return;}
+  let c=gid.x; if(c>=g.cellCount){return;}
   var sum=0.0; var n=0.0;
   for(var d=0u;d<6u;d++){
     let q=nb[c*6u+d]; if(q<0){continue;} sum=sum+x[u32(q)]; n=n+1.0;
@@ -104,7 +104,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
 @group(0) @binding(6) var<storage,read_write> x:array<f32>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>){
-  let c=gid.x; if(c>=g.active){return;}
+  let c=gid.x; if(c>=g.cellCount){return;}
   x[c]=0.0; r[c]=rhs[c]; z[c]=rhs[c]/diag[c]; p[c]=z[c];
 }`,
   pcgUpdateX: `${GRID}
@@ -118,7 +118,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
 @group(0) @binding(7) var<uniform> alpha:vec4<f32>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>){
-  let c=gid.x; if(c>=g.active){return;}
+  let c=gid.x; if(c>=g.cellCount){return;}
   x[c]=x[c]+alpha.x*p[c]; r[c]=r[c]-alpha.x*ap[c]; z[c]=r[c]/diag[c];
 }`,
   pcgUpdateP: `${GRID}
@@ -128,7 +128,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
 @group(0) @binding(3) var<uniform> beta:vec4<f32>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>){
-  let c=gid.x; if(c>=g.active){return;}
+  let c=gid.x; if(c>=g.cellCount){return;}
   p[c]=z[c]+beta.x*p[c];
 }`,
   reduceDot: `${GRID}
@@ -136,14 +136,14 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
 @group(0) @binding(1) var<storage,read> a:array<f32>;
 @group(0) @binding(2) var<storage,read> b:array<f32>;
 @group(0) @binding(3) var<storage,read_write> partial:array<f32>;
-var<workgroup> shared:array<f32,64>;
+var<workgroup> scratch:array<f32,64>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_id) lid:vec3<u32>,@builtin(workgroup_id) wid:vec3<u32>){
   let i=wid.x*64u+lid.x;
-  shared[lid.x]=select(0.0,a[i]*b[i],i<g.active);
+  scratch[lid.x]=select(0.0,a[i]*b[i],i<g.cellCount);
   workgroupBarrier();
-  for(var s=32u;s>0u;s=s/2u){ if(lid.x<s){shared[lid.x]=shared[lid.x]+shared[lid.x+s];} workgroupBarrier(); }
-  if(lid.x==0u){partial[wid.x]=shared[0];}
+  for(var s=32u;s>0u;s=s/2u){ if(lid.x<s){scratch[lid.x]=scratch[lid.x]+scratch[lid.x+s];} workgroupBarrier(); }
+  if(lid.x==0u){partial[wid.x]=scratch[0];}
 }`,
   subtractGradient: `${GRID}
 @group(0) @binding(0) var<uniform> g:G;
@@ -154,7 +154,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
 @group(0) @binding(5) var<storage,read> nb:array<i32>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>){
-  let c=gid.x; if(c>=g.active){return;}
+  let c=gid.x; if(c>=g.cellCount){return;}
   let xp=nb[c*6u+1u]; let yp=nb[c*6u+3u]; let zp=nb[c*6u+5u];
   let k=(g.dt/(g.rho*g.dx));
   if(xp>=0){ u[c]=u[c]-k*(p[u32(xp)]-p[c]); }
@@ -169,6 +169,11 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
 @group(0) @binding(2) var<storage,read> src:array<vec4<f32>>;
 @group(0) @binding(3) var<storage,read_write> dst:array<vec4<f32>>;
 @group(0) @binding(4) var<storage,read> tileTable:array<i32>;
+fn floordiv(a:i32,b:i32)->i32{
+  let q=a/b; let r=a%b;
+  if(r<0){return q-1;}
+  return q;
+}
 fn tileSlot(tx:i32,ty:i32,tz:i32)->i32{
   let R=i32(g.radius);
   let a=tx+R; let b=ty+R; let c=tz+R;
@@ -177,7 +182,7 @@ fn tileSlot(tx:i32,ty:i32,tz:i32)->i32{
   return tileTable[u32(a+n*(b+n*c))];
 }
 fn globalCell(gx:i32,gy:i32,gz:i32)->i32{
-  let tx=floor(gx/${TS}i); let ty=floor(gy/${TS}i); let tz=floor(gz/${TS}i);
+  let tx=floordiv(gx,${TS}i); let ty=floordiv(gy,${TS}i); let tz=floordiv(gz,${TS}i);
   let slot=tileSlot(tx,ty,tz);
   if(slot<0){return -1;}
   let lx=clamp(gx-tx*${TS}i,0,${TS-1});
@@ -202,7 +207,7 @@ fn sample(q:vec3<f32>)->vec4<f32>{
 }
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>){
-  let c=gid.x; if(c>=g.active){return;}
+  let c=gid.x; if(c>=g.cellCount){return;}
   let vel=src[c].xyz;
   dst[c]=sample(cells[c].xyz-vel*g.dt);
 }`,
@@ -213,12 +218,37 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
 @group(0) @binding(2) var<storage,read_write> vel:array<vec4<f32>>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>){
-  let c=gid.x; if(c>=g.active){return;}
+  let c=gid.x; if(c>=g.cellCount){return;}
   var v=vel[c].xyz;
   v=v+vec3<f32>(g.gx,g.gy,g.gz)*g.dt;
   v.y=v.y+g.buoyancy*(scalar[c].y-g.ambient)*g.dt;
   vel[c]=vec4<f32>(v,0.0);
 }`,
+  // Seed staggered faces from forced cell velocity before the divergence pass,
+  // so the Poisson RHS is derived from the exact field the projection modifies.
+  spreadFaces: `${GRID}
+ @group(0) @binding(0) var<uniform> g:G;
+ @group(0) @binding(1) var<storage,read> vel:array<vec4<f32>>;
+ @group(0) @binding(2) var<storage,read_write> u:array<f32>;
+ @group(0) @binding(3) var<storage,read_write> v:array<f32>;
+ @group(0) @binding(4) var<storage,read_write> w:array<f32>;
+ @compute @workgroup_size(64)
+ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+   let c=gid.x; if(c>=g.cellCount){return;}
+   u[c]=vel[c].x; v[c]=vel[c].y; w[c]=vel[c].z;
+ }`,
+  // Gather projected faces back into cell velocity for the next advection.
+  gatherFaces: `${GRID}
+ @group(0) @binding(0) var<uniform> g:G;
+ @group(0) @binding(1) var<storage,read> u:array<f32>;
+ @group(0) @binding(2) var<storage,read> v:array<f32>;
+ @group(0) @binding(3) var<storage,read> w:array<f32>;
+ @group(0) @binding(4) var<storage,read_write> vel:array<vec4<f32>>;
+ @compute @workgroup_size(64)
+ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+   let c=gid.x; if(c>=g.cellCount){return;}
+   vel[c]=vec4<f32>(u[c],v[c],w[c],0.0);
+ }`,
 };
 
 export function m30CreateSparseWorld(device, options = {}) {
@@ -231,6 +261,9 @@ export function m30CreateSparseWorld(device, options = {}) {
   const maxParticles = Math.max(16, options.maxParticles ?? 4096);
   const maxIter = Math.max(1, Math.min(256, options.maxPressureIterations ?? 80));
   const deterministic = options.deterministic === true;
+  // Projection-only mode skips advection/forces and never rewrites the face
+  // buffers from cell velocity: it is the dense/sparse equivalence fixture.
+  const projectionOnly = options.projectionOnly === true;
   const usage = globalThis.GPUBufferUsage;
   const maxActive = maxTiles * TS3;
   const tableSize = (2 * radius + 1) ** 3;
@@ -378,6 +411,8 @@ export function m30CreateSparseWorld(device, options = {}) {
     const up = pipeline("pcgUpdateP", WGSL.pcgUpdateP, ["u", "r", "rw", "u"]);
     const dot = pipeline("reduceDot", WGSL.reduceDot, ["u", "r", "r", "rw"]);
     const grad = pipeline("subtractGradient", WGSL.subtractGradient, ["u", "r", "rw", "rw", "rw", "r"]);
+    const spread = pipeline("spreadFaces", WGSL.spreadFaces, ["u", "r", "rw", "rw", "rw"]);
+    const gather = pipeline("gatherFaces", WGSL.gatherFaces, ["u", "r", "r", "r", "rw"]);
     const params = new Float32Array([1, 0, 0, 0]);
     const reduce = async () => {
       dispatch(dot, [B.grid, B.r, B.z, B.partial], activeCells);
@@ -386,13 +421,15 @@ export function m30CreateSparseWorld(device, options = {}) {
       return s;
     };
 
-    dispatch(adv, [B.grid, B.cells, B.vel, B.velTmp, B.tileTable], activeCells);
-    {
-      const e = device.createCommandEncoder();
-      e.copyBufferToBuffer(B.velTmp, 0, B.vel, 0, B.vel.size);
-      device.queue.submit([e.finish()]);
+    if (!projectionOnly) {
+      dispatch(adv, [B.grid, B.cells, B.vel, B.velTmp, B.tileTable], activeCells);
+      {
+        const e = device.createCommandEncoder();
+        e.copyBufferToBuffer(B.velTmp, 0, B.vel, 0, B.vel.size);
+        device.queue.submit([e.finish()]);
+      }
+      dispatch(frc, [B.grid, B.scalar, B.vel], activeCells);
     }
-    dispatch(frc, [B.grid, B.scalar, B.vel], activeCells);
     dispatch(divE, [B.grid, B.u, B.v, B.w, B.nb, B.div, B.rhs], activeCells);
     const before = (await read(B.div, activeCells)).reduce((s, v) => s + v * v, 0) / Math.max(1, activeCells);
     dispatch(app, [B.grid, B.p, B.nb, B.ap, B.diag], activeCells);
@@ -419,19 +456,17 @@ export function m30CreateSparseWorld(device, options = {}) {
       dispatch(up, [B.grid, B.z, B.pcgP, B.params], activeCells);
       rz = rz2;
     }
-    // Reconstruct staggered face velocities from projected cell velocity.
-    const spread = pipeline("spreadFaces", `${GRID}
-@group(0) @binding(0) var<uniform> g:G;
-@group(0) @binding(1) var<storage,read> vel:array<vec4<f32>>;
-@group(0) @binding(2) var<storage,read_write> u:array<f32>;
-@group(0) @binding(3) var<storage,read_write> v:array<f32>;
-@group(0) @binding(4) var<storage,read_write> w:array<f32>;
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid:vec3<u32>){
-  let c=gid.x; if(c>=g.active){return;}
-  u[c]=vel[c].x; v[c]=vel[c].y; w[c]=vel[c].z;
-}`, ["u", "r", "rw", "rw", "rw"]);
-    dispatch(spread, [B.grid, B.vel, B.u, B.v, B.w], activeCells);
+    if (projectionOnly) {
+      // Equivalence fixture: staged faces are authoritative. Apply the pressure
+      // gradient directly to them and recompute divergence from the projected
+      // faces (authoritative readback, not the stale pre-solve RHS).
+      dispatch(grad, [B.grid, B.p, B.u, B.v, B.w, B.nb], activeCells);
+      dispatch(divE, [B.grid, B.u, B.v, B.w, B.nb, B.div, B.rhs], activeCells);
+    } else {
+      // Baseline normal path: reconstruct staggered faces from the projected
+      // cell velocity at the end of the step.
+      dispatch(spread, [B.grid, B.vel, B.u, B.v, B.w], activeCells);
+    }
     const divArr = await read(B.div, activeCells);
     const after = divArr.reduce((s, v) => s + v * v, 0) / Math.max(1, activeCells);
     diagnostics = { iterations, residual, initialDivergence: Math.sqrt(before),
@@ -506,6 +541,21 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
         }
       }
       return { cells: count };
+    },
+    /** Bulk-write one staggered face field (fixture / controlled staging only). */
+    setFaceVelocity(which, values) {
+      const target = which === "u" ? B.u : which === "v" ? B.v : which === "w" ? B.w : null;
+      if (!target) throw fail("inspection", `unknown face field ${which}`);
+      const data = values instanceof Float32Array ? values : new Float32Array(values);
+      device.queue.writeBuffer(target, 0, data);
+      return { written: data.length };
+    },
+    /** Read back an authoritative GPU field over the active cell set. */
+    async getField(which = "pressure") {
+      const target = which === "pressure" ? B.p : which === "divergence" ? B.div
+        : which === "u" ? B.u : which === "v" ? B.v : which === "w" ? B.w : null;
+      if (!target) throw fail("inspection", `unknown field ${which}`);
+      return read(target, activeCells);
     },
     step,
     getDiagnostics() { return { ...diagnostics }; },
