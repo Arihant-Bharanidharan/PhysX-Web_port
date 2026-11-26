@@ -26,6 +26,36 @@ import {
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+// Platform-specific browser selection.  On this Windows host the recorded
+// real-WebGPU passes used Chrome for M28/M30 and Edge for M29 (Chrome stalls
+// after "ok 16 - Fast actor migration"; Edge loses the device with
+// DXGI_ERROR_DRIVER_INTERNAL_ERROR on M30).  An explicit CHROME_PATH always
+// wins; otherwise each gate gets its recorded-good browser first and falls
+// back to the other candidates.  This is diagnostics-visible, never a gate
+// assertion.
+const ALL_BROWSERS = [
+  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+  "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+  "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+];
+const CHROME_FIRST = ALL_BROWSERS.filter((candidate) => /chrome\.exe$/i.test(candidate));
+const EDGE_FIRST = [...ALL_BROWSERS.filter((candidate) => /msedge\.exe$/i.test(candidate)), ...CHROME_FIRST];
+
+function isFile(candidate) {
+  try {
+    return fs.existsSync(candidate) && fs.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveBrowser(name) {
+  const explicit = process.env.CHROME_PATH;
+  const candidates = explicit ? [explicit] : name === "M29" ? EDGE_FIRST : CHROME_FIRST;
+  return candidates.find(isFile) ?? null;
+}
+
 export const GATES = Object.freeze({
   M28: Object.freeze({
     label: "M28 User-WGSL physics kernels",
@@ -90,6 +120,8 @@ export async function runGateIsolated(name, opts = {}) {
   env.PHYSX_GATE_PORT = String(port);
   env.PHYSX_GATE_PROFILE = profileDir;
   env.PHYSX_GATE_PIDFILE = pidFile;
+  const browser = opts.chromePath ?? resolveBrowser(name);
+  if (browser) env.CHROME_PATH = browser;
   if (opts.injectFailure) env.PHYSX_GATE_INJECT_FAIL = "1";
   else delete env.PHYSX_GATE_INJECT_FAIL;
 
@@ -162,7 +194,7 @@ export async function runGateIsolated(name, opts = {}) {
   const diagnostics = [
     `[runner2:${name}] TERMINAL gate=${name} label="${gate.label}" code=${code} signal=${signal ?? "none"}`,
     `[runner2:${name}] marker=${markerFound ? gate.passMarker : failMarkerFound ? gate.failMarker : "NONE"} passed=${passed} forced=${forced} timedOut=${timedOut}`,
-    `[runner2:${name}] profile=${profileDir} serverPort=${port} httpPort=${ports.httpPort ?? "unknown"} cdpPort=${ports.cdpPort ?? "unknown"}`,
+    `[runner2:${name}] profile=${profileDir} serverPort=${port} httpPort=${ports.httpPort ?? "unknown"} cdpPort=${ports.cdpPort ?? "unknown"} browser=${browser ?? "unresolved"}`,
     `[runner2:${name}] elapsedMs=${elapsedMs} cleanupSucceeded=${cleanup.succeeded} remainingPids=${JSON.stringify(cleanup.remaining)}`,
     `[runner2:${name}] stderrTail=${JSON.stringify(tail(stderr))}`,
     `[runner2:${name}] stdoutTail=${JSON.stringify(tail(stdout))}`,
@@ -179,6 +211,7 @@ export async function runGateIsolated(name, opts = {}) {
     httpPort: ports.httpPort,
     cdpPort: ports.cdpPort,
     profile: profileDir,
+    browser: browser ?? null,
     code,
     signal,
     stdout,
