@@ -14,6 +14,8 @@
 // those are never bound, and it cannot write them because the generated
 // bindings are read-only. There is no termination guarantee.
 
+import { m28sValidate } from "./m28_wgsl_structural.js";
+
 const M28_ENGINE_FORMAT = "physx-web-m28-kernel-engine-v1";
 const M28_ENGINE_VERSION = 1;
 
@@ -554,6 +556,18 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
       throw m28Fail("deterministic mode", "DETERMINISTIC_WGSL cannot declare a fast-only policy");
     }
     m28ValidateBindings(source, normalized);
+    // Structural bounded-profile validation is strictly additive: it rejects
+    // the documented unsupported constructs but never replaces the GPU
+    // compiler (authoritative for full WGSL validity) and never preempts the
+    // feature / bounded-execution / binding diagnostics above. Native trusted
+    // sources get the feature-only subset so invalid WGSL still reaches the
+    // compiler; bounded profiles get the full structural subset.
+    incoming.__structuralCheck = incoming.executionProfile === "RESTRICTED_BOUNDED_WGSL"
+      ? m28sValidate(source, {
+          maxBoundedLoop: cfgLimits.maxBoundedLoop,
+          maxInvocations: devLimits.maxComputeInvocationsPerWorkgroup ?? 256,
+        })
+      : m28sValidate(source, { checks: ["forbidden"] });
     // Identity must cover the whole capability manifest, not just source text:
     // two kernels sharing source but declaring different phases/outputs/policy
     // must not be interchangeable across replays or checkpoints.
@@ -577,6 +591,7 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
       config: incoming.config && typeof incoming.config === "object" ? { ...incoming.config } : {},
       claimDeterministic: incoming.deterministic === true,
       boundedCheck: incoming.__boundedCheck ?? null,
+      structuralCheck: incoming.__structuralCheck ?? null,
       determinismPolicy: incoming.determinismPolicy === "fast-only" ? "fast-only" : "deterministic-compatible",
       executionProfile: ["TRUSTED_NATIVE_WGSL", "RESTRICTED_BOUNDED_WGSL", "DETERMINISTIC_WGSL"]
         .includes(incoming.executionProfile) ? incoming.executionProfile : "TRUSTED_NATIVE_WGSL",
