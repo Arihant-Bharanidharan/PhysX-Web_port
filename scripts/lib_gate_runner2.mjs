@@ -189,12 +189,22 @@ async function runGateAttempt(name, opts = {}) {
   const ports = pickPortFromStdout(stdout, name);
   const markerFound = stdout.includes(gate.passMarker);
   const failMarkerFound = stdout.includes(gate.failMarker);
+  // The headless driver runs its own poll deadline whose clock starts only
+  // after CDP connect + adapter setup.  On a slow/stalled renderer it can
+  // therefore exit on its own at ~timeout+setup seconds -- before this
+  // supervisor's wall-clock deadline -- leaving forced=false and timedOut=false
+  // even though no terminal marker was produced.  Detect that explicit driver
+  // signature as a transient hang so bounded recovery still engages.  A real
+  // FAIL marker (or a pass marker) is a genuine gate verdict and is never
+  // retried; only the no-marker TIMEOUT qualifies.
+  const internalTimeout = !failMarkerFound && !markerFound &&
+    new RegExp(`\\[${name.toLowerCase()}-headless\\] TIMEOUT after`).test(stdout);
   const passed = code === 0 && markerFound && !forced && !spawnError;
   const elapsedMs = endedAt - startedAt;
 
   const diagnostics = [
     `[runner2:${name}] TERMINAL gate=${name} label="${gate.label}" code=${code} signal=${signal ?? "none"}`,
-    `[runner2:${name}] marker=${markerFound ? gate.passMarker : failMarkerFound ? gate.failMarker : "NONE"} passed=${passed} forced=${forced} timedOut=${timedOut}`,
+    `[runner2:${name}] marker=${markerFound ? gate.passMarker : failMarkerFound ? gate.failMarker : "NONE"} passed=${passed} forced=${forced} timedOut=${timedOut} internalTimeout=${internalTimeout}`,
     `[runner2:${name}] profile=${profileDir} serverPort=${port} httpPort=${ports.httpPort ?? "unknown"} cdpPort=${ports.cdpPort ?? "unknown"} browser=${browser ?? "unresolved"}`,
     `[runner2:${name}] elapsedMs=${elapsedMs} cleanupSucceeded=${cleanup.succeeded} remainingPids=${JSON.stringify(cleanup.remaining)}`,
     `[runner2:${name}] stderrTail=${JSON.stringify(tail(stderr))}`,
@@ -222,6 +232,7 @@ async function runGateAttempt(name, opts = {}) {
     failMarkerFound,
     forced,
     timedOut,
+    internalTimeout,
     spawnError: spawnError ? String(spawnError) : null,
     startedAt,
     endedAt,
@@ -233,12 +244,14 @@ async function runGateAttempt(name, opts = {}) {
 
 /**
  * Run one gate, with an optional bounded recovery from a transient browser /
- * WebGPU hang.  A hang is detected ONLY as a forced wall-clock cleanup with no
- * gate terminal marker; that is an infrastructure fault, not a gate result.
- * Each attempt gets a brand-new OS-assigned port and profile and the owned
- * tree is torn down before retrying.  A real pass still requires exit code 0
- * plus the gate's own terminal marker, and an injected failure is never
- * retried.  Every attempt is recorded in attemptHistory for the report.
+ * WebGPU hang.  A hang is detected ONLY as (a) a forced wall-clock cleanup, or
+ * (b) the headless driver's own no-terminal-marker TIMEOUT signature, in both
+ * cases with neither a pass nor a FAIL marker; that is an infrastructure
+ * fault, not a gate result.  Each attempt gets a brand-new OS-assigned port
+ * and profile and the owned tree is torn down before retrying.  A real pass
+ * still requires exit code 0 plus the gate's own terminal marker, and an
+ * injected failure / real FAIL marker is never retried.  Every attempt is
+ * recorded in attemptHistory for the report.
  */
 export async function runGateIsolated(name, opts = {}) {
   const maxAttempts = Math.max(1, Number(opts.attempts ?? 1));
@@ -252,13 +265,14 @@ export async function runGateIsolated(name, opts = {}) {
       passed: result.passed,
       forced: result.forced,
       timedOut: result.timedOut,
+      internalTimeout: result.internalTimeout,
       markerFound: result.markerFound,
       profile: result.profile,
       port: result.port,
     });
-    const transientHang = result.forced || result.timedOut;
+    const transientHang = result.forced || result.timedOut || result.internalTimeout;
     if (!transientHang || opts.injectFailure || attempt === maxAttempts) break;
-    process.stdout.write(`[runner2] ${name} attempt ${attempt}: forced timeout with no terminal marker; retrying with fresh port/profile\n`);
+    process.stdout.write(`[runner2] ${name} attempt ${attempt}: timeout with no terminal marker (forced=${result.forced} timedOut=${result.timedOut} internalTimeout=${result.internalTimeout}); retrying with fresh port/profile\n`);
     // Brief bounded backoff lets a transient GPU/driver stall settle before a
     // brand-new browser is launched on a brand-new port and profile.
     await sleep(Math.min(1000 * attempt, 5000));
