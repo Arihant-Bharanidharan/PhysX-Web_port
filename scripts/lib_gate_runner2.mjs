@@ -197,8 +197,11 @@ async function runGateAttempt(name, opts = {}) {
   // signature as a transient hang so bounded recovery still engages.  A real
   // FAIL marker (or a pass marker) is a genuine gate verdict and is never
   // retried; only the no-marker TIMEOUT qualifies.
+  // The supervisor prints the tag verbatim (e.g. "[M29-headless]"), so the
+  // detector must be case-insensitive; otherwise the uppercase tag would slip
+  // past a name.toLowerCase() pattern and transient hangs would never retry.
   const internalTimeout = !failMarkerFound && !markerFound &&
-    new RegExp(`\\[${name.toLowerCase()}-headless\\] TIMEOUT after`).test(stdout);
+    new RegExp(`\\[${name.toLowerCase()}-headless\\] TIMEOUT after`, "i").test(stdout);
   const passed = code === 0 && markerFound && !forced && !spawnError;
   const elapsedMs = endedAt - startedAt;
 
@@ -257,8 +260,10 @@ export async function runGateIsolated(name, opts = {}) {
   const maxAttempts = Math.max(1, Number(opts.attempts ?? 1));
   const attemptHistory = [];
   let result;
+  let firstStartedAt;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     result = await runGateAttempt(name, opts);
+    if (firstStartedAt === undefined) firstStartedAt = result.startedAt;
     attemptHistory.push({
       attempt,
       code: result.code,
@@ -277,6 +282,12 @@ export async function runGateIsolated(name, opts = {}) {
     // brand-new browser is launched on a brand-new port and profile.
     await sleep(Math.min(1000 * attempt, 5000));
   }
+  // Report one span from the first attempt's start to the last attempt's end.
+  // The per-attempt resources (port/profile/pid tree) remain in attemptHistory;
+  // only the top-level timing is widened so concurrency checks see the whole
+  // recovery window instead of just the final attempt.
+  result.startedAt = firstStartedAt;
+  result.elapsedMs = result.endedAt - firstStartedAt;
   result.attemptHistory = attemptHistory;
   if (attemptHistory.length > 1) {
     process.stdout.write(`[runner2:${name}] transient recovery :: ${JSON.stringify(attemptHistory)}\n`);
