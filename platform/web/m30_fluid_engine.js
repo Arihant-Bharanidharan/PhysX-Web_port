@@ -403,6 +403,129 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   out[idx] = c + (g.viscosity * g.dt / (g.dx*g.dx)) * lap;
 }`,
 
+  // ---- trusted M28 staged-fluid-write kernels ------------------------------
+  // These run only on engine-owned buffers handed over by M28's
+  // acceptKernelBuffer(); kernel authors never bind authoritative state and
+  // never see a GPUBuffer handle. All contributions are finite-checked on the
+  // GPU before any of them is folded into authoritative fluid state.
+  kernelValidateFinite: `${GRID_DECL}
+@group(0) @binding(0) var<storage, read> data: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> flag: array<atomic<u32>>;
+fn bad(x: f32) -> bool {
+  let b = bitcast<u32>(x);
+  return (b & 0x7f800000u) == 0x7f800000u;
+}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= arrayLength(&data)) { return; }
+  let v = data[i];
+  if (bad(v.x) || bad(v.y) || bad(v.z) || bad(v.w)) { atomicStore(&flag[0], 1u); }
+}`,
+
+  kernelForce: `${GRID_DECL}
+@group(0) @binding(0) var<uniform> g: M30Grid;
+@group(0) @binding(1) var<storage, read> f: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> u: array<f32>;
+@group(0) @binding(3) var<storage, read_write> v: array<f32>;
+@group(0) @binding(4) var<storage, read_write> w: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i=gid.x; let j=gid.y; let k=gid.z;
+  if (i>=g.nx || j>=g.ny || k>=g.nz) { return; }
+  let idx = cellIndex(i,j,k,g.nx,g.ny);
+  if (idx >= arrayLength(&f)) { return; }
+  let a = f[idx].xyz * g.dt;
+  let ui = uIndex(i,j,k,g.nx,g.ny);
+  let vi = vIndex(i,j,k,g.nx,g.ny);
+  let wi = wIndex(i,j,k,g.nx,g.ny);
+  u[ui] = u[ui] + a.x; v[vi] = v[vi] + a.y; w[wi] = w[wi] + a.z;
+}`,
+
+  kernelScalar: `${GRID_DECL}
+@group(0) @binding(0) var<uniform> g: M30Grid;
+@group(0) @binding(1) var<storage, read> f: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform> off: vec4<f32>;
+@group(0) @binding(3) var<storage, read_write> s: array<vec4<f32>>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let c = gid.x;
+  if (c >= g.nx*g.ny*g.nz || c >= arrayLength(&f)) { return; }
+  let a = f[c];
+  let o = u32(off.x);
+  var val = s[c];
+  if (o == 0u) { val.x = val.x + a.x; }
+  else if (o == 1u) { val.y = val.y + a.x; }
+  else if (o == 2u) { val.z = val.z + a.x; }
+  else { val.w = val.w + a.x; }
+  s[c] = val;
+}`,
+
+  kernelParticleForce: `${GRID_DECL}
+@group(0) @binding(0) var<uniform> g: M30Grid;
+@group(0) @binding(1) var<uniform> p: vec4<u32>;
+@group(0) @binding(2) var<storage, read> f: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> pv: array<vec4<f32>>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= p.x || i >= p.y || i >= arrayLength(&f)) { return; }
+  let a = f[i].xyz * g.dt;
+  let old = pv[i];
+  pv[i] = vec4<f32>(old.x + a.x, old.y + a.y, old.z + a.z, old.w);
+}`,
+
+  kernelAccumulateViscosity: `
+@group(0) @binding(0) var<storage, read> f: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> vf: array<vec4<f32>>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= arrayLength(&vf) || i >= arrayLength(&f)) { return; }
+  vf[i] = vf[i] + f[i];
+}`,
+
+  kernelViscosityLocal: `${GRID_DECL}
+@group(0) @binding(0) var<uniform> g: M30Grid;
+@group(0) @binding(1) var<storage, read> u: array<f32>;
+@group(0) @binding(2) var<storage, read> v: array<f32>;
+@group(0) @binding(3) var<storage, read> w: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+@group(0) @binding(5) var<uniform> axis: vec4<u32>;
+@group(0) @binding(6) var<storage, read> vf: array<vec4<f32>>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i=gid.x; let j=gid.y; let k=gid.z;
+  if (i>=g.nx || j>=g.ny || k>=g.nz) { return; }
+  let im = select(0u,i-1u,i>0u); let ip = min(i+1u,g.nx-1u);
+  let jm = select(0u,j-1u,j>0u); let jp = min(j+1u,g.ny-1u);
+  let km = select(0u,k-1u,k>0u); let kp = min(k+1u,g.nz-1u);
+  var idx:u32; var i0:u32; var i1:u32; var j0:u32; var j1:u32; var k0:u32; var k1:u32;
+  if (axis.x==0u) {
+    idx=uIndex(i,j,k,g.nx,g.ny); i0=uIndex(im,j,k,g.nx,g.ny); i1=uIndex(ip,j,k,g.nx,g.ny);
+    j0=uIndex(i,jm,k,g.nx,g.ny); j1=uIndex(i,jp,k,g.nx,g.ny);
+    k0=uIndex(i,j,km,g.nx,g.ny); k1=uIndex(i,j,kp,g.nx,g.ny);
+  } else if (axis.x==1u) {
+    idx=vIndex(i,j,k,g.nx,g.ny); i0=vIndex(im,j,k,g.nx,g.ny); i1=vIndex(ip,j,k,g.nx,g.ny);
+    j0=vIndex(i,jm,k,g.nx,g.ny); j1=vIndex(i,jp,k,g.nx,g.ny);
+    k0=vIndex(i,j,km,g.nx,g.ny); k1=vIndex(i,j,kp,g.nx,g.ny);
+  } else {
+    idx=wIndex(i,j,k,g.nx,g.ny); i0=wIndex(im,j,k,g.nx,g.ny); i1=wIndex(ip,j,k,g.nx,g.ny);
+    j0=wIndex(i,jm,k,g.nx,g.ny); j1=wIndex(i,jp,k,g.nx,g.ny);
+    k0=wIndex(i,j,km,g.nx,g.ny); k1=wIndex(i,j,kp,g.nx,g.ny);
+  }
+  var c:f32; var lap:f32;
+  if (axis.x==0u) {
+    c=u[idx]; lap=u[i0]+u[i1]+u[j0]+u[j1]+u[k0]+u[k1]-6.0*c;
+  } else if (axis.x==1u) {
+    c=v[idx]; lap=v[i0]+v[i1]+v[j0]+v[j1]+v[k0]+v[k1]-6.0*c;
+  } else {
+    c=w[idx]; lap=w[i0]+w[i1]+w[j0]+w[j1]+w[k0]+w[k1]-6.0*c;
+  }
+  let coeff = vf[cellIndex(i,j,k,g.nx,g.ny)].x;
+  out[idx] = c + (coeff * g.dt / (g.dx*g.dx)) * lap;
+}`,
+
   // ---- P2G deterministic particle assignment ------------------------------
   p2gAssign: `${GRID_DECL}
 @group(0) @binding(0) var<uniform> g: M30Grid;
@@ -890,6 +1013,10 @@ export function m30CreateFluidWorld(device, backend, options = {}) {
     diag: f32Arr(nCells), dil: f32Arr(nCells),
     flags: f32Arr(nCells), // stored as u32 words via DataView
     scalar: vec4Arr(nCells), scalarTmp: vec4Arr(nCells), scalarMacro: vec4Arr(nCells),
+    // Local viscosity coefficients supplied by trusted M28 staged writes. Never
+    // authored directly: populated only by copyBufferToBuffer from an accepted
+    // kernel-private staging buffer after GPU finite validation.
+    viscField: vec4Arr(nCells),
     flux: vec4Arr(nCells), // conservative transport net face flux (vec4 audit field)
     gvel: vec4Arr(nCells), gvelOld: vec4Arr(nCells), gmass: f32Arr(nCells),
     pos: vec4Arr(maxParticles), pvel: vec4Arr(maxParticles), affine: vec4Arr(maxParticles * 3),
@@ -897,6 +1024,9 @@ export function m30CreateFluidWorld(device, backend, options = {}) {
     counts: buf(nCells * 4, "counts"), slot: f32Arr(nCells * M30_MAX_PER_CELL),
     partial: f32Arr(Math.ceil(nCells / 64)),
     scalars: f32Arr(4),
+    // Per-dispatch scalar/particle-count parameters for trusted kernel
+    // application kernels. Never exposed to kernel authors.
+    kernelParams: buf(16, "kernelParams", true),
     gridData: buf(128, "grid", true),
     pcgParams: buf(16, "pcgParams", true),
     transferParams: buf(16, "transferParams", true),
@@ -961,6 +1091,21 @@ export function m30CreateFluidWorld(device, backend, options = {}) {
   let deviceLost = false;
   device.lost?.then?.(() => { deviceLost = true; });
   let frame = 0;
+  // M28 staged-fluid-write boundary. Kernel-private GPU buffers are accepted
+  // during an M28 phase, GPU-validated here, and folded into authoritative M30
+  // state once per step by trusted pipelines. `generation` invalidates pending
+  // staged writes across reset()/restore() so a checkpoint cannot resurrect a
+  // contribution staged against a different fluid state.
+  let generation = 0;
+  const kernelContributions = [];
+  const kernelWriteChannels = new Set([
+    "fluid.force", "fluid.particleForce", "fluid.heatSource",
+    "fluid.smokeSource", "fluid.fuelSource", "fluid.viscosity", "fluid.materialProperty",
+  ]);
+  const kernelStats = {
+    accepted: 0, rejected: 0, staleDrops: 0, nonFiniteDrops: 0,
+    finiteChecks: 0, applied: 0, steps: 0,
+  };
   let lastDiagnostics = {
     initialDivergence: 0, finalDivergence: 0, initialResidual: 0,
     finalResidual: 0, relativeResidual: 0, iterations: 0, converged: false,
@@ -1089,9 +1234,11 @@ fn m28Main(@builtin(global_invocation_id) gid: vec3<u32>) {
     const zeros = (b) => device.queue.writeBuffer(b, 0, new Uint8Array(b.size));
     for (const k of ["u","v","w","uTmp","vTmp","wTmp","uOld","vOld","wOld","p","pTmp","div","divRel","rhs",
       "r","z","pcgP","ap","diag","dil","flags","scalar","scalarTmp","gvel","gvelOld","gmass",
-      "pos","pvel","affine","pCells","pWeights","counts","slot","partial","scalars","scalarMacro","flux"]) zeros(B[k]);
+      "pos","pvel","affine","pCells","pWeights","counts","slot","partial","scalars","scalarMacro","flux",
+      "viscField","kernelParams"]) zeros(B[k]);
     fluidMask = null;
     particleCount = 0; frame = 0;
+    generation++; clearKernelContributions();
   }
   reset();
 
@@ -1152,6 +1299,141 @@ fn m28Main(@builtin(global_invocation_id) gid: vec3<u32>) {
     staging.unmap(); staging.destroy();
     return out;
   }
+  // Finite-validation flags are atomic<u32>; read them as u32 so the test is
+  // explicit rather than relying on float reinterpretation of the bit pattern.
+  async function readFlag(buffer) {
+    const staging = device.createBuffer({ size: 4, usage: usage.COPY_DST | usage.MAP_READ });
+    const enc = device.createCommandEncoder({ label: "m30-flag-read" });
+    enc.copyBufferToBuffer(buffer, 0, staging, 0, 4);
+    device.queue.submit([enc.finish()]);
+    await staging.mapAsync(globalThis.GPUMapMode.READ);
+    const value = new Uint32Array(staging.getMappedRange(0, 4).slice(0))[0];
+    staging.unmap(); staging.destroy();
+    return value;
+  }
+
+  // ---- trusted M28 staged-fluid-write boundary -----------------------------
+  // M28 owns the private contribution buffers and calls acceptKernelBuffer()
+  // once per fluid output. M30 immediately copies the buffer into domain-owned
+  // storage and runs a GPU finite check; the raw handle is never retained or
+  // handed back. No contribution reaches authoritative state until
+  // prepareKernelContributions() has observed a clean validation flag.
+  function destroyKernelEntry(e) {
+    try { e.stage?.destroy?.(); } catch { /* gone */ }
+    try { e.flag?.destroy?.(); } catch { /* gone */ }
+  }
+  function clearKernelContributions() {
+    for (const e of kernelContributions) destroyKernelEntry(e);
+    kernelContributions.length = 0;
+  }
+  function validateAndStage(source, count) {
+    const bytes = Math.max(16, count * 16);
+    const stage = device.createBuffer({ size: bytes, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+    const flag = device.createBuffer({ size: 4, usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC });
+    device.queue.writeBuffer(flag, 0, new Uint32Array([0]));
+    const entry = pipeline("kernelValidateFinite", WGSL.kernelValidateFinite, ["r", "rw"]);
+    const enc = device.createCommandEncoder({ label: "m30-kernel-validate" });
+    if (count > 0) enc.copyBufferToBuffer(source, 0, stage, 0, count * 16);
+    const pass = enc.beginComputePass();
+    pass.setPipeline(entry.pipeline);
+    pass.setBindGroup(0, group(entry, [stage, flag]));
+    pass.dispatchWorkgroups(Math.ceil(Math.max(1, count) / M30_WG));
+    pass.end();
+    device.queue.submit([enc.finish()]);
+    return { stage, flag };
+  }
+  function rejectKernelWrite(reason) {
+    kernelStats.rejected += 1;
+    return { accepted: false, reason };
+  }
+  function acceptKernelBuffer(kind, buffer, count, expectedGeneration) {
+    if (destroyed || deviceLost) return rejectKernelWrite("fluid domain is inactive");
+    if (!kernelWriteChannels.has(kind)) return rejectKernelWrite(`unsupported channel ${String(kind)}`);
+    if (expectedGeneration !== generation) {
+      kernelStats.staleDrops += 1;
+      return rejectKernelWrite("stale kernel generation");
+    }
+    if (!buffer || typeof buffer !== "object") return rejectKernelWrite("invalid staging buffer");
+    const n = Number(count);
+    if (!Number.isInteger(n) || n < 0) return rejectKernelWrite("invalid contribution count");
+    const capacity = kind === "fluid.particleForce" ? maxParticles : nCells;
+    if (n > capacity) return rejectKernelWrite("contribution exceeds fluid capacity");
+    let staged;
+    try {
+      staged = validateAndStage(buffer, n);
+    } catch (error) {
+      return rejectKernelWrite(`GPU validation staging failed: ${String(error?.message ?? error)}`);
+    }
+    kernelContributions.push({ kind, count: n, generation: expectedGeneration, stage: staged.stage, flag: staged.flag });
+    kernelStats.accepted += 1;
+    return { accepted: true, count: n, generation: expectedGeneration };
+  }
+
+  async function prepareKernelContributions() {
+    if (destroyed || deviceLost || kernelContributions.length === 0) return { apply: false, finite: true };
+    const live = [], stale = [];
+    for (const e of kernelContributions) (e.generation === generation ? live : stale).push(e);
+    kernelContributions.length = 0;
+    for (const e of stale) { kernelStats.staleDrops += 1; destroyKernelEntry(e); }
+    if (live.length === 0) return { apply: false, finite: true };
+    kernelContributions.push(...live);
+    const flags = await Promise.all(live.map((e) => readFlag(e.flag)));
+    kernelStats.finiteChecks += live.length;
+    const finite = flags.every((f) => f === 0);
+    if (!finite) {
+      kernelStats.nonFiniteDrops += live.length;
+      clearKernelContributions();
+      return { apply: false, finite: false };
+    }
+    kernelStats.applied += live.length;
+    return { apply: true, finite: true };
+  }
+
+  function applyKernelParticleForce() {
+    const entries = kernelContributions.filter((e) => e.kind === "fluid.particleForce");
+    if (!entries.length) return;
+    const entry = pipeline("kernelParticleForce", WGSL.kernelParticleForce, ["u", "u", "r", "rw"]);
+    for (const e of entries) {
+      device.queue.writeBuffer(B.kernelParams, 0, new Uint32Array([e.count, Math.min(particleCount, e.count), 0, 0]));
+      dispatch1(entry, [B.gridData, B.kernelParams, e.stage, B.pvel], e.count);
+    }
+  }
+  function applyKernelForce(dstU = B.uTmp, dstV = B.vTmp, dstW = B.wTmp) {
+    const entries = kernelContributions.filter((e) => e.kind === "fluid.force");
+    if (!entries.length) return;
+    const entry = pipeline("kernelForce", WGSL.kernelForce, ["u", "r", "rw", "rw", "rw"]);
+    for (const e of entries) dispatch(entry, [B.gridData, e.stage, dstU, dstV, dstW], [nx, ny, nz]);
+  }
+  function applyKernelScalar() {
+    const offsets = { "fluid.heatSource": 1, "fluid.smokeSource": 0, "fluid.fuelSource": 2 };
+    const entry = pipeline("kernelScalar", WGSL.kernelScalar, ["u", "r", "u", "rw"]);
+    for (const e of kernelContributions) {
+      const offset = offsets[e.kind];
+      if (offset === undefined) continue;
+      device.queue.writeBuffer(B.kernelParams, 0, new Float32Array([offset, 0, 0, 0]));
+      dispatch(entry, [B.gridData, e.stage, B.kernelParams, B.scalar], nCells);
+    }
+  }
+  function applyKernelViscosity() {
+    const entries = kernelContributions.filter((e) => e.kind === "fluid.viscosity" || e.kind === "fluid.materialProperty");
+    if (!entries.length) return;
+    zeros(B.viscField);
+    const acc = pipeline("kernelAccumulateViscosity", WGSL.kernelAccumulateViscosity, ["r", "rw"]);
+    for (const e of entries) dispatch1(acc, [e.stage, B.viscField], nCells);
+    const local = pipeline("kernelViscosityLocal", WGSL.kernelViscosityLocal, ["u", "r", "r", "r", "rw", "u", "r"]);
+    const axBuf = device.createBuffer({ size: 16, usage: usage.UNIFORM | usage.COPY_DST });
+    for (const [axis, src] of [[0, B.uTmp], [1, B.vTmp], [2, B.wTmp]]) {
+      device.queue.writeBuffer(axBuf, 0, new Uint32Array([axis, 0, 0, 0]));
+      const scratch = device.createBuffer({ size: src.size, usage: usage.STORAGE | usage.COPY_DST });
+      const cp = device.createCommandEncoder();
+      cp.copyBufferToBuffer(src, 0, scratch, 0, src.size);
+      device.queue.submit([cp.finish()]);
+      dispatch(local, [B.gridData, scratch, scratch, scratch, src, axBuf, B.viscField], [nx, ny, nz]);
+      scratch.destroy();
+    }
+    axBuf.destroy();
+  }
+
   function setGrid(dt, extra = {}) {
     gf[5] = dt;
     if (extra.dilation !== undefined) gf[20] = extra.dilation;
@@ -1310,8 +1592,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // ---- projection-only substep (dense/sparse equivalence fixture) ---------
   // Projects an externally-staged face velocity field without advection or
   // forces. Reuses the very same Poisson + RHS + gradient kernels as substep.
-  async function projectionSubstep(dt) {
+  async function projectionSubstep(dt, applyKernel = false) {
     setGrid(dt);
+    // In projection-only mode there is no advection/P2G stage, so kernel
+    // contributions fold straight into the authoritative face/scalar fields
+    // before the Poisson projection reads them.
+    if (applyKernel) {
+      applyKernelForce(B.u, B.v, B.w);
+      applyKernelScalar();
+    }
     const divE = pipeline("divergence", WGSL.divergence, ["u", "r", "r", "r", "rw", "rw"]);
     const gradE = pipeline("subtractGradient", WGSL.subtractGradient, ["u", "rw", "rw", "rw"]);
 
@@ -1342,8 +1631,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   // ---- one numerical substep ----------------------------------------------
-  async function substep(dt) {
-    if (options.projectionOnly === true) return projectionSubstep(dt);
+  async function substep(dt, applyKernel = false) {
+    if (options.projectionOnly === true) return projectionSubstep(dt, applyKernel);
     setGrid(dt);
     const advE = pipeline("advectVelocity", WGSL.advectVelocity, ["u", "r", "r", "r", "rw", "rw", "rw"]);
     const advS = pipeline("advectScalar", WGSL.advectScalar, ["u", "r", "r", "r", "rw"]);
@@ -1358,6 +1647,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     const faceE = pipeline("facesFromCells", WGSL.facesFromCells, ["u", "r", "rw", "rw", "rw"]);
     const g2pE = pipeline("g2p", WGSL.g2p, ["u", "r", "r", "r", "r", "r", "rw", "rw", "u", "r"]);
     const padvE = pipeline("particleAdvect", WGSL.particleAdvect, ["rw", "rw", "r"]);
+
+    // Kernel particle forces modify particle velocity BEFORE P2G so the effect
+    // reaches the grid this substep; G2P at the end legitimately overwrites pvel.
+    if (applyKernel) applyKernelParticleForce();
 
     // snapshot grid velocity for FLIP
     const enc0 = device.createCommandEncoder({ label: "m30-snapshot" });
@@ -1465,6 +1758,8 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
         dispatch(forceE, [B.gridData, B.scalarMacro, B.uTmp, B.vTmp, B.wTmp], [nx, ny, nz]);
       }
     }
+    // GPU-staged kernel forces fold into the pre-projection velocity field.
+    if (applyKernel) applyKernelForce(B.uTmp, B.vTmp, B.wTmp);
     const stagedScalar = [
       ...(fluidContributions.heat ?? []).map((a) => ({ a, o: 1 })),
       ...(fluidContributions.smoke ?? []).map((a) => ({ a, o: 0 })),
@@ -1498,6 +1793,9 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
       }
       offBuf.destroy();
     }
+    // GPU-staged kernel heat/smoke/fuel fold into the scalar field before
+    // combustion so buoyancy and diffusion see the contribution this substep.
+    if (applyKernel) applyKernelScalar();
     dispatch1(combE, [B.gridData, B.scalar, B.dil], nCells);
 
     if (viscosity > 0) {
@@ -1523,6 +1821,10 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
       enc2.copyBufferToBuffer(B.scalarTmp, 0, B.scalar, 0, B.scalar.size);
       device.queue.submit([enc2.finish()]);
     }
+    // Kernel viscosity / material-property contributions are localized to the
+    // cells the author wrote. They are applied by a trusted laplacian kernel
+    // after ordinary viscosity and before projection reads the velocity.
+    if (applyKernel) applyKernelViscosity();
 
     // copy advected velocity into authoritative buffers
     const enc2 = device.createCommandEncoder({ label: "m30-velocity-swap" });
@@ -1596,6 +1898,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (deviceLost) throw m30Fail("device", "GPU device has been lost");
     if (!Number.isFinite(dt) || dt <= 0) throw m30Fail("step", "dt must be positive and finite");
     if (paused) return { paused: true, frame };
+    // Validate and publish staged WGSL contributions exactly once per step.
+    // A non-finite GPU contribution drops the whole batch before any trusted
+    // pipeline touches authoritative fluid state.
+    const kernelReady = await prepareKernelContributions();
     await syncCouplings();
     setGrid(dt);
     // CFL estimate from the ACTUAL maximum face velocity (bounded readback).
@@ -1607,7 +1913,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     const sub = Math.max(1, Math.min(maxSubsteps, Math.ceil(dt / Math.max(cflDt, 1e-6))));
     const subDt = dt / sub;
     let solve = { iterations: 0, converged: false, residual: 0 };
-    for (let i = 0; i < sub; i++) solve = await substep(subDt);
+    for (let i = 0; i < sub; i++) solve = await substep(subDt, kernelReady.apply && i === 0);
+    clearKernelContributions();
+    if (kernelReady.apply) kernelStats.steps += 1;
     lastDiagnostics = {
       initialDivergence: solve.initialDivergence ?? 0,
       finalDivergence: solve.finalDivergence ?? 0,
@@ -1651,10 +1959,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     type, solver: options.solver ?? "pcg", transfer: options.transfer ?? "APIC",
     resolution: [nx, ny, nz], cellSize, density, viscosity,
     cellCount: nCells, faceCountU: nU, maxParticles,
-    /** Curated internal resources for the M28 engine. Never exposed publicly. */
+    /** Curated internal resources for the M28 engine. Never exposed publicly.
+     *  `generation` is a live numeric getter: M28 reads it at dispatch time so
+     *  a write staged against a pre-reset/pre-restore state is rejected by
+     *  acceptKernelBuffer(). Authoritative buffers are exposed as READ-only
+     *  bindings; only the dedicated staged-write boundary below can mutate
+     *  fluid state, and only through trusted, finite-checked pipelines. */
+    get generation() { return generation; },
     kernelResources() {
-      return { pressure: B.p, divergence: B.div, velocity: B.u,
-        scalar: B.scalar, particles: B.pos };
+      return {
+        generation,
+        capacities: { "fluid-cells": nCells, "fluid-u": nU, "fluid-particles": maxParticles },
+        // Authoritative read views (M28 binds these read-only; never read_write).
+        pressure: B.p,
+        divergence: B.div,
+        velocity: B.u,
+        velocityV: B.v,
+        velocityW: B.w,
+        scalar: B.scalar,
+        particles: B.pos,
+        particleVelocity: B.pvel,
+        flags: B.flags,
+        /** Trusted staged-write boundary. Returns
+         *  { accepted: true, count, generation } or { accepted: false, reason }.
+         *  The raw GPUBuffer handed in is copied and never retained here. */
+        acceptKernelBuffer,
+      };
     },
     /** Controlled fluid contributions: staged, validated, applied at a documented
      *  boundary by trusted kernels. Authoritative pressure/topology are never
@@ -1725,7 +2055,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         pipelines: pipelineCache.size, emitters: emitters.length, obstacles: obstacles.length,
         advection: options.advection ?? "semi-lagrangian",
         freeSurface: options.freeSurface !== false,
-        fluxResidual: lastDiagnostics.fluxResidual, massDrift: lastDiagnostics.massDrift };
+        fluxResidual: lastDiagnostics.fluxResidual, massDrift: lastDiagnostics.massDrift,
+        kernel: { ...kernelStats, generation } };
     },
     pause() { paused = true; return { paused }; },
     resume() { paused = false; return { paused }; },
@@ -1762,6 +2093,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (s.format !== M30_FORMAT || s.version !== M30_VERSION || s.resolution.join() !== [nx, ny, nz].join()) {
         throw m30Fail("checkpoint", "fluid checkpoint configuration mismatch");
       }
+      // A restored state is a new generation. Contributions staged before the
+      // restore must never be applied to the restored fields.
+      generation++; clearKernelContributions();
       device.queue.writeBuffer(B.p, 0, new Float32Array(s.pressure));
       device.queue.writeBuffer(B.scalar, 0, new Float32Array(s.scalar));
       device.queue.writeBuffer(B.pos, 0, new Float32Array(s.pos));
@@ -1788,6 +2122,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     destroy() {
       if (destroyed) return { destroyed: true };
       destroyed = true;
+      clearKernelContributions();
       for (const b of Object.values(B)) { try { b.destroy(); } catch { /* gone */ } }
       for (const e of emitters) {
         for (const k of ["_srcBuf", "_valBuf"]) { if (e[k]) { try { e[k].destroy(); } catch { /* gone */ } } }

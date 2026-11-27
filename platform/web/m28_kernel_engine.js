@@ -69,6 +69,11 @@ export const M28_ABI = Object.freeze({
     "particles": "read", "particle-forces": "write",
     "deformable-vertices": "read", "deformable-forces": "write",
     "contacts": "read", "user-params": "read", "user-state": "read-write",
+    "fluid-pressure": "read", "fluid-divergence": "read", "fluid-velocity": "read",
+    "fluid-velocity-v": "read", "fluid-velocity-w": "read", "fluid-scalar": "read",
+    "fluid-particles": "read", "fluid-particle-velocity": "read", "fluid-flags": "read",
+    "fluid-force": "write", "fluid-particle-force": "write", "fluid-heat-source": "write",
+    "fluid-smoke-source": "write", "fluid-fuel-source": "write", "fluid-viscosity": "write",
   }),
   materialView: Object.freeze({
     source: "M28RigidBody",
@@ -100,19 +105,44 @@ const RESOURCE_DEFS = Object.freeze({
   "contacts": { access: "read", capacity: "contacts", stride: 40, type: "uniform-array" },
   "user-params": { access: "read", capacity: "params", stride: 4, type: "f32-array" },
   "user-state": { access: "read-write", capacity: "state", stride: 4, type: "f32-array" },
-  // M30 fluid views (all strictly read-only; no direct grid/pressure writes).
+  // M30 fluid views. Authoritative state is strictly read-only; user kernels
+  // write only to private staged buffers, which M30 validates and folds into
+  // authoritative state at a trusted boundary. No GPUBuffer handle ever
+  // reaches the kernel author.
   "fluid-pressure": { access: "read", capacity: "fluid-cells", stride: 4, type: "f32-array" },
   "fluid-divergence": { access: "read", capacity: "fluid-cells", stride: 4, type: "f32-array" },
   "fluid-velocity": { access: "read", capacity: "fluid-u", stride: 4, type: "f32-array" },
+  "fluid-velocity-v": { access: "read", capacity: "fluid-u", stride: 4, type: "f32-array" },
+  "fluid-velocity-w": { access: "read", capacity: "fluid-u", stride: 4, type: "f32-array" },
   "fluid-scalar": { access: "read", capacity: "fluid-cells", stride: 16, type: "vec4-array" },
   "fluid-particles": { access: "read", capacity: "fluid-particles", stride: 16, type: "vec4-array" },
+  "fluid-particle-velocity": { access: "read", capacity: "fluid-particles", stride: 16, type: "vec4-array" },
+  "fluid-flags": { access: "read", capacity: "fluid-cells", stride: 4, type: "u32-array" },
+  // Staged user-writable fluid channels. These are engine-private buffers;
+  // M30 consumes them through fluid.acceptKernelBuffer().
+  "fluid-force": { access: "write", capacity: "fluid-cells", stride: 16, type: "vec4-array" },
+  "fluid-particle-force": { access: "write", capacity: "fluid-particles", stride: 16, type: "vec4-array" },
+  "fluid-heat-source": { access: "write", capacity: "fluid-cells", stride: 16, type: "vec4-array" },
+  "fluid-smoke-source": { access: "write", capacity: "fluid-cells", stride: 16, type: "vec4-array" },
+  "fluid-fuel-source": { access: "write", capacity: "fluid-cells", stride: 16, type: "vec4-array" },
+  "fluid-viscosity": { access: "write", capacity: "fluid-cells", stride: 16, type: "vec4-array" },
 });
 
 const CHANNEL_RESOURCE = Object.freeze({
   "rigid.linearForce": "rigid-forces",
   "rigid.angularForce": "rigid-torques",
   "particle.force": "particle-forces",
+  // fluid.materialProperty is an alias for the same staged viscosity array.
+  "fluid.force": "fluid-force",
+  "fluid.particleForce": "fluid-particle-force",
+  "fluid.heatSource": "fluid-heat-source",
+  "fluid.smokeSource": "fluid-smoke-source",
+  "fluid.fuelSource": "fluid-fuel-source",
+  "fluid.viscosity": "fluid-viscosity",
+  "fluid.materialProperty": "fluid-viscosity",
 });
+
+const FLUID_OUTPUT_CHANNELS = new Set(Object.keys(CHANNEL_RESOURCE).filter((c) => c.startsWith("fluid.")));
 
 const APPLY_WORD_OFFSETS = Object.freeze({
   "rigid-forces": { velWord: 7, stride: 22 },
@@ -280,8 +310,13 @@ function m28ValidateBindings(source, resources) {
       "particle-forces": "m28ParticleForces", "deformable-vertices": "m28Vertices",
       "deformable-forces": "m28VertexForces", "contacts": "m28Contacts",
       "fluid-pressure": "m28FluidPressure", "fluid-divergence": "m28FluidDivergence",
-      "fluid-velocity": "m28FluidVelocity", "fluid-scalar": "m28FluidScalar",
-      "fluid-particles": "m28FluidParticles",
+      "fluid-velocity": "m28FluidVelocity", "fluid-velocity-v": "m28FluidVelocityV",
+      "fluid-velocity-w": "m28FluidVelocityW", "fluid-scalar": "m28FluidScalar",
+      "fluid-particles": "m28FluidParticles", "fluid-particle-velocity": "m28FluidParticleVelocity",
+      "fluid-flags": "m28FluidFlags", "fluid-force": "m28FluidForce",
+      "fluid-particle-force": "m28FluidParticleForce", "fluid-heat-source": "m28FluidHeatSource",
+      "fluid-smoke-source": "m28FluidSmokeSource", "fluid-fuel-source": "m28FluidFuelSource",
+      "fluid-viscosity": "m28FluidViscosity",
       "user-params": "m28Params", "user-state": "m28State",
     }[name];
     if (known.has(name) || !nameVar) continue;
@@ -309,8 +344,10 @@ function m28BuildPrelude(resources, params) {
     } else if (r.name === "contacts") {
       structs.add("contacts");
       lines.push(`@group(0) @binding(${r.binding}) var<storage, read> ${name}: array<M28Contact>;`);
-    } else if (def.type === "vec4-array") {
-      lines.push(`@group(0) @binding(${r.binding}) var<storage, read_write> ${name}: array<vec4<f32>>;`);
+    } else if (def.type === "vec4-array" || def.type === "u32-array" || def.type === "f32-array") {
+      const element = def.type === "vec4-array" ? "vec4<f32>" : def.type === "u32-array" ? "u32" : "f32";
+      const access = def.access === "read" ? "read" : "read_write";
+      lines.push(`@group(0) @binding(${r.binding}) var<storage, ${access}> ${name}: array<${element}>;`);
     } else {
       lines.push(`@group(0) @binding(${r.binding}) var<storage, ${def.access === "read" ? "read" : "read_write"}> ${name}: array<f32>;`);
     }
@@ -488,9 +525,14 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
         "rigid-torques": "m28RigidTorques", "particles": "m28Particles",
         "particle-forces": "m28ParticleForces", "deformable-vertices": "m28Vertices",
         "deformable-forces": "m28VertexForces", "contacts": "m28Contacts",
-      "fluid-pressure": "m28FluidPressure", "fluid-divergence": "m28FluidDivergence",
-      "fluid-velocity": "m28FluidVelocity", "fluid-scalar": "m28FluidScalar",
-      "fluid-particles": "m28FluidParticles",
+        "fluid-pressure": "m28FluidPressure", "fluid-divergence": "m28FluidDivergence",
+        "fluid-velocity": "m28FluidVelocity", "fluid-velocity-v": "m28FluidVelocityV",
+        "fluid-velocity-w": "m28FluidVelocityW", "fluid-scalar": "m28FluidScalar",
+        "fluid-particles": "m28FluidParticles",
+        "fluid-particle-velocity": "m28FluidParticleVelocity", "fluid-flags": "m28FluidFlags",
+        "fluid-force": "m28FluidForce", "fluid-particle-force": "m28FluidParticleForce",
+        "fluid-heat-source": "m28FluidHeatSource", "fluid-smoke-source": "m28FluidSmokeSource",
+        "fluid-fuel-source": "m28FluidFuelSource", "fluid-viscosity": "m28FluidViscosity",
         "user-params": "m28Params", "user-state": "m28State",
       }[r.name]);
       if (!m28IsIdentifier(as)) throw m28Fail("resource permission", `invalid 'as' identifier for ${r.name}`);
@@ -517,6 +559,13 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
     }
     if (phaseList.includes("post-step") && out.length > 0) {
       throw m28Fail("phase", "post-step is a read-only observation phase and cannot declare output channels");
+    }
+    // M30 fluid writes are acceleration-stage contributions: they must be
+    // staged before the fluid projection and are rejected at post-solve /
+    // post-step where mutating authoritative velocity would break incompressibility.
+    const fluidOutputs = out.filter((o) => FLUID_OUTPUT_CHANNELS.has(o.channel));
+    if (fluidOutputs.length && phaseList.some((p) => p === "post-solve" || p === "post-step")) {
+      throw m28Fail("phase", "fluid output channels are only valid in before-forces / force-contributions phases");
     }
     const deps = dependencies ?? [];
     if (!Array.isArray(deps) || !deps.every((d) => typeof d === "string")) throw m28Fail("manifest", "dependencies must be an array of kernel ids");
@@ -609,18 +658,31 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
     // contributions are applied in fixed registration order are compatible.
     const reasons = [];
     if (manifest.determinismPolicy === "fast-only") reasons.push("declares fast-only policy");
+    // Fluid staged writes pass through a GPU finite-validation readback whose
+    // accept/drop branch is not part of the deterministic replay contract;
+    // they are rejected in deterministic scene mode (fast mode is unaffected).
+    if (manifest.outputs?.some((o) => FLUID_OUTPUT_CHANNELS.has(o.channel))) {
+      reasons.push("fluid staged writes are not deterministic-replay compatible");
+    }
     const deterministic = reasons.length === 0;
     return { deterministic, reasons, claimed: manifest.claimDeterministic,
       policy: manifest.determinismPolicy, basis: "STRUCTURAL_PHASE_READONLY_FIXED_ORDER" };
   }
 
+  function canonicalChannel(channel) {
+    // fluid.materialProperty and fluid.viscosity stage into the same array, so
+    // they share a single-writer slot.
+    return channel === "fluid.materialProperty" ? "fluid.viscosity" : channel;
+  }
+
   function checkConflict(manifest, ignoreId = null) {
     for (const phase of manifest.phases) {
       for (const o of manifest.outputs) {
+        const channel = canonicalChannel(o.channel);
         for (const [id, k] of kernels) {
           if (id === ignoreId || !k.enabled || !k.phases.includes(phase)) continue;
           for (const other of k.outputs) {
-            if (other.channel === o.channel && other.target === o.target) {
+            if (canonicalChannel(other.channel) === channel && other.target === o.target) {
               throw m28Fail("conflict", `${phase}: ${id} already writes ${o.channel}${o.target !== undefined ? `[${o.target}]` : ""}`);
             }
           }
@@ -689,7 +751,13 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
     if (name === "particles") return caps.particles ?? 0;
     if (name === "vertices") return caps.vertices ?? 0;
     if (name === "contacts") return caps.contacts ?? 0;
-    if (name === "fluid-cells" || name === "fluid-u" || name === "fluid-particles") return caps[name] ?? 0;
+    if (name === "fluid-cells" || name === "fluid-u" || name === "fluid-particles") {
+      // M30's authoritative capacities are the source of truth when its
+      // kernelResources() delegate is present; the backend-level numbers are a
+      // fallback for older callers.
+      const fluidCaps = ctx.buffers?.fluid?.capacities ?? {};
+      return fluidCaps[name] ?? caps[name] ?? 0;
+    }
     if (name === "params") return caps.params ?? 0;
     if (name === "state") return caps.state ?? 0;
     return 0;
@@ -699,20 +767,32 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
 
   function contribCapacity(name, target, ctx) {
     const caps = ctx.capacities ?? {};
+    const fluidCaps = ctx.buffers?.fluid?.capacities ?? {};
     if (name === "rigid-forces" || name === "rigid-torques") return Math.max(1, ctx.counts?.rigid ?? caps.rigid ?? 1);
     if (name === "particle-forces") return Math.max(1, caps.particles ?? 1);
     if (name === "deformable-forces") {
       const d = (ctx.buffers?.deformables ?? []).find((x) => x.id === target);
       return Math.max(1, d?.vertexCount ?? caps.vertices ?? 1);
     }
+    if (name === "fluid-particle-force") return Math.max(1, fluidCaps["fluid-particles"] ?? caps["fluid-particles"] ?? 1);
+    if (name.startsWith("fluid-")) return Math.max(1, fluidCaps["fluid-cells"] ?? caps["fluid-cells"] ?? 1);
     return 1;
+  }
+
+  function isStagedWrite(r) {
+    // Only *writable* vec4 channels are staged. Fluid read views such as
+    // fluid-scalar / fluid-particles / fluid-particle-velocity are also
+    // vec4-array but are authoritative READ buffers and must never be replaced
+    // by a private contribution buffer.
+    const def = RESOURCE_DEFS[r.name];
+    return def?.type === "vec4-array" && def.access === "write";
   }
 
   function ensureContribBuffers(k, ctx) {
     for (const r of k.manifest.resources) {
-      // Only vec4 contribution channels are staged; user-params/user-state are
-      // engine-owned per-kernel buffers handled separately.
-      if (RESOURCE_DEFS[r.name]?.type !== "vec4-array") continue;
+      // user-params / user-state are engine-owned per-kernel buffers; fluid
+      // read views are bound directly from M30. Only writable vec4 staging.
+      if (!isStagedWrite(r)) continue;
       const key = resourceKey(r.name, r.target);
       const cap = contribCapacity(r.name, r.target, ctx);
       const existing = k.contribBuffers.get(key);
@@ -728,8 +808,9 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
 
   // Authoritative views / staged contribution buffers for BINDING.
   function resolveBuffer(resource, ctx, k) {
-    const def = RESOURCE_DEFS[resource.name];
-    if (def?.type === "vec4-array") return k?.contribBuffers.get(resourceKey(resource.name, resource.target))?.buffer ?? null;
+    // Writable vec4 channels bind the engine-private staged buffer; read-only
+    // vec4 views (fluid-scalar etc.) bind M30's authoritative GPU buffer.
+    if (isStagedWrite(resource)) return k?.contribBuffers.get(resourceKey(resource.name, resource.target))?.buffer ?? null;
     const buffers = ctx.buffers ?? {};
     if (resource.name === "rigid-bodies") return buffers.rigid ?? null;
     if (resource.name === "particles") return buffers.particles ?? null;
@@ -737,8 +818,10 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
     if (resource.name === "contacts") return buffers.contacts ?? null;
     const fluidMap = {
       "fluid-pressure": "pressure", "fluid-divergence": "divergence",
-      "fluid-velocity": "velocity", "fluid-scalar": "scalar",
-      "fluid-particles": "particles",
+      "fluid-velocity": "velocity", "fluid-velocity-v": "velocityV",
+      "fluid-velocity-w": "velocityW", "fluid-scalar": "scalar",
+      "fluid-particles": "particles", "fluid-particle-velocity": "particleVelocity",
+      "fluid-flags": "flags",
     };
     if (fluidMap[resource.name]) return buffers.fluid?.[fluidMap[resource.name]] ?? null;
     return null;
@@ -810,9 +893,41 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
       const res = k.manifest.resources.find((r) => r.name === o.resource && (o.resource !== "deformable-forces" || r.target === o.target));
       if (!res) continue;
       const contribution = resolveBuffer(res, ctx, k);
-      const authoritative = authoritativeBuffer(res, ctx);
-      if (!contribution || !authoritative) continue;
+      if (!contribution) { stats.skippedMissingTarget += 1; continue; }
       const cap = contribCapacity(res.name, res.target, ctx);
+      if (FLUID_OUTPUT_CHANNELS.has(o.channel)) {
+        // Fluid staged writes are consumed only by M30, at a trusted boundary:
+        // M30 validates the GPU buffer, runs a GPU finite check and folds the
+        // contribution into authoritative fluid state before projection. M28
+        // never applies a fluid channel directly and never exposes the buffer
+        // handle to the kernel author.
+        const fluid = ctx.buffers?.fluid;
+        if (!fluid || typeof fluid.acceptKernelBuffer !== "function") {
+          stats.skippedMissingTarget += 1;
+          continue;
+        }
+        let result;
+        try {
+          result = fluid.acceptKernelBuffer(o.channel, contribution, cap, fluid.generation);
+        } catch (error) {
+          stats.rejections += 1;
+          emit("fluid-write-rejected", { id: k.id, version: k.version, channel: o.channel,
+            reason: String(error?.message ?? error) });
+          continue;
+        }
+        if (result?.accepted === true) {
+          stats.contributions += 1;
+          emit("fluid-write-accepted", { id: k.id, version: k.version, channel: o.channel,
+            generation: result.generation, count: result.count });
+        } else {
+          stats.rejections += 1;
+          emit("fluid-write-rejected", { id: k.id, version: k.version, channel: o.channel,
+            reason: result?.reason ?? "rejected by M30" });
+        }
+        continue;
+      }
+      const authoritative = authoritativeBuffer(res, ctx);
+      if (!authoritative) { stats.skippedMissingTarget += 1; continue; }
       const apply = getApplyPipeline(res.name);
       const offsets = APPLY_WORD_OFFSETS[res.name];
       const metaAb = new ArrayBuffer(16);
@@ -843,7 +958,7 @@ export function m28CreateKernelEngine({ device, getContext, onEvent = () => {}, 
   function clearContributions(k, ctx) {
     ensureContribBuffers(k, ctx);
     for (const r of k.manifest.resources) {
-      if (RESOURCE_DEFS[r.name]?.type !== "vec4-array") continue;
+      if (!isStagedWrite(r)) continue;
       const entry = k.contribBuffers.get(resourceKey(r.name, r.target));
       if (!entry) continue;
       device.queue.writeBuffer(entry.buffer, 0, new Uint8Array(entry.cap * 16));
