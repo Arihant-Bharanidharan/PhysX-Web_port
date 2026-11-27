@@ -23,6 +23,11 @@ export const IS_WIN = process.platform === "win32";
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const DEFAULT_GRACE_MS = 30000;
 export const SHORT_GRACE_MS = 1500;
+// Bounds for every blocking infrastructure primitive.  A stalled renderer or a
+// wedged taskkill must never hold the supervisor open past these limits; the
+// wall-clock deadline in the runner remains the ultimate authority.
+export const CDP_REQUEST_TIMEOUT_MS = 60000;
+export const TASKKILL_TIMEOUT_MS = 15000;
 
 export const CHROME_CANDIDATES = [
   process.env.CHROME_PATH,
@@ -159,8 +164,15 @@ export async function killOwnedPid(pid, opts = {}) {
       const done = (result) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
         resolve({ pid, method: "taskkill", ...result });
       };
+      // taskkill /T can hang while walking a wedged tree.  Bound it so cleanup
+      // can never dominate the gate's own wall-clock deadline.
+      const timer = setTimeout(() => {
+        done({ ok: false, detail: `taskkill exceeded ${TASKKILL_TIMEOUT_MS}ms`, taskkillTimedOut: true });
+        try { child.kill(); } catch { /* already gone */ }
+      }, TASKKILL_TIMEOUT_MS);
       child.once("error", (error) => done({
         ok: false,
         detail: error?.code ?? error?.message ?? String(error),
@@ -326,20 +338,42 @@ export function connectCdp(url) {
   };
   socket.addEventListener("message", onMessage);
 
-  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+  const send = (method, params = {}, sessionId, timeoutMs = CDP_REQUEST_TIMEOUT_MS) => new Promise((resolve, reject) => {
     if (closed) {
       reject(new Error("CDP_ABORTED: connection closed"));
       return;
     }
     const id = nextId++;
-    pending.set(id, { resolve, reject });
+    let timer = null;
+    const finish = (fn, value) => {
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+      pending.delete(id);
+      fn(value);
+    };
+    pending.set(id, {
+      resolve: (value) => finish(resolve, value),
+      reject: (error) => finish(reject, error),
+    });
     const payload = { id, method, params };
     if (sessionId) payload.sessionId = sessionId;
     try {
       socket.send(JSON.stringify(payload));
     } catch (error) {
+      if (timer !== null) clearTimeout(timer);
       pending.delete(id);
       reject(error);
+      return;
+    }
+    // A wedged renderer may never answer Runtime.evaluate.  Bound every CDP
+    // request so the supervisor's wall-clock deadline stays authoritative.
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (!pending.has(id)) return;
+        pending.delete(id);
+        timer = null;
+        reject(new Error(`CDP_TIMEOUT: ${method} did not respond within ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref?.();
     }
   });
 
@@ -598,9 +632,20 @@ export async function runHeadlessGate(config) {
       const diagnostics = `JSON.stringify({gpu:typeof navigator!=="undefined"&&!!navigator.gpu,url:location.href,ready:document.readyState,out:(document.getElementById("${outputElementId}")?.textContent??"").slice(0,500)})`;
       const pollStarted = Date.now();
       let lastHeartbeat = 0;
+      let lastEvalError = null;
       while (Date.now() - pollStarted < timeoutMs) {
-        const text = await evaluate(cdp.send,
-          `document.getElementById("${outputElementId}")?document.getElementById("${outputElementId}").textContent:null`);
+        let text;
+        try {
+          text = await evaluate(cdp.send,
+            `document.getElementById("${outputElementId}")?document.getElementById("${outputElementId}").textContent:null`);
+        } catch (error) {
+          // A transient renderer/GPU stall is infrastructure, not a gate
+          // result.  Record it and keep polling until the wall-clock deadline
+          // forces cleanup and the runner retries with fresh resources.
+          lastEvalError = String(error?.message ?? error);
+          await sleep(500);
+          continue;
+        }
         if (typeof text === "string" && text !== lastText) {
           lastText = text;
           process.stdout.write(`[${tag}-headless] output @ ${((Date.now() - pollStarted) / 1000).toFixed(1)}s: ${text.slice(0, 500).replace(/\n/g, " | ")}\n`);
@@ -610,7 +655,7 @@ export async function runHeadlessGate(config) {
         if (now - lastHeartbeat > 20000) {
           lastHeartbeat = now;
           try {
-            process.stdout.write(`[${tag}-headless] diag @ ${((now - pollStarted) / 1000).toFixed(1)}s: ${await evaluate(cdp.send, diagnostics)}\n`);
+            process.stdout.write(`[${tag}-headless] diag @ ${((now - pollStarted) / 1000).toFixed(1)}s: ${await evaluate(cdp.send, diagnostics)}${lastEvalError ? ` lastEvalError=${lastEvalError}` : ""}\n`);
           } catch { /* page may be mid-navigation */ }
         }
         await sleep(500);

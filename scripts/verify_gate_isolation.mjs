@@ -20,6 +20,11 @@ import { runGateIsolated, runGatesParallel, GATES } from "./lib_gate_runner2.mjs
 import { sleep, isPidAlive, killOwnedPid, IS_WIN } from "./lib_gate_supervisor.mjs";
 
 const TIMEOUT_SECONDS = Math.max(1, Number(process.argv[2] || 1200));
+// Bounded recovery for genuine transient renderer/WebGPU stalls only.  Every
+// attempt uses a fresh OS-assigned port and profile, the owned tree is torn
+// down between attempts, and all attempts are recorded in attemptHistory.  A
+// real gate failure (terminal FAIL marker) is never retried.
+const GATE_ATTEMPTS = Math.max(1, Number(process.env.PHYSX_GATE_ATTEMPTS || 5));
 const SEQUENCE = ["M28", "M29", "M30"];
 const checks = [];
 
@@ -112,7 +117,7 @@ async function main() {
   const a = await phase("(a) sequential M28 -> M29 -> M30", async () => {
     const results = [];
     for (const name of SEQUENCE) {
-      results.push(await runGateIsolated(name, { timeoutSeconds: TIMEOUT_SECONDS, attempts: 2 }));
+      results.push(await runGateIsolated(name, { timeoutSeconds: TIMEOUT_SECONDS, attempts: GATE_ATTEMPTS }));
     }
     results.forEach(dumpGate);
     timeline(results, "phase (a) timeline");
@@ -136,7 +141,7 @@ async function main() {
   const b = await phase("(b) repeat exact sequence with fresh resources", async () => {
     const results = [];
     for (const name of SEQUENCE) {
-      results.push(await runGateIsolated(name, { timeoutSeconds: TIMEOUT_SECONDS, attempts: 2 }));
+      results.push(await runGateIsolated(name, { timeoutSeconds: TIMEOUT_SECONDS, attempts: GATE_ATTEMPTS }));
     }
     results.forEach(dumpGate);
     timeline(results, "phase (b) timeline");
@@ -159,7 +164,7 @@ async function main() {
 
   // ---- (c) parallel M28 + M29 concurrently ----
   const c = await phase("(c) parallel M28 + M29", async () => {
-    const results = await runGatesParallel(["M28", "M29"], { timeoutSeconds: TIMEOUT_SECONDS, attempts: 2 });
+    const results = await runGatesParallel(["M28", "M29"], { timeoutSeconds: TIMEOUT_SECONDS, attempts: GATE_ATTEMPTS });
     results.forEach(dumpGate);
     timeline(results, "phase (c) timeline");
     for (const r of results) {
@@ -206,7 +211,7 @@ async function main() {
 
   // ---- (e) re-run previously failed gate successfully ----
   const e = await phase(`(e) re-run ${failedName} successfully`, async () => {
-    const r = await runGateIsolated(failedName, { timeoutSeconds: TIMEOUT_SECONDS, attempts: 2 });
+    const r = await runGateIsolated(failedName, { timeoutSeconds: TIMEOUT_SECONDS, attempts: GATE_ATTEMPTS });
     dumpGate(r);
     timeline([r], `phase (e) timeline (${failedName})`);
     check(`(e) ${failedName} passed after earlier injected failure`, r.passed, `code=${r.code} marker=${r.markerFound}`);

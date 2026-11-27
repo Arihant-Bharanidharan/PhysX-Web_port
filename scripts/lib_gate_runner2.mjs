@@ -20,6 +20,7 @@ import {
   createProfileDir,
   forceCleanupGate,
   parsePortFromUrl,
+  sleep,
   DEFAULT_GRACE_MS,
   IS_WIN,
 } from "./lib_gate_supervisor.mjs";
@@ -258,6 +259,9 @@ export async function runGateIsolated(name, opts = {}) {
     const transientHang = result.forced || result.timedOut;
     if (!transientHang || opts.injectFailure || attempt === maxAttempts) break;
     process.stdout.write(`[runner2] ${name} attempt ${attempt}: forced timeout with no terminal marker; retrying with fresh port/profile\n`);
+    // Brief bounded backoff lets a transient GPU/driver stall settle before a
+    // brand-new browser is launched on a brand-new port and profile.
+    await sleep(Math.min(1000 * attempt, 5000));
   }
   result.attemptHistory = attemptHistory;
   if (attemptHistory.length > 1) {
