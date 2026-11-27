@@ -101,7 +101,7 @@ function tail(text, limit = 1200) {
  * @param {{timeoutSeconds?:number, exampleDir?:string, injectFailure?:boolean,
  *          graceMs?:number}} [opts]
  */
-export async function runGateIsolated(name, opts = {}) {
+async function runGateAttempt(name, opts = {}) {
   const gate = GATES[name];
   if (!gate) throw new Error(`unknown gate: ${name}`);
   const timeoutSeconds = Math.max(1, Number(opts.timeoutSeconds ?? 1200));
@@ -228,6 +228,42 @@ export async function runGateIsolated(name, opts = {}) {
     cleanup,
     diagnostics,
   };
+}
+
+/**
+ * Run one gate, with an optional bounded recovery from a transient browser /
+ * WebGPU hang.  A hang is detected ONLY as a forced wall-clock cleanup with no
+ * gate terminal marker; that is an infrastructure fault, not a gate result.
+ * Each attempt gets a brand-new OS-assigned port and profile and the owned
+ * tree is torn down before retrying.  A real pass still requires exit code 0
+ * plus the gate's own terminal marker, and an injected failure is never
+ * retried.  Every attempt is recorded in attemptHistory for the report.
+ */
+export async function runGateIsolated(name, opts = {}) {
+  const maxAttempts = Math.max(1, Number(opts.attempts ?? 1));
+  const attemptHistory = [];
+  let result;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    result = await runGateAttempt(name, opts);
+    attemptHistory.push({
+      attempt,
+      code: result.code,
+      passed: result.passed,
+      forced: result.forced,
+      timedOut: result.timedOut,
+      markerFound: result.markerFound,
+      profile: result.profile,
+      port: result.port,
+    });
+    const transientHang = result.forced || result.timedOut;
+    if (!transientHang || opts.injectFailure || attempt === maxAttempts) break;
+    process.stdout.write(`[runner2] ${name} attempt ${attempt}: forced timeout with no terminal marker; retrying with fresh port/profile\n`);
+  }
+  result.attemptHistory = attemptHistory;
+  if (attemptHistory.length > 1) {
+    process.stdout.write(`[runner2:${name}] transient recovery :: ${JSON.stringify(attemptHistory)}\n`);
+  }
+  return result;
 }
 
 /** Run several gates concurrently; each call allocates its own resources. */

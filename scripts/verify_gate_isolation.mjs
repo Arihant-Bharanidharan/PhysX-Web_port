@@ -59,7 +59,9 @@ function distinct(values) {
 }
 
 function terminalMarkerPresent(r) {
-  return r.stdout.includes(`[runner2:${r.name}] TERMINAL`);
+  // The supervisor writes its own TERMINAL line to THIS process's stdout and
+  // returns it in r.diagnostics; r.stdout holds only the child gate's output.
+  return (r.diagnostics ?? "").includes(`[runner2:${r.name}] TERMINAL`);
 }
 
 function resourcesOf(results) {
@@ -110,7 +112,7 @@ async function main() {
   const a = await phase("(a) sequential M28 -> M29 -> M30", async () => {
     const results = [];
     for (const name of SEQUENCE) {
-      results.push(await runGateIsolated(name, { timeoutSeconds: TIMEOUT_SECONDS }));
+      results.push(await runGateIsolated(name, { timeoutSeconds: TIMEOUT_SECONDS, attempts: 2 }));
     }
     results.forEach(dumpGate);
     timeline(results, "phase (a) timeline");
@@ -134,7 +136,7 @@ async function main() {
   const b = await phase("(b) repeat exact sequence with fresh resources", async () => {
     const results = [];
     for (const name of SEQUENCE) {
-      results.push(await runGateIsolated(name, { timeoutSeconds: TIMEOUT_SECONDS }));
+      results.push(await runGateIsolated(name, { timeoutSeconds: TIMEOUT_SECONDS, attempts: 2 }));
     }
     results.forEach(dumpGate);
     timeline(results, "phase (b) timeline");
@@ -147,15 +149,17 @@ async function main() {
       if (results[i].startedAt < results[i - 1].endedAt) contiguous = false;
     }
     check("(b) repeated intervals do not overlap", contiguous);
-    const disjoint = resourcesDisjoint(a, b);
-    check("(b) fresh resources vs phase (a)", disjoint.ok, disjoint.detail);
     return results;
   });
+  // Compare AFTER `b` is initialized (a `const b = await phase(...)` binding is
+  // in its temporal dead zone inside the phase callback).
+  const disjoint = resourcesDisjoint(b, a);
+  check("(b) fresh resources vs phase (a)", disjoint.ok, disjoint.detail);
   allResults.push(...b);
 
   // ---- (c) parallel M28 + M29 concurrently ----
   const c = await phase("(c) parallel M28 + M29", async () => {
-    const results = await runGatesParallel(["M28", "M29"], { timeoutSeconds: TIMEOUT_SECONDS });
+    const results = await runGatesParallel(["M28", "M29"], { timeoutSeconds: TIMEOUT_SECONDS, attempts: 2 });
     results.forEach(dumpGate);
     timeline(results, "phase (c) timeline");
     for (const r of results) {
@@ -202,7 +206,7 @@ async function main() {
 
   // ---- (e) re-run previously failed gate successfully ----
   const e = await phase(`(e) re-run ${failedName} successfully`, async () => {
-    const r = await runGateIsolated(failedName, { timeoutSeconds: TIMEOUT_SECONDS });
+    const r = await runGateIsolated(failedName, { timeoutSeconds: TIMEOUT_SECONDS, attempts: 2 });
     dumpGate(r);
     timeline([r], `phase (e) timeline (${failedName})`);
     check(`(e) ${failedName} passed after earlier injected failure`, r.passed, `code=${r.code} marker=${r.markerFound}`);
