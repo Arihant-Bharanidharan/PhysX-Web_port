@@ -142,7 +142,7 @@ Adapter: `intel/gen-12lp` (real WebGPU, `adapterFallback=false`). `--enable-unsa
 | Limitation | Classification | Evidence |
 |---|---|---|
 | Pressure projection defect | FIXED | §9: divergence 1.099 → 1.805e-4, D·G = −A to machine precision, residual 2.393e-9 |
-| Controlled staged force contributions | FIXED | §9: staged/validated/applied/cleared; staged-force WGSL repaired, assertion unchanged |
+| Controlled staged force contributions | FIXED (CORE-COMPLETE) | §9: staged/validated/applied/cleared; staged-force WGSL repaired, assertion unchanged; real WGSL kernels `FLUID_KERNEL_WGSL_PASS` exit 0 (`D:/TEMP/fluidkernel-rerun3.log`) |
 | Quadratic sparse nearest lookup | FIXED | O(1) tile-table lookup + 8-cell trilinear interpolation |
 | Dense/sparse numerical equivalence | FIXED | mean-removed pressure centered-rms ratio 1.0004; 1024-cell fixture div ratio 1.000 |
 | Higher-order advection (MacCormack/BFECC/conservative flux) | IMPROVED | Bounded MacCormack exercised at 49/49 and in `M30_FLUID_NUMERICS_PASS`; BFECC (`:214`) and conservative flux transport (`:262`) are implemented and active (`final-numerics.log`) but remain EXTENDED, not CORE-complete |
@@ -185,7 +185,7 @@ Adapter: `intel/gen-12lp` (real WebGPU, `adapterFallback=false`). `--enable-unsa
 | M25 deterministic fluids | PASS for fixed-iteration bitwise repeatability; FAST tolerance-based by design |
 | M26 recording/replay | PASS |
 | M27 GPU rendering | PASS |
-| M28 custom WGSL | FULL for frozen contract (controlled fluid writes still OPEN BLOCKER per M28 report) |
+| M28 custom WGSL | FULL for frozen contract, CORE-COMPLETE (controlled fluid WGSL writes closed: `FLUID_KERNEL_WGSL_PASS`, exit 0, `D:/TEMP/fluidkernel-rerun3.log`) |
 | M29 streaming / sparse fluid tiles | FULL for frozen contract (O(1) lookup; equivalence validated) |
 | Higher-order advection | IMPROVED (MacCormack shipped; BFECC/conservative flux open) |
 | Scientific reference validation | PASS (analytical/numerical cases) |

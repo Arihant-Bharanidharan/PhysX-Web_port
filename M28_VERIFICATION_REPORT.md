@@ -221,7 +221,7 @@ This confirms the committed source, not merely the working tree, reproduces the 
 | FAST-only shaders in deterministic mode | FIXED | Structural classification; manifest flag never trusted |
 | DETERMINISTIC_WGSL with fast-only policy | FIXED | `normalizeManifest` explicit rejection; scenario added |
 | Fluid-specific read-only WGSL resources | FIXED | M28 ABI extended with fluid resources; diagnostic kernel exercised in M30 gate |
-| Controlled fluid write contributions | OPEN BLOCKER | Read-only fluid resources only; no staged fluid-force channel |
+| Controlled fluid write contributions | CORE-COMPLETE (closed 2026-11-27) | Real WGSL kernels on `intel/gen-12lp`, `FLUID_KERNEL_WGSL_PASS` exit 0 (`D:/TEMP/fluidkernel-rerun3.log`); staged/validated/deterministically applied/projected via the M28 registry/ABI; no JS physics fallback |
 | Cross-vendor bitwise identity | INTENTIONAL SAFEGUARD | Same-device Tier A only; explicitly not claimed cross-vendor |
 
 ## Clean-checkout verification (Operation BLACKLIST commit 5421787)
@@ -258,20 +258,25 @@ commit `19e3a36` added a one-time `--experimental-default-type=module` re-exec g
 `scripts/verify_fluid_extensions.mjs`. No assertion was changed. The gate now passes
 23/23 under its documented command.
 
-Gate isolation (`scripts/verify_gate_isolation.mjs`) is **INCOMPLETE**: the final run
-(`D:/TEMP/gate-iso-final.log`, exit 1) stopped after the M28 profile-clean step and
-emitted no `ISOLATION_MARKER:` terminal marker. It is not cited as PASS; see
-`DETERMINISM_EVIDENCE.md` §2. Individually isolated gates above are real PASSes.
+Gate isolation (`scripts/verify_gate_isolation.mjs`) is **PASS** from single committed
+HEAD `da61ace`: `PHYSX_GATE_ISOLATION_PASS`, `checks=43 passed=43 failed=0`, exit 0
+(`D:/TEMP/gate-iso-da61ace-rerun.log`, `D:/TEMP/gate-iso-da61ace-rerun-exit.txt`).
+The earlier `D:/TEMP/gate-iso-final.log` exit-1 result is superseded; see
+`DETERMINISM_EVIDENCE.md` §2. All individual gates above are real PASSes.
 
 Commit provenance: final HEAD `19e3a36…` changed only `scripts/verify_fluid_extensions.mjs`;
 no production physics module or assertion changed after code-fix HEAD `30e247a…`, so these
 gates reflect final-HEAD production code. See `M30_VERIFICATION_REPORT.md` §8.
 
-**M28 verdict: FULL for the frozen corrective contract.** All functional milestones,
-the independent adversarial review, the clean-source gate and the final-HEAD gate pass.
-Remaining items are explicitly classified in the Limitation classification table above:
-Naga/Tint full-parser integration is a DEPENDENCY BLOCKER (structural bounded validator
-is used with explicit scope), controlled fluid write contributions are an OPEN BLOCKER,
+**M28 verdict: FULL for the frozen corrective contract (CORE-COMPLETE, verified
+2026-11-27).** All functional milestones, the independent adversarial review, the
+clean-source gate and the final-HEAD gate pass. Controlled fluid WGSL write contributions
+are closed CORE with real WGSL kernels (`FLUID_KERNEL_WGSL_PASS`, exit 0,
+`D:/TEMP/fluidkernel-rerun3.log`), and gate isolation is closed CORE
+(`PHYSX_GATE_ISOLATION_PASS`, 43/43/0, exit 0). Remaining items are explicitly classified
+in the Limitation classification table above: Naga/Tint full-parser integration is a
+DEPENDENCY BLOCKER (EXTENDED; structural bounded validator used with explicit scope),
 arbitrary WGSL termination and cross-vendor bitwise identity are INTENTIONAL SAFEGUARDs,
 and the Chrome `powerPreference` warning is a PLATFORM CONSTRAINT. None of these is a
-silent fallback or a weakened assertion.
+silent fallback or a weakened assertion. Full CORE vs EXTENDED evidence:
+`BLACKLIST_ACCEPTANCE_REPORT.md`.

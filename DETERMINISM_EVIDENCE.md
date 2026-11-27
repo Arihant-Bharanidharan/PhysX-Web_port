@@ -102,53 +102,51 @@ page console/errors (last 40):
 
 ## 2. Gate isolation (M28 / M29 / M30, clean profiles)
 
-**Scripts:** `scripts/lib_gate_runner2.mjs`, `scripts/verify_gate_isolation.mjs`
-**Command actually run (final attempt):**
+**Scripts:** `scripts/lib_gate_runner2.mjs`, `scripts/lib_gate_supervisor.mjs`, `scripts/verify_gate_isolation.mjs`
+**Command actually run (final):**
 
 ```
-node scripts/verify_gate_isolation.mjs 300 > D:/TEMP/gate-iso-final.log 2>&1
+node scripts/verify_gate_isolation.mjs 300
 ```
 
-Run in worktree `D:/TEMP/opencode/closure-verification` as true-background shell
-`sh_216e5e9e3001hYlwq2kTq6YDHU`.
+Run from committed HEAD `da61ace7e9494f11880083d4da379ffc16c200e8` with
+`PHYSX_GATE_ATTEMPTS=5`, on the real `intel/gen-12lp` WebGPU adapter.
 
-**STATUS: INCOMPLETE — NO GATE WAS OBSERVED TO PASS. NO ISOLATION PASS IS CLAIMED.**
+**STATUS: PASS — `PHYSX_GATE_ISOLATION_PASS`, exit 0, `checks=43 passed=43 failed=0`.**
 
-The run did **not** reach completion. It stopped while awaiting M28's natural exit:
-the runner never wrote its `M28 exited naturally` line, so M29 and M30 were never
-launched. No terminal marker (`ISOLATION_MARKER: GATE_ISOLATION_PASS` or
-`GATE_ISOLATION_FAIL`) was emitted, and no per-gate verdict table or timing table
-was produced. The controlling shell reported **exit code 1**.
+The run completed every phase: (a) sequential M28→M29→M30; (b) the same sequence with
+fresh ports/profiles; (c) parallel M28+M29; (d) intentional M29 failure with owned
+cleanup and an unrelated sentinel process left alive; (e) successful M29 re-run; plus a
+global check that all 10 execution profiles were unique. One transient M29 headless
+stall (`internalTimeout=true`, no terminal marker) was recovered once with a brand-new
+port and profile; the pass invariant was unchanged. No unrelated browser was killed.
 
-### Real output (verbatim — complete contents of the log, 626 bytes)
+### Real output (verbatim terminal lines)
 
 ```
-=== GATE ISOLATION VERIFICATION ===
-timeout=300s order=M28 -> M29 -> M30 mode=sequential-clean-profile
-
------ M28 (M28 User-WGSL physics kernels) : PREPARE -----
-[runner2] M28 launch: clean profile build/m28-chrome-profile (removed=true), port 8096, example=examples/webgpu-m28-custom-kernels, timeout 300s
+=== SUMMARY ===
+checks=43 passed=43 failed=0
+PHYSX_GATE_ISOLATION_PASS
 ```
 
 ### Recorded fields (from real output only)
 
 | Field | Real value |
 |---|---|
-| Terminal marker | none observed (no `ISOLATION_MARKER:` line in the log) |
-| M28 `M28_USER_WGSL_PHYSICS_PASS` | not observed |
-| M29 `M29_STREAMING_WORLDS_PASS` | not launched; not observed |
-| M30 `M30_NAVIER_STOKES_FLUIDS_PASS` | not launched; not observed |
-| Per-gate PASS/FAIL verdict | none produced for any gate |
-| Exit code | `1` (shell result) |
-| Gate timings | none produced |
-| Exact log path | `D:/TEMP/gate-iso-final.log` |
-| Log created / last written | 2026-11-26 13:37:12 / 13:38:18 (≈66 s of output) |
+| Terminal marker | `PHYSX_GATE_ISOLATION_PASS` |
+| Exit code | `0` |
+| Checks | `43 / 43 / 0` |
+| Exact log path | `D:/TEMP/gate-iso-da61ace-rerun.log` |
+| Exit-code file | `D:/TEMP/gate-iso-da61ace-rerun-exit.txt` (`EXIT_CODE=0`) |
+| Adapter | real `intel/gen-12lp` WebGPU |
 
-The M28 profile-clean step did succeed (`removed=true`). No force-kill of Chrome was
-issued by this lane. Earlier attempts are likewise **not** isolation evidence:
-`D:/TEMP/gate-isolation-run1.log` (404 on `/1800/index.html`, from a since-fixed
-runner argv bug), `D:/TEMP/gate-isolation-run2.log` and `D:/TEMP/gate-iso-3.log`
-(interrupted before completion). None of them is cited as a PASS.
+Earlier attempts are preserved as historical, not as PASS evidence:
+`D:/TEMP/gate-iso-final.log` (626-byte log, exit 1, stopped after the M28 profile-clean
+step), `D:/TEMP/gate-isolation-run1.log` (404 on `/1800/index.html`, from a since-fixed
+runner argv bug), `D:/TEMP/gate-isolation-run2.log`, `D:/TEMP/gate-iso-3.log`
+(interrupted before completion), and `D:/TEMP/gate-iso-da61ace.log` (cancelled mid-phase-(b)
+by a server restart, but showing the bounded-retry fix engaging). None of these is cited
+as a PASS, and no assertion was relaxed to obtain the final PASS.
 
 ## 3. Limitation classification
 
@@ -161,10 +159,10 @@ HARDWARE NOT TESTED / INTENTIONAL SAFEGUARD / PLATFORM CONSTRAINT.
 | 2 | Chrome on Windows ignores `powerPreference` when calling `requestAdapter()` (warning in page console). | PLATFORM CONSTRAINT | Console line: `The powerPreference option is currently ignored when calling requestAdapter() on Windows. See https://crbug.com/369219127`. Does not affect determinism; adapter still real WebGPU. |
 | 3 | One `404 (Not Found)` resource load on the inert same-origin page. | PLATFORM CONSTRAINT | Console line in run output; harmless (inert JSON page, no application resource required); no test check depends on it. |
 | 4 | `scene.hashState()` does not include fluid state, so it cannot by itself prove M30 determinism. | INTENTIONAL SAFEGUARD | Harness deliberately composes `totalStateHash + fluid.hash() + getStreamingHash()`; all four fluid hashes are non-empty and compared byte-for-byte. |
-| 5 | No forced Chrome kill between gates; each gate owns and reaps its own server + Chrome children, and the runner only awaits natural `close`. | INTENTIONAL SAFEGUARD | `lib_gate_runner2.mjs` has no kill/taskkill path; avoids corrupting WebGPU state across gates. |
+| 5 | No forced Chrome kill between gates in this run; each gate owns and reaps its own server + Chrome children, and the runner only awaits natural `close`. | INTENTIONAL SAFEGUARD | State of `lib_gate_runner2.mjs` at the time of this run: no kill/taskkill path was used; avoids corrupting WebGPU state across gates. Later gate-isolation commits added bounded waits and owned-process cleanup only (never a kill of an unrelated browser). |
 | 6 | Product-source changes (WGSL extensions, fluid numerics) are owned by other lanes; this lane reports defects via HANDOFF instead of editing them. | INTENTIONAL SAFEGUARD | Worktree `git status` shows only the three authorized scripts (+ this evidence file); no `platform/web/*` files touched. |
 | 7 | No determinism defect was found in the mixed-world run; no gate was observed to fail because of another lane's code. | FIXED | `FAIL: 0/9`, marker `MIXED_WORLD_DETERMINISM_PASS`; nothing required a product fix from this lane. |
-| 8 | Gate-isolation result (cross-gate contention) is not established. | OPEN BLOCKER | **INCOMPLETE** (supersedes an earlier placeholder status). Final run `node scripts/verify_gate_isolation.mjs 300` exited 1 after the M28 profile-clean step (`removed=true`) and emitted no `ISOLATION_MARKER:` terminal marker; `D:/TEMP/gate-iso-final.log` is the complete 626-byte log. No isolation PASS is claimed. The individually isolated gates are real PASSes (see §2 and the M28/M29/M30 reports). |
+| 8 | Gate-isolation result (cross-gate contention) is established. | FIXED (CORE-COMPLETE) | Final run `node scripts/verify_gate_isolation.mjs 300` from single committed HEAD `da61ace` exited 0 with `PHYSX_GATE_ISOLATION_PASS`, `checks=43 passed=43 failed=0` (`D:/TEMP/gate-iso-da61ace-rerun.log`, `D:/TEMP/gate-iso-da61ace-rerun-exit.txt`). All five phases plus global profile uniqueness passed; one transient M29 stall was recovered with a fresh port/profile and no assertion was relaxed; no unrelated process was killed. The earlier exit-1 `D:/TEMP/gate-iso-final.log` is superseded (see §2). |
 | 9 | No dependency-blocked gate was identified in the mixed-world run. | DEPENDENCY BLOCKER | No row in the 9/9 check list failed for a missing dependency; recorded as `none observed` rather than inventing a blocker. |
 | 10 | No performance/target-refresh improvement was measured in this lane (correctness/determinism scope only). | IMPROVED | Determinism coverage was improved from single-system to combined rigid+particle+FEM+fluid+streaming in one stepped world pair; no FPS claim is made. |
 

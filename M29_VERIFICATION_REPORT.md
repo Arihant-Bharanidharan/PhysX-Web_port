@@ -253,9 +253,11 @@ Observed adapter: `intel/gen-12lp` (real WebGPU, no CPU mirror or JavaScript phy
 Chrome intermittently stalls after `ok 16 — Fast actor migration` on this host; the same
 committed source passes 50/50 with Edge selected via `CHROME_PATH` (`D:/TEMP/final4-m29-edge.log`).
 This is recorded as a harness/browser lifecycle issue under contention, not a scenario
-failure. Gate isolation (`scripts/verify_gate_isolation.mjs`) is **INCOMPLETE** — the final
-run emitted no `ISOLATION_MARKER:` terminal marker (exit 1); it is not cited as PASS. See
-`DETERMINISM_EVIDENCE.md` §2. The individually isolated gates above are real PASSes.
+failure. Gate isolation (`scripts/verify_gate_isolation.mjs`) is now **PASS** from single
+committed HEAD `da61ace`: `PHYSX_GATE_ISOLATION_PASS`, `checks=43 passed=43 failed=0`,
+exit 0 (`D:/TEMP/gate-iso-da61ace-rerun.log`, `D:/TEMP/gate-iso-da61ace-rerun-exit.txt`).
+The earlier exit-1 `D:/TEMP/gate-iso-final.log` result is superseded. See
+`DETERMINISM_EVIDENCE.md` §2. All individual gates above are real PASSes.
 
 Commit provenance: final HEAD `19e3a36…` changed only `scripts/verify_fluid_extensions.mjs`;
 no production physics module or assertion changed after code-fix HEAD `30e247a…`, so these

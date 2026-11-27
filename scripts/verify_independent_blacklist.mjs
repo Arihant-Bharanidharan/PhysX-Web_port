@@ -106,8 +106,17 @@ info("B12 M30 defMoved is computed and reported but never asserted",
 check("B13 M30 controlled staged fluid contributions staged/validated/cleared",
   hasAll(M30, ["Controlled fluid WGSL contributions", "setFluidContribution(\"force\"",
     "c.pending === 1", "clearFluidContributions()", "r.converged"]));
-info("B14 controlled-contribution classification contradiction recorded",
-  "M30_VERIFICATION_REPORT.md:145 marks FIXED, ROADMAP.md:50 still lists OPEN BLOCKER");
+check("B14 controlled-contribution classification reconciled across M28/M30/ROADMAP",
+  hasAll("M30_VERIFICATION_REPORT.md", [
+    "FIXED (CORE-COMPLETE)", "FLUID_KERNEL_WGSL_PASS", "D:/TEMP/fluidkernel-rerun3.log",
+  ]) &&
+  hasAll("M28_VERIFICATION_REPORT.md", [
+    "CORE-COMPLETE (closed 2026-11-27)", "FLUID_KERNEL_WGSL_PASS", "D:/TEMP/fluidkernel-rerun3.log",
+  ]) &&
+  hasAll("ROADMAP.md", [
+    "OPERATION BLACKLIST final closure", "FLUID_KERNEL_WGSL_PASS", "D:/TEMP/fluidkernel-rerun3.log",
+    "Controlled fluid WGSL write contributions",
+  ]));
 
 // ===== SECTION C: repeatability / bytes / hash / replay / branch ===========
 console.log("\n--- C. Fresh-browser repeatability, bytes, hash, checkpoints, replay ---");
@@ -360,9 +369,13 @@ check("F11 WebGPU adapter identity checked; no software adapter claimed",
   hasAll(SUP, ["export async function checkWebGpuAdapter", "navigator.gpu.requestAdapter()",
     "no software adapter is used or claimed", "adapterInfo = await checkWebGpuAdapter(cdp.send)",
     "--enable-unsafe-webgpu"]));
-check("F12 gate-isolation remains INCOMPLETE in ROADMAP (no terminal PASS yet)",
-  has("ROADMAP.md", "Gate isolation remains INCOMPLETE with no terminal marker") &&
-  has("ROADMAP.md", "D:/TEMP/gate-iso-final.log`, exit 1"));
+check("F12 gate-isolation PASS documented as final closure in ROADMAP",
+  hasAll("ROADMAP.md", [
+    "PHYSX_GATE_ISOLATION_PASS",
+    "checks=43 passed=43 failed=0",
+    "D:/TEMP/gate-iso-da61ace-rerun.log",
+    "D:/TEMP/gate-iso-da61ace-rerun-exit.txt",
+  ]));
 info("F13 adversarial: offline audit never claims a browser PASS",
   "the supervisor requires a real requestAdapter() result; no browser/WASM/GPU ran in this worktree");
 const SELF = "scripts/verify_independent_blacklist.mjs";
@@ -370,8 +383,14 @@ const cpNeedle = "child" + "_process";
 const wsNeedle = "Web" + "Socket";
 check("F14 harness is pure static audit (no process/socket imports)",
   hasNone(SELF, [cpNeedle, wsNeedle]));
-info("F15 gate-isolation terminal result is FAIL/exit-1 in documented evidence",
-  "no browser gate was run in this worktree; INCOMPLETE is carried forward, not upgraded to PASS");
+check("F15 gate-isolation terminal PASS + real evidence documented (offline audit still not a browser PASS)",
+  hasAll("DETERMINISM_EVIDENCE.md", [
+    "PHYSX_GATE_ISOLATION_PASS",
+    "checks=43 passed=43 failed=0",
+    "D:/TEMP/gate-iso-da61ace-rerun.log",
+    "D:/TEMP/gate-iso-da61ace-rerun-exit.txt",
+    "EXIT_CODE=0",
+  ]));
 
 // ===== SECTION G: full regression matrix inventory + terminal markers =========
 console.log("\n--- G. Regression matrix inventory (static counts + documented baselines) ---");
@@ -422,8 +441,10 @@ const MARKERS = [
   ["MIXED_WORLD_DETERMINISM_PASS", "scripts/verify_full_mixed_world.mjs"],
   ["GATE_ISOLATION_PASS", "scripts/verify_gate_isolation.mjs"],
   ["GATE_ISOLATION_FAIL", "scripts/verify_gate_isolation.mjs"],
+  ["PHYSX_GATE_ISOLATION_PASS", "scripts/verify_gate_isolation.mjs"],
+  ["FLUID_KERNEL_WGSL_PASS", "scripts/verify_fluid_kernel_headless.mjs"],
 ];
-check("G.markers all 20 terminal markers present in authority files",
+check("G.markers all 22 terminal markers present in authority files",
   MARKERS.every(([m, f]) => has(f, m)),
   MARKERS.filter(([m, f]) => !has(f, m)).map(([m]) => m).join(",") || "all present");
 check("G.roadmap documented closure baselines intact",
@@ -439,10 +460,18 @@ check("G.roadmap documented closure baselines intact",
     "intel/gen-12lp",
     "D:/TEMP/final2-m28.log", "D:/TEMP/final4-m29-edge.log",
     "D:/TEMP/final2b-m30.log", "D:/TEMP/mxw-run1.log",
-    "Gate isolation remains INCOMPLETE",
+    "CORE-complete for the frozen corrective contract",
+    "PHYSX_GATE_ISOLATION_PASS", "checks=43 passed=43 failed=0",
+    "FLUID_KERNEL_WGSL_PASS", "D:/TEMP/fluidkernel-rerun3.log",
+    "D:/TEMP/gate-iso-da61ace-rerun.log", "D:/TEMP/gate-iso-da61ace-rerun-exit.txt",
   ]));
-check("G.roadmap controlled fluid write contributions still OPEN BLOCKER",
-  has("ROADMAP.md", "controlled fluid write contributions"));
+check("G.roadmap controlled fluid WGSL writes CORE-complete (not OPEN BLOCKER)",
+  hasAll("ROADMAP.md", [
+    "Controlled fluid WGSL write contributions",
+    "FLUID_KERNEL_WGSL_PASS",
+    "both are closed by the final 2026-11-27 record below",
+  ]) &&
+  hasNone("ROADMAP.md", ["Gate isolation remains INCOMPLETE"]));
 check("G.chemistry status-only reporter honest (no fake PASS)",
   hasAll("scripts/verify_chemistry_backend.mjs", [
     "native detailed chemistry: NOT AVAILABLE (dependency blocker)",
