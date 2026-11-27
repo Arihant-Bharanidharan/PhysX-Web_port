@@ -113,7 +113,13 @@ function particleForceManifest() {
     "m28FluidParticleForce[i] = vec4<f32>(7.0, 0.0, 0.0, 0.0);");
 }
 function heatManifest(nonFinite = false) {
-  const value = nonFinite ? "bitcast<f32>(0x7fc00000u)" : "0.35";
+  // A literal bitcast to f32 is constant-folded to a NaN literal, which Tint
+  // rejects at shader-compile time. Derive the non-finite value at runtime from
+  // the bound user-params uniform so the kernel compiles and the GPU finite
+  // validator is the component that actually drops the contribution.
+  const value = nonFinite
+    ? "bitcast<f32>(0x7f800000u | bitcast<u32>(m28Params[0]))"
+    : "0.35";
   return writeManifest("fluidHeatWrite", "fluid.heatSource", "fluid-heat-source",
     "m28FluidHeatSource", `m28FluidHeatSource[i] = vec4<f32>(0.0, ${value}, 0.0, 0.0);`);
 }

@@ -454,10 +454,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let a = f[c];
   let o = u32(off.x);
   var val = s[c];
+  // The staged vec4 mirrors the authoritative scalar layout (x=smoke,
+  // y=heat, z=fuel). Trusted application reads the component selected by
+  // the channel offset, so a user kernel can only affect its own channel.
   if (o == 0u) { val.x = val.x + a.x; }
-  else if (o == 1u) { val.y = val.y + a.x; }
-  else if (o == 2u) { val.z = val.z + a.x; }
-  else { val.w = val.w + a.x; }
+  else if (o == 1u) { val.y = val.y + a.y; }
+  else if (o == 2u) { val.z = val.z + a.z; }
+  else { val.w = val.w + a.w; }
   s[c] = val;
 }`,
 
@@ -1411,7 +1414,9 @@ fn m28Main(@builtin(global_invocation_id) gid: vec3<u32>) {
       const offset = offsets[e.kind];
       if (offset === undefined) continue;
       device.queue.writeBuffer(B.kernelParams, 0, new Float32Array([offset, 0, 0, 0]));
-      dispatch(entry, [B.gridData, e.stage, B.kernelParams, B.scalar], nCells);
+      // kernelScalar is a 1D kernel (gid.x -> flattened cell); dispatch1 passes
+      // [nCells,1,1]. Passing the bare count as dims produced dispatchWorkgroups(NaN).
+      dispatch1(entry, [B.gridData, e.stage, B.kernelParams, B.scalar], nCells);
     }
   }
   function applyKernelViscosity() {
@@ -1667,7 +1672,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       dispatch1(p2gA, [B.gridData, B.pos, B.pCells, B.pWeights, B.counts, B.slot], particleCount);
       dispatch(p2gG, [B.gridData, B.slot, B.counts, B.pos, B.pvel, B.pCells, B.pWeights, B.affine,
         B.gvel, B.gmass, B.transferParams], [nx, ny, nz]);
-      dispatch1(faceE, [B.gridData, B.gvel, B.u, B.v, B.w], nCells);
+      // facesFromCells is a 3D kernel (gid.x/y/z -> cellIndex(i,j,k)); it must
+      // be dispatched over the full grid. A 1D nCells dispatch only covers the
+      // j=0,k=0 slice, dropping P2G momentum deposited in any other cell.
+      dispatch(faceE, [B.gridData, B.gvel, B.u, B.v, B.w], [nx, ny, nz]);
     }
 
     applyEmitters(dt);
@@ -1789,7 +1797,8 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
         for (let i = 0; i < Math.min(nCells, a.length); i++) arr[i*4] = a[i];
         device.queue.writeBuffer(B.scalarMacro, 0, arr);
         device.queue.writeBuffer(offBuf, 0, new Float32Array([o, 0, 0, 0]));
-        dispatch(scalarE, [B.gridData, B.scalarMacro, offBuf, B.scalar], nCells);
+        // applyStagedScalar is 1D over flattened cells (gid.x); use dispatch1.
+        dispatch1(scalarE, [B.gridData, B.scalarMacro, offBuf, B.scalar], nCells);
       }
       offBuf.destroy();
     }
