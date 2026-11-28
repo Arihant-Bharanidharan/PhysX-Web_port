@@ -1,12 +1,14 @@
 import { requestWebGPUBackend } from "../../platform/web/webgpu_backend.js?m30_main=1";
 import { runM30ScenarioMatrix } from "./scenarios.js";
+import { runChemistryGate } from "./chem_check.js?m30_chem=1";
 
 const output = document.getElementById("out");
 const status = document.getElementById("status");
 const telemetry = document.getElementById("tele");
-const PASS = "M30_NAVIER_STOKES_FLUIDS_PASS";
-const FAIL = "M30_NAVIER_STOKES_FLUIDS_FAIL";
-const HEADLESS = new URLSearchParams(location.search).has("m30_headless");
+const CHEM_HEADLESS = new URLSearchParams(location.search).has("chem_headless");
+const PASS = CHEM_HEADLESS ? "PHYSX_M30_GPU_CHEMISTRY_PASS" : "M30_NAVIER_STOKES_FLUIDS_PASS";
+const FAIL = CHEM_HEADLESS ? "PHYSX_M30_GPU_CHEMISTRY_FAIL" : "M30_NAVIER_STOKES_FLUIDS_FAIL";
+const HEADLESS = CHEM_HEADLESS || new URLSearchParams(location.search).has("m30_headless");
 let count = 0, passed = 0;
 const failures = [], notes = [];
 function log(m) { if (output) output.textContent += `${m}\n`; }
@@ -29,6 +31,25 @@ async function runHeadless() {
       failures.length ? FAIL : PASS,
       `Scenarios: ${count} / Passed: ${passed} / Failed: ${failures.length}`,
       "Production WGSL Navier-Stokes: MAC grid, PCG pressure projection, FLIP/APIC liquids, smoke, combustion, two-way rigid coupling",
+      ...notes, ...failures.map((f) => `FAILURE: ${f}`),
+    ].join("\n");
+  } catch (e) {
+    try { await backend?.destroy(); } catch { /* preserve */ }
+    output.textContent = `${FAIL}\nFatal: ${e?.stack ?? e}`;
+  }
+}
+
+async function runChemHeadless() {
+  let backend;
+  if (output) output.textContent = "";
+  try {
+    backend = await requestWebGPUBackend({ powerPreference: "high-performance" });
+    await runChemistryGate(backend, { test, note });
+    await backend.destroy(); backend = null;
+    output.textContent = [
+      failures.length ? FAIL : PASS,
+      `Chemistry checks: ${count} / Passed: ${passed} / Failed: ${failures.length}`,
+      "Production DETAILED_GPU chemistry: Cantera-generated GRI-Mech 3.0, independent T/Y/u/Z/heat oracle comparison, sparse active cells, authoritative fluid coupling, generation guard, replay determinism",
       ...notes, ...failures.map((f) => `FAILURE: ${f}`),
     ].join("\n");
   } catch (e) {
@@ -65,4 +86,4 @@ async function runInteractive() {
   try { await fluid.step(1/60); render(fluid.getDiagnostics()); }
   catch (e) { status.textContent = `Init failed: ${e}`; }
 }
-if (HEADLESS) runHeadless(); else runInteractive();
+if (CHEM_HEADLESS) runChemHeadless(); else if (HEADLESS) runHeadless(); else runInteractive();

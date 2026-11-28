@@ -1995,6 +1995,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         acceptKernelBuffer,
       };
     },
+    /** OPERATION CHEM integration point. Returns the authoritative scalar,
+     *  dilatation and flags buffers to the chemistry backend. Unlike the
+     *  read-only M28 kernelResources() view these bindings are read_write: the
+     *  detailed chemistry kernel folds its integrated composition and
+     *  enthalpy-derived heat release into the existing M30 fields, never into
+     *  a parallel state. The captured generation invalidates the binding after
+     *  reset()/restore() so a checkpoint cannot resurrect a stale coupling. */
+    getChemistryBuffers() {
+      const boundGeneration = generation;
+      return {
+        scalar: B.scalar,
+        dil: B.dil,
+        flags: B.flags,
+        cellCount: nCells,
+        generation: boundGeneration,
+        assertCurrent() {
+          if (destroyed || deviceLost) throw m30Fail("chemistry", "fluid world no longer active");
+          if (generation !== boundGeneration) throw m30Fail("chemistry", "stale chemistry binding: generation mismatch");
+        },
+      };
+    },
     /** Controlled fluid contributions: staged, validated, applied at a documented
      *  boundary by trusted kernels. Authoritative pressure/topology are never
      *  writable from user contributions. */

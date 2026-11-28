@@ -1,50 +1,26 @@
-// Honest chemistry-backend status reporter. No fake PASS.
-// Usage: node scripts/verify_chemistry_backend.mjs
-import fs from "node:fs";
-import path from "node:path";
-import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+// Functional, headless verification of the production M30 detailed-chemistry
+// backend. This is NOT a status reporter: the terminal PASS marker is emitted
+// by the page only after real WebGPU chemistry executes and every independent
+// Cantera numerical comparison passes.
+//
+// All process ownership, unique ports/profiles, CDP cleanup, WebGPU adapter
+// check and bounded diagnostics live in lib_gate_supervisor.mjs.
+// Gate pass/fail is decided ONLY by the PHYSX_M30_GPU_CHEMISTRY terminal marker.
+// Usage: node scripts/verify_chemistry_backend.mjs [exampleDir] [timeoutSeconds]
+// Env:   PHYSX_GATE_PORT, PHYSX_GATE_PROFILE, PHYSX_GATE_PIDFILE,
+//        PHYSX_GATE_INJECT_FAIL=1 (verification-only controlled failure).
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const vendor = path.join(root, "tools", "chemistry", "vendor");
-const run = (cmd, args, opts = {}) => {
-  const r = spawnSync(cmd, args, { encoding: "utf8", ...opts });
-  return { code: r.status, out: (r.stdout ?? "") + (r.stderr ?? "") };
-};
+import { runHeadlessGate } from "./lib_gate_supervisor.mjs";
 
-const status = { nativeBuild: "NOT RUN", nativeGpu: "NOT RUN", browserWasm: "NOT RUN",
-  browserWebgpu: "NOT RUN", mechanism: "GRI-Mech 3.0 sources present (not executed)",
-  numericAccuracy: "NOT RUN", performance: "NOT RUN" };
-const evidence = [];
-
-for (const name of ["cantera", "TChem", "Tines"]) {
-  const dir = path.join(vendor, name);
-  const exists = fs.existsSync(dir);
-  const head = exists ? run("git", ["-C", dir, "rev-parse", "HEAD"]).out.trim() : "n/a";
-  evidence.push(`${name}: present=${exists} head=${head}`);
-}
-const nvcc = run("nvcc", ["--version"]);
-evidence.push(`nvcc: ${nvcc.code === 0 ? "FOUND" : "MISSING"}`);
-const pip = run("python3", ["-m", "pip", "--version"]);
-evidence.push(`python3 -m pip: ${pip.code === 0 ? "FOUND" : "MISSING"}`);
-
-const blockers = [
-  "Cantera SCons build submodules not initialized; python3 pip unavailable",
-  "TChem requires Kokkos/YAML/GTest not resolved",
-  "No browser-portable chemistry backend present in repository",
-];
-const lines = [
-  "M30 CHEMISTRY BACKEND STATUS",
-  "native detailed chemistry: NOT AVAILABLE (dependency blocker)",
-  "native GPU chemistry: NOT AVAILABLE (no integrated build)",
-  "browser WASM chemistry: NOT AVAILABLE",
-  "browser WebGPU chemistry: NOT AVAILABLE",
-  "GRAPHICS combustion profile: retained as lightweight production model",
-  "",
-  ...evidence,
-  "",
-  "BLOCKERS:", ...blockers.map((b) => `  - ${b}`),
-  "",
-  "PHYSX_M30_CHEMISTRY_STATUS_PASS", // status reporter succeeded; chemistry itself NOT available
-];
-process.stdout.write(lines.join("\n") + "\n");
+runHeadlessGate({
+  tag: "CHEM",
+  label: "M30 GPU chemistry backend",
+  passMarker: "PHYSX_M30_GPU_CHEMISTRY_PASS",
+  failMarker: "PHYSX_M30_GPU_CHEMISTRY_FAIL",
+  defaultExampleDir: "webgpu-m30-fluids",
+  outputElementId: "out",
+  legacyPort: 8101,
+}).catch((error) => {
+  process.stderr.write(`[chem-headless] WRAPPER ERROR: ${error?.stack ?? error}\n`);
+  process.exitCode = 1;
+});

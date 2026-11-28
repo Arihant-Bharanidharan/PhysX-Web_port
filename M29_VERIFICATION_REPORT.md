@@ -271,3 +271,11 @@ FULL_RESIDENT policies and region-spanning deformables are OPEN BLOCKERs; total 
 GPU/driver memory is a PLATFORM CONSTRAINT; network-latency determinism is an INTENTIONAL
 SAFEGUARD (async arrival is separated from frame-boundary commit). None is hidden behind
 a weakened assertion.
+
+## 2026-11-28 note (scope unchanged)
+
+This report's M29 streaming-world scope and classifications are unchanged. A
+separate functional capability was subsequently added to the M30 fluid laboratory
+(reactive chemistry via Cantera-generated GRI-Mech 3.0, verified by
+`PHYSX_M30_GPU_CHEMISTRY_PASS` on real WebGPU). It does not alter any M29 result
+or assertion; full evidence is in `M30_CHEMISTRY_INTEGRATION_REPORT.md`.

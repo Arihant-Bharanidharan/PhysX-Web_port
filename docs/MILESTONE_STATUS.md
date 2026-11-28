@@ -349,3 +349,11 @@ Flow GPU environment audit (2026-09-22): the upstream standalone GPU path was ex
   randomized capsule/box differential was **NOT added**. No oracle value, fixture,
   tolerance, or solver output was loosened or edited. `M19_CAPSULE_BOX_PRODUCTION_PASS`
   was **not** added. M19 remains **ACTIVE**; M20 remains **NOT STARTED**.
+
+## 2026-11-28 note (M19 status unchanged)
+
+The M19 classification above is unchanged. An independent functional capability
+(M30 reactive chemistry, Cantera-generated GRI-Mech 3.0, verified by
+`PHYSX_M30_GPU_CHEMISTRY_PASS` on real WebGPU) was added later inside the M30
+fluid laboratory; it does not modify any M19/M20 status. Full evidence:
+`M30_CHEMISTRY_INTEGRATION_REPORT.md`.

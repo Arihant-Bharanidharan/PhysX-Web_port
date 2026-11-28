@@ -119,3 +119,20 @@ historical evidence of earlier failures; the PASS above is the terminal result.
 - **Source control:** the three pre-existing `physx/` user modifications and all
   untracked artifacts in the worktree were left untouched; only explicit report/doc/audit
   paths were staged. **Nothing was pushed.**
+
+## 2026-11-28 chemistry functional closure (supersedes the status-only classification above)
+
+This report's earlier chemistry wording was status-only and is retained verbatim
+for audit. Detailed chemistry is now functionally integrated and verified inside
+the existing M30 fluid laboratory: Cantera 3.2.0 generated GRI-Mech 3.0 (53
+species / 325 reactions, 0 unsupported) is the independent oracle and mechanism
+source, TChem 2.2.1 / Tines are the native CPU path, and production WGSL lives in
+`platform/web/m30_chemistry.js` bound to authoritative fluid state via
+`getChemistryBuffers()`/`assertCurrent()`. The functional gate
+`node scripts/verify_chemistry_backend.mjs examples/webgpu-m30-fluids 600`
+exited 0 with terminal `PHYSX_M30_GPU_CHEMISTRY_PASS` on real `intel/gen-12lp`
+WebGPU (10/10, pre-declared tolerances unchanged, `D:/TEMP/chem_gate_run8.log`).
+No shader-derived oracle, separate chemistry app, second scientific library,
+required native browser server, or JS physics fallback was introduced. Native GPU
+chemistry and a distinct browser WASM route remain honest EXTENDED blockers.
+Full evidence and final classification: `M30_CHEMISTRY_INTEGRATION_REPORT.md`.

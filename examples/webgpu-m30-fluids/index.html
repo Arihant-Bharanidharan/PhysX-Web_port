@@ -19,13 +19,15 @@ button{background:#1d4ed8;color:#fff;border:0;border-radius:4px;padding:.4rem .7
 <div class="sec"><h2>Contract</h2><div class="note">Low-Mach incompressible approximation. Combustion is a simplified single-step reaction with thermal dilatation in the pressure RHS — not a chemically resolved reactive-flow solver. Engine memory accounting covers known GPU buffers only. M25 Tier A requires identical solver configuration and input schedules.</div></div>
 </aside></div>
 <script>
+var CHEM = new URLSearchParams(location.search).has('chem_headless');
+var FAILMARK = CHEM ? 'PHYSX_M30_GPU_CHEMISTRY_FAIL' : 'M30_NAVIER_STOKES_FLUIDS_FAIL';
 window.addEventListener('error', function (e) {
   var o = document.getElementById('out');
-  if (o) o.textContent = 'M30_NAVIER_STOKES_FLUIDS_FAIL\nPAGE ERROR: ' + (e.message || e) + '\n' + (e.filename || '') + ':' + (e.lineno || '');
+  if (o) o.textContent = FAILMARK + '\nPAGE ERROR: ' + (e.message || e) + '\n' + (e.filename || '') + ':' + (e.lineno || '');
 });
 window.addEventListener('unhandledrejection', function (e) {
   var o = document.getElementById('out');
-  if (o) o.textContent = 'M30_NAVIER_STOKES_FLUIDS_FAIL\nREJECTION: ' + ((e.reason && (e.reason.stack || e.reason.message)) || e.reason);
+  if (o) o.textContent = FAILMARK + '\nREJECTION: ' + ((e.reason && (e.reason.stack || e.reason.message)) || e.reason);
 });
 </script>
 <script type="module" src="./main.js?m30_demo=1"></script></body></html>

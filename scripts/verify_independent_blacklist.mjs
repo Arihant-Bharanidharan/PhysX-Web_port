@@ -437,7 +437,7 @@ const MARKERS = [
   ["M30_FLUID_NUMERICS_PASS", "scripts/verify_fluid_numerics.mjs"],
   ["VERIFY_FLUID_EXTENSIONS_PASS", "scripts/verify_fluid_extensions.mjs"],
   ["M29_DISTRIBUTED_WORLD_PASS", "scripts/verify_distributed_world.mjs"],
-  ["PHYSX_M30_CHEMISTRY_STATUS_PASS", "scripts/verify_chemistry_backend.mjs"],
+  ["PHYSX_M30_GPU_CHEMISTRY_PASS", "scripts/verify_chemistry_backend.mjs"],
   ["MIXED_WORLD_DETERMINISM_PASS", "scripts/verify_full_mixed_world.mjs"],
   ["GATE_ISOLATION_PASS", "scripts/verify_gate_isolation.mjs"],
   ["GATE_ISOLATION_FAIL", "scripts/verify_gate_isolation.mjs"],
@@ -472,13 +472,18 @@ check("G.roadmap controlled fluid WGSL writes CORE-complete (not OPEN BLOCKER)",
     "both are closed by the final 2026-11-27 record below",
   ]) &&
   hasNone("ROADMAP.md", ["Gate isolation remains INCOMPLETE"]));
-check("G.chemistry status-only reporter honest (no fake PASS)",
+check("G.chemistry functional gate honest (no fake PASS)",
   hasAll("scripts/verify_chemistry_backend.mjs", [
+    "passMarker: \"PHYSX_M30_GPU_CHEMISTRY_PASS\"",
+    "failMarker: \"PHYSX_M30_GPU_CHEMISTRY_FAIL\"",
+    "runHeadlessGate",
+    "Gate pass/fail is decided ONLY by the PHYSX_M30_GPU_CHEMISTRY terminal marker",
+  ]) &&
+  hasNone("scripts/verify_chemistry_backend.mjs", [
     "native detailed chemistry: NOT AVAILABLE (dependency blocker)",
     "native GPU chemistry: NOT AVAILABLE (no integrated build)",
     "browser WASM chemistry: NOT AVAILABLE",
     "browser WebGPU chemistry: NOT AVAILABLE",
-    "GRAPHICS combustion profile: retained as lightweight production model",
   ]));
 
 // ================= FINAL VERDICT ============================================
