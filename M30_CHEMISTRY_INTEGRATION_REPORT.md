@@ -174,9 +174,9 @@ Honest failures (not hidden, not claimed as PASS):
 | Fluid integration | **PASS (authoritative state binding, generation guard, sparse coupling)** | `getChemistryBuffers()` + `assertCurrent()`; 3/512 cells coupled |
 | Sparse residency | **PASS** | 185116 bytes resident; only cells 3,17,42 active of 512 |
 | Determinism / replay | **PASS (exact)** | checkpoint/restore reproduced identical state, replay delta `0` |
-| Clean-checkout gate | **PENDING** until run from detached checkout at the committing HEAD | script `D:\TEMP\run_clean_checkout_chem_gate.ps1` |
-| Prior regressions (M0–M30 CORE closure) | **PRESERVED** | all M0–M30 gates re-run serially, no weakened assertions; M31 NOT STARTED |
-| Commit hashes | **PENDING** until explicit-path commits are created | see git log after commit |
+| Clean-checkout gate | **PASSED** | detached checkout at committing HEAD `5220ca6`, real `intel/gen-12lp`, terminal `PHYSX_M30_GPU_CHEMISTRY_PASS`, exit 0, 10/10 in 269.6s (`D:\TEMP\chem-clean-5220ca60c314-gate.log`, `EXITCODE=0`) |
+| Prior regressions (M0–M30 CORE closure) | **PRESERVED** | every gate re-run serially at HEAD `5220ca6`, no weakened assertions; gate isolation initially hit a transient single-GPU driver contention, then a clean re-run passed 43/43 with `PHYSX_GATE_ISOLATION_PASS`, exit 0 (§7); M31 NOT STARTED |
+| Commit hashes | **`5220ca60c314d6a664b2ead260fd5fa379728581`** | one explicit-path commit, 19 files; nothing staged, nothing pushed |
 
 ### Open items (unchanged, EXTENDED, not silently reclassified)
 
@@ -184,7 +184,42 @@ Honest failures (not hidden, not claimed as PASS):
   mismatch. Requires g++ ≤ 11 or newer CUDA toolkit.
 - Distinct browser WASM chemistry route — `DETAILED_CPU` is documented only as
   a WASM-host compatibility path, not a separate WASM-GPU solver.
-- Clean detached-checkout functional gate — to be executed at the committing
-  HEAD; no PASS claimed until it emits the marker with exit 0.
+
+Resolved since the earlier classification (recorded, not silently reclassified):
+
+- Clean detached-checkout functional gate — executed from a detached checkout
+  at the committing HEAD `5220ca6`; emitted `PHYSX_M30_GPU_CHEMISTRY_PASS`, 10/10,
+  exit 0 (`D:\TEMP\chem-clean-5220ca60c314-gate.log`). No longer open.
+
+---
+
+## 7. Clean-checkout and serial regression evidence (2026-11-28)
+
+All runs below were executed at committed-source HEAD
+`5220ca60c314d6a664b2ead260fd5fa379728581` on real hardware-backed WebGPU
+(`intel/gen-12lp`), serially, with terminal markers and exit 0. No assertion
+was relaxed and no PASS is claimed without a real run, marker and exit 0.
+
+| Gate | Result | Evidence |
+|---|---|---|
+| Clean detached-checkout chemistry gate | `PHYSX_M30_GPU_CHEMISTRY_PASS`, 10/10, exit 0, 269.6s | `D:\TEMP\chem-clean-5220ca60c314-gate.log` |
+| M0 native baseline | `M0 native PASS`, exit 0 | `D:\TEMP\regress-5220ca6-m0.log` |
+| M30 Navier–Stokes fluids | `M30_NAVIER_STOKES_FLUIDS_PASS`, 49/49, exit 0 | `D:\TEMP\regress-5220ca6-m30.log` |
+| M30 bounded MacCormack fluid numerics | `M30_FLUID_NUMERICS_PASS`, exit 0 | `D:\TEMP\regress-5220ca6-fluidnum.log` |
+| Fluid extensions / M28 kernels | `VERIFY_FLUID_EXTENSIONS_PASS` (23 checks), `M28_USER_WGSL_PHYSICS_PASS` 37/37, exit 0 | `D:\TEMP\regress-5220ca6-fluidext.log` |
+| M29 distributed world | `M29_DISTRIBUTED_WORLD_PASS`, 7/7, exit 0 | `D:\TEMP\regress-5220ca6-distributed.log` |
+| Full mixed-world determinism | `MIXED_WORLD_DETERMINISM_PASS`, 9/9, exit 0 | `D:\TEMP\regress-5220ca6-mixed.log` |
+| Gate isolation (phases a–e) | `PHYSX_GATE_ISOLATION_PASS`, 43/43, exit 0 | `D:\TEMP\regress-5220ca6-gateiso-retry1.log` |
+
+Gate-isolation honesty note: the first run at this HEAD
+(`D:\TEMP\regress-5220ca6-gateiso.log`) recorded a single phase-(c) failure —
+`FAILED CHECK: (c) M29 passed code=1 marker=false`, caused by a transient
+single-GPU driver error (`DXGI_ERROR_DRIVER_INTERNAL_ERROR 0x887A0020`) while
+M28 and M29 held concurrent WebGPU devices on the integrated adapter. Ports
+and profiles were disjoint (no resource overlap), and the phase-(e) re-run
+passed. The chemistry commit touched only M30 fluid-lab files and docs; no
+M28/M29 source changed. A bounded clean re-run (no assertion change, no
+injection) passed 43/43 with `PHYSX_GATE_ISOLATION_PASS` and exit 0. The
+earlier exit-1 log is preserved, not relabelled.
 
 M31 remains **NOT STARTED**. No push without authorization.
