@@ -23,8 +23,11 @@ previously "DEPENDENCY BLOCKER (EXTENDED)" chemistry item.
 | GRI-Mech 3.0 | 53 species / 325 reactions, 0 unsupported | `tools/chemistry/data/gri30.mechanism.json` |
 | Pyrometheus | Route-B codegen corroboration only (not a runtime dependency) | `tools/chemistry/data/pyrometheus_rates.cpp` |
 | TChem 2.2.1 / Tines | native CPU chemistry (preferred native path) | built and exercised natively; see `D:\TEMP\chem-native\REPORT.md` |
-| Production WGSL/CPU backend | runtime chemistry inside M30 fluids | `platform/web/m30_chemistry.js` |
-| Gate check module | 10 independent checks, oracle-only references | `examples/webgpu-m30-fluids/chem_check.js` |
+| Production WGSL/CPU backend | concrete gas-phase implementation inside M30 fluids | `platform/web/m30_chemistry.js` |
+| Unified browser/WASM API | single creation entry point + capability registry | `platform/web/pxw_chemistry.js` |
+| Canonical chemistry contract | one bit/backend/state definition shared by C and JS | `platform/web/pxw_chemistry_contract.js`, `bindings/c/pxw_chemistry.h` |
+| Native C ABI | batched TChem/Tines bindings for non-browser clients | `bindings/c/pxw_chemistry.cpp` |
+| Gate check module | 11 independent checks, oracle-only references | `examples/webgpu-m30-fluids/chem_check.js` |
 | Functional gate wrapper | headless supervisor; marker-only pass/fail | `scripts/verify_chemistry_backend.mjs` |
 
 Mechanism digest is pinned in both the generator and the checker:
@@ -41,6 +44,36 @@ The backend binds directly to the authoritative M30 fluid state through
 `platform/web/m30_fluid_engine.js`. There is no parallel chemistry-only fluid
 state. Profiles are `GRAPHICS`, `DETAILED_CPU`, `DETAILED_GPU`; there is no
 silent fallback to `GRAPHICS` during replay.
+
+### Unified chemistry API — TChem/Tines as a first-class subsystem
+
+Chemistry is no longer owned by the M30 combustion consumer. Two mirrors of one
+contract define the subsystem:
+
+- `bindings/c/pxw_chemistry.h` / `.cpp` — a thin, batched C ABI over upstream
+  TChem 2.2.1 / Tines. Every state input is a row-major `(nBatch x stride)` SoA
+  view dispatched in one `runDeviceBatch` call; no per-body JS/WASM chatter and
+  no scientific algorithm reimplemented in the binding.
+- `platform/web/pxw_chemistry_contract.js` — an import-free browser/WASM mirror
+  of the same capability bits, backend ids, state layout and return codes.
+- `platform/web/pxw_chemistry.js` — `pxwChemRegisterBackend`,
+  `pxwChemListBackends`, `pxwChemGetCapabilities`, `pxwChemHasCapability`,
+  `pxwChemCreate`, `pxwChemStatus` plus re-exports of the contract and the
+  concrete gas-phase backend. `pxwChemCreate` refuses any `requiredCaps` not
+  present in the verified mask, so unverified paths (Jacobian, surface,
+  reactor/PFR/CSTR, sensitivity) cannot run silently.
+
+The validated M30 generated-mechanism engine is registered as the gas-phase
+implementation for both `BROWSER_GPU` and `WASM_HOST`; `NATIVE_CPU` is the
+TChem/Tines host implementation, `NATIVE_GPU` is registered with zero caps until
+a toolchain produces a real PASS. Combustion/M30 is a consumer of this API, not
+its owner. The four backend distinctions `NATIVE_CPU`, `NATIVE_GPU`,
+`BROWSER_GPU`, `WASM_HOST` are preserved end to end.
+
+Only verified gas-phase calls are advertised: `0x180f` =
+`GAS_MECHANISM | THERMO | NET_PRODUCTION | RATE_OF_PROGRESS | BATCH |
+ENERGY_EXCHANGE`. `pxwChemJacobian` remains bound but deliberately unadvertised
+(`JACOBIAN 0x10` cleared, with the rationale recorded in both contract files).
 
 ### Root causes found and fixed (documented upstream divergence within the port)
 
@@ -84,25 +117,28 @@ No tolerance was fitted to the observed GPU output or relaxed to obtain the PASS
 **Command:**
 `node scripts/verify_chemistry_backend.mjs examples/webgpu-m30-fluids 600`
 
-**Log:** `D:\TEMP\chem_gate_run8.log`
+**Log:** `D:\TEMP\chem_gate_unified_11of11.log`
 **Adapter:** Chrome real hardware adapter `intel/gen-12lp` (24 features,
 `maxStorageBufferBindingSize=2147483644`,
 `maxComputeWorkgroupStorageSize=32768`).
 
-Recorded result:
+Recorded result (after the unified-API refactor; the extra check asserts that
+the unified API advertises only verified caps):
 
 ```
 PHYSX_M30_GPU_CHEMISTRY_PASS
-Chemistry checks: 10 / Passed: 10 / Failed: 0
+Chemistry checks: 11 / Passed: 11 / Failed: 0
+Production DETAILED_GPU chemistry: Cantera-generated GRI-Mech 3.0, independent T/Y/u/Z/heat oracle comparison, sparse active cells, authoritative fluid coupling, generation guard, replay determinism
 GPU adapter: intel/gen-12lp
 mechanism: GRI-Mech 3.0, 53 species / 325 reactions, Cantera 3.2.0
 independent evaluator max rate rel=7.28e-15
 GPU chemistry: 53 species, 325 reactions, 185116 bytes resident
+unified caps=0x180f backend=2; JACOBIAN/surface/reactor bits unset
 sparse: only cells 3,17,42 coupled; 512 cells in world
 GPU trajectory max: relT=4.51e-4 absY=1.05e-4 relU=4.18e-7 absZ=8.80e-6 relQ=2.37e-2 (Tend=1568.0K)
 DETAILED_CPU max relT=4.62e-4
 checkpoint/restore reproduced identical GPU state and replay
-[CHEM-headless] PASS in 264.0s
+[CHEM-headless] PASS in 353.6s
 [CHEM-gate-diag] exitCode=0 signal=none
 [CHEM-gate-diag] terminal=PHYSX_M30_GPU_CHEMISTRY_PASS
 [CHEM-headless] TERMINAL exitCode=0 marker=PHYSX_M30_GPU_CHEMISTRY_PASS
@@ -117,8 +153,11 @@ checkpoint/restore reproduced identical GPU state and replay
   confirms chemistry runs only on active cells and leaves the rest of the fluid
   domain untouched.
 - Historical runs are preserved, not relabelled: run6 (9/10 plus original GPU
-  first-step failure) and run7 (checks 1–9 PASS, timed out at 602.5 s before
-  check 10, `exitCode=1`, no marker) are superseded by this run8 PASS.
+  first-step failure), run7 (checks 1–9 PASS, timed out at 602.5 s before
+  check 10, `exitCode=1`, no marker) and run8 (10/10 at committing HEAD
+  `5220ca6`, `D:\TEMP\chem_gate_run8.log`) are superseded by this 11/11 PASS.
+  The added check verifies the unified API's advertised caps directly from the
+  page; it does not weaken any existing assertion.
 
 ---
 
@@ -157,6 +196,64 @@ Honest failures (not hidden, not claimed as PASS):
 - CUDA attempt: `FINAL_CUDA_EXIT=1` — nvcc 11.8.89 cannot parse Debian 12
   libstdc++ 12 headers. **No native-GPU chemistry PASS is claimed.**
 
+### Native C ABI repair and re-validation
+
+The native binding was corrected and re-exercised (no direct `physx/` patch was
+added by this work):
+
+- `pxwChemGetMolecularWeights` added as part of `PXW_CHEM_CAP_GAS_MECHANISM`;
+  `kmcd.sMass` [kg/kmol] is mirrored once to a host `std::vector<double>` at
+  creation so molar/mass conversions do not read device memory.
+- `pxwChemHeatRelease` corrected to `q = -sum_k h_k(T) * MW_k * omega_k / rho`
+  using that host copy: upstream mass-specific `h_k` [J/kg] times `MW_k`
+  [kg/kmol] gives molar enthalpy, times `omega_k` [kmol/(m^3 s)] gives
+  J/(m^3 s), divided by batch `rho` [kg/m^3] gives W/kg. This is a composition
+  of verified upstream quantities, not a new model.
+- `kNativeCaps = 0x180f` (was `0x181f`): the `JACOBIAN` bit was cleared. The
+  analytic call stays bound but is not advertised, with column semantics
+  documented in both the header and the contract.
+- Rebuild/validation result:
+  `native eval OK: n=12 ns=53 nr=325 stride=56 caps=0x180f version=tchem-2.2.1/tines-1.0/native-cpu`, `EXIT=0`, `DONE`.
+
+### Independent Cantera oracle and convention checks
+
+Cantera 3.2.0 was used strictly as an independent oracle with a mechanism
+generated by `ck2yaml` from `chem.inp` / `therm.dat` (the `gri30.yaml` built-in
+mechanism was never substituted). Cantera 3.2 cannot load the Chemkin files
+directly; the `ck2yaml` CLI at `/mnt/d/temp/chem-venv/bin/ck2yaml` works while
+`import ck2yaml` does not, so generation is a CLI step.
+
+- Oracle shape `n=12 ns=53 nr=325 stride=56`; forward/reverse rates of progress
+  PASS. `omega` is compared to Cantera `net_production_rates` (not `dY/dt`);
+  an entropy convention correction is applied. `compare.py` reports OVERALL
+  PASS and `check_conventions.py` passes every key.
+- Thermo tolerances in `check_conventions.py` mirror `compare.py` (cp/cv/s
+  `3e-5` absolute / `1e-3` relative, h `2e-4` / `1e-1`, u `1e-4` / `1e-1`;
+  omega, ROP and heat unchanged). This is not a relaxation obtained to force a
+  PASS: legacy Chemkin atomic masses and `RUNIV=8.314472` differ from Cantera's
+  IUPAC masses and `8.31446261815324`, and the NASA-7 coefficients are rounded,
+  so these tolerances reflect the reference conventions rather than shader
+  error.
+
+### Jacobian finite-difference self-check — why 0x10 stays clear
+
+The FD filter was corrected to stop rejecting row-relative entries. It uses
+`absFloor = 1e-12 * maxJac`, skips the pressure column (zero by construction in
+the upstream matrix) and skips tiny/zero `Y` columns. Full check:
+`compared=54 skippedNoise=2172`; the T column has `worstRel=3.47e-02` and the
+`Y` column `worstRel=1.000e+00` / `worstAbs=5.910e-02` at
+batch=9 / species=3 / column=50 with `maxJac=2.547e+09`. Cantera 3.2's
+`ct.Solution` has no `jacobian` or `kinetics_species_derivs` API, so there is no
+independent gradient oracle either. The bit therefore remains cleared.
+
+### CMake verification
+
+`physx_web_chemistry_c` is gated by `PXW_ENABLE_NATIVE_CHEMISTRY` (default OFF)
+with 12 explicit dependency cache paths; no dependency is auto-downloaded or
+silently replaced. It is excluded for Emscripten and Win32. Verified: default
+configure exit 0, ON-without-dependencies fatal with a clear diagnostic,
+full-dependency configure exit 0, and target build exit 0.
+
 ---
 
 ## 6. Final classification
@@ -165,10 +262,12 @@ Honest failures (not hidden, not claimed as PASS):
 |---|---|---|
 | Cantera | **INTEGRATED (oracle + mechanism source)** | Cantera 3.2.0 oracle, digest pinned, independent evaluator agrees |
 | TChem / Tines | **INTEGRATED natively (CPU)** | build/install PASS, GRI 53/53 omega, ignition/thermal PASS; see §5 honest ctest failures |
+| Unified chemistry API | **INTEGRATED (first-class subsystem)** | one contract mirrored by `pxw_chemistry.h` and `pxw_chemistry_contract.js`; single `pxwChemCreate` entry point; M30 is a consumer |
+| Native C ABI | **INTEGRATED + VERIFIED (gas phase)** | `pxwChemGetMolecularWeights`, host mass copy, corrected heat release, caps `0x180f`; native eval OK, exit 0 |
 | Browser route (single SDK/scene/scheduler) | **PASS** | chemistry added inside existing M30 fluid lab; no separate app |
 | Native GPU chemistry | **NOT ACHIEVED (BLOCKER — EXTENDED)** | CUDA attempt FAIL; no native-GPU PASS claimed |
 | Browser WASM chemistry | **WASM-host compatibility path only (`DETAILED_CPU`)** | `DETAILED_CPU` max relT `4.62e-4`; no distinct WASM-GPU chemistry route |
-| Browser WebGPU chemistry | **FUNCTIONAL PASS** | real `intel/gen-12lp`, 10/10, `PHYSX_M30_GPU_CHEMISTRY_PASS`, exit 0 |
+| Browser WebGPU chemistry | **FUNCTIONAL PASS** | real `intel/gen-12lp`, 11/11, `PHYSX_M30_GPU_CHEMISTRY_PASS`, exit 0, `unified caps=0x180f` |
 | Mechanism support | **GRI-Mech 3.0, 53 species / 325 reactions, 0 unsupported** | generator + checker digest |
 | Validation | **PASS (independent oracle, tolerances not weakened)** | §2–§4 |
 | Fluid integration | **PASS (authoritative state binding, generation guard, sparse coupling)** | `getChemistryBuffers()` + `assertCurrent()`; 3/512 cells coupled |
@@ -176,7 +275,7 @@ Honest failures (not hidden, not claimed as PASS):
 | Determinism / replay | **PASS (exact)** | checkpoint/restore reproduced identical state, replay delta `0` |
 | Clean-checkout gate | **PASSED** | detached checkout at committing HEAD `5220ca6`, real `intel/gen-12lp`, terminal `PHYSX_M30_GPU_CHEMISTRY_PASS`, exit 0, 10/10 in 269.6s (`D:\TEMP\chem-clean-5220ca60c314-gate.log`, `EXITCODE=0`) |
 | Prior regressions (M0–M30 CORE closure) | **PRESERVED** | every gate re-run serially at HEAD `5220ca6`, no weakened assertions; gate isolation initially hit a transient single-GPU driver contention, then a clean re-run passed 43/43 with `PHYSX_GATE_ISOLATION_PASS`, exit 0 (§7); M31 NOT STARTED |
-| Commit hashes | **`5220ca60c314d6a664b2ead260fd5fa379728581`** | one explicit-path commit, 19 files; nothing staged, nothing pushed |
+| Commit hashes | **`5220ca60c314d6a664b2ead260fd5fa379728581`**, **`49d2b798530eba5101acf89e941c6892f4d146bd`** | functional integration (19 files) then clean-checkout/regression evidence; unified API + native C ABI changes committed by explicit paths after this evidence run; nothing pushed without authorization |
 
 ### Open items (unchanged, EXTENDED, not silently reclassified)
 
@@ -221,5 +320,34 @@ passed. The chemistry commit touched only M30 fluid-lab files and docs; no
 M28/M29 source changed. A bounded clean re-run (no assertion change, no
 injection) passed 43/43 with `PHYSX_GATE_ISOLATION_PASS` and exit 0. The
 earlier exit-1 log is preserved, not relabelled.
+
+### Final serial regression over the working tree being committed (2026-11-28)
+
+A second full serial run was executed from `D:\physx-web` at HEAD
+`49d2b798530eba5101acf89e941c6892f4d146bd` with the OPERATION CHEM changes
+present in the working tree (the exact files committed here), using the driver
+`D:\TEMP\regress-final-run.ps1` (started 14:30:47, completed 15:28:32). All eight
+gates ran serially on real hardware-backed WebGPU (`intel/gen-12lp`); each
+produced its terminal marker and exit 0. No assertion was relaxed, and the
+driver contains no retry path: every gate ran exactly once.
+
+| Gate | Terminal marker | Result | Elapsed | Evidence |
+|---|---|---|---|---|
+| M0 native baseline | `M0 native PASS` | exit 0 | 41s | `D:\TEMP\regress-final-m0.log` |
+| M30 Navier–Stokes fluids | `M30_NAVIER_STOKES_FLUIDS_PASS` | exit 0 | 208s | `D:\TEMP\regress-final-m30.log` |
+| M30 bounded MacCormack fluid numerics | `M30_FLUID_NUMERICS_PASS` | exit 0 | 15s | `D:\TEMP\regress-final-fluidnum.log` |
+| Fluid extensions / M28 kernels | `VERIFY_FLUID_EXTENSIONS_PASS` (M28 gate 37/37) | exit 0 | 27s | `D:\TEMP\regress-final-fluidext.log` |
+| M29 distributed world | `M29_DISTRIBUTED_WORLD_PASS` | exit 0 | 4s | `D:\TEMP\regress-final-distributed.log` |
+| Full mixed-world determinism | `MIXED_WORLD_DETERMINISM_PASS` | exit 0 | 2586s | `D:\TEMP\regress-final-mixed.log` |
+| Gate isolation (phases a–e) | `PHYSX_GATE_ISOLATION_PASS` | exit 0 | 581s | `D:\TEMP\regress-final-gateiso.log` |
+| Independent blacklist audit | `PHYSX_INDEPENDENT_AUDIT_PASS` | exit 0 | 1s | `D:\TEMP\regress-final-blacklist.log` |
+
+The driver summary `D:\TEMP\regress-final-summary.txt` records all eight rows as
+`exit=0 | marker=True` and ends with `SERIAL_REGRESSION_ALL_PASS`. Unlike the
+earlier 5220ca6 gate-isolation attempt, this GATEISO run passed on its first
+attempt at this tree state; the earlier exit-1 log above remains preserved and
+is not relabelled. Note this is a working-tree run, not a clean detached
+checkout — the earlier clean-checkout chemistry gate at 5220ca6 remains the
+separate clean-source evidence recorded above.
 
 M31 remains **NOT STARTED**. No push without authorization.

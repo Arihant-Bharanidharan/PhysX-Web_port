@@ -2016,6 +2016,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         },
       };
     },
+    /** OPERATION CHEM — create a chemistry backend through the ONE unified API
+     *  (platform/web/pxw_chemistry.js). The module is loaded on demand so a
+     *  non-chemistry world pays no cost. Capabilities are checked against the
+     *  verified mask by pxwChemCreate(): an unadvertised capability (JACOBIAN,
+     *  surface kinetics, reactors, sensitivity) is rejected, never silently
+     *  routed to an unverified path.
+     *
+     *  @param {object} [options]
+     *  @param {number} [options.backend] PXW_CHEM_BACKEND id (default BROWSER_GPU).
+     *  @param {number} [options.requiredCaps] capabilities that must be verified.
+     *  @param {string} [options.profile] concrete gas-phase profile.
+     */
+    async createChemistryBackend(options = {}) {
+      const mod = await import("./pxw_chemistry.js");
+      const backend = options.backend ?? mod.PXW_CHEM_BACKEND.BROWSER_GPU;
+      return mod.pxwChemCreate(backend, { device, fluid }, options);
+    },
     /** Controlled fluid contributions: staged, validated, applied at a documented
      *  boundary by trusted kernels. Authoritative pressure/topology are never
      *  writable from user contributions. */

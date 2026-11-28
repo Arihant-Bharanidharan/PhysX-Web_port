@@ -18,6 +18,10 @@
 // authoritative scalar/dilatation/flags buffers of an existing M30 world via
 // that world's explicit getChemistryBuffers() integration point.
 //
+// Capability bits and the state layout are imported from the single canonical
+// contract (the browser mirror of bindings/c/pxw_chemistry.h) so the concrete
+// backend and the unified API cannot drift.
+import { PXW_CHEM_BACKEND, PXW_CHEM_VERIFIED_CAPS } from "./pxw_chemistry_contract.js";
 
 export const M30_CHEMISTRY_PROFILES = Object.freeze(["GRAPHICS", "DETAILED_CPU", "DETAILED_GPU"]);
 export const M30_CHEMISTRY_FORMAT = "physx-web-chemistry-v1";
@@ -704,7 +708,13 @@ export function m30CreateChemistryBackend(device, fluid, options = {}) {
   }
 
   function getCapabilities() {
+    // Map the concrete profile to its unified backend id. GRAPHICS is the
+    // unchanged simplified-combustion path and exposes no chemistry caps.
+    const backendId = profile === "DETAILED_GPU" ? PXW_CHEM_BACKEND.BROWSER_GPU
+      : profile === "DETAILED_CPU" ? PXW_CHEM_BACKEND.WASM_HOST : -1;
+    const caps = backendId >= 0 ? (PXW_CHEM_VERIFIED_CAPS[backendId] ?? 0) : 0;
     return { profile, backend: profile === "DETAILED_GPU" ? "WebGPU" : "host-compatibility",
+      backendId, caps,
       mechanism: M?.mechanism?.name ?? null, mechanismDigest: M?.digest ?? null,
       canteraVersion: M?.mechanism?.canteraVersion ?? null,
       species: M?.nSp ?? 0, reactions: M?.nRx ?? 0,

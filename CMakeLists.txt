@@ -7,6 +7,27 @@ option(PXW_ENABLE_BLAST_NATIVE "Build the optional native Blast C ABI" OFF)
 option(PXW_M19_PCM_TRACE "Enable test-only trace output for the exact M19 capsule/box regression fixture" OFF)
 set(PXW_BLAST_LIB_DIR "" CACHE PATH "Directory containing the native Blast SDK libraries")
 
+# OPERATION CHEM — optional native TChem/Tines chemistry C ABI. OFF by default so
+# the M0-M30 web/native build is unaffected and needs no third-party science
+# stack. This is the CMake mirror of D:/TEMP/chem-native/compile_validate.sh;
+# every dependency must be supplied explicitly (never auto-downloaded, never
+# silently replaced with a JavaScript physics/chemistry fallback). WSL2 is the
+# canonical native reference environment; the broken Windows MinGW toolchain is
+# intentionally excluded by the target guard below.
+option(PXW_ENABLE_NATIVE_CHEMISTRY "Build the optional native TChem/Tines chemistry C ABI" OFF)
+set(PXW_TCHEM_INCLUDE_DIR "" CACHE PATH "TChem include directory (contains tchem/)")
+set(PXW_TINES_INCLUDE_DIR "" CACHE PATH "Tines include directory (contains tines/)")
+set(PXW_KOKKOS_INCLUDE_DIR "" CACHE PATH "Kokkos include directory")
+set(PXW_KOKKOS_GENERATED_INCLUDE_DIR "" CACHE PATH "Kokkos generated-header (build) include directory")
+set(PXW_OPENBLAS_INCLUDE_DIR "" CACHE PATH "OpenBLAS include directory")
+set(PXW_YAML_CPP_INCLUDE_DIR "" CACHE PATH "yaml-cpp include directory")
+set(PXW_TCHEM_LIBRARY "" CACHE FILEPATH "Full path to libtchem.a")
+set(PXW_TINES_LIBRARY "" CACHE FILEPATH "Full path to libtines.a")
+set(PXW_KOKKOSCONTAINERS_LIBRARY "" CACHE FILEPATH "Full path to libkokkoscontainers.a")
+set(PXW_KOKKOSCORE_LIBRARY "" CACHE FILEPATH "Full path to libkokkoscore.a")
+set(PXW_OPENBLAS_LIBRARY "" CACHE FILEPATH "Full path to libopenblas.a")
+set(PXW_YAML_CPP_LIBRARY "" CACHE FILEPATH "Full path to libyaml-cpp.a")
+
 # M0 is deliberately CPU-only and single-threaded at the browser boundary.
 set(PX_GENERATE_GPU_PROJECTS OFF CACHE BOOL "" FORCE)
 set(PX_GENERATE_STATIC_LIBRARIES ON CACHE BOOL "" FORCE)
@@ -144,6 +165,50 @@ if(PXW_ENABLE_BLAST_NATIVE AND NOT EMSCRIPTEN)
   add_executable(blast_c_api_native tests/native/blast_c_api_smoke.cpp)
   target_link_libraries(blast_c_api_native PRIVATE physx_web_blast_c)
   target_compile_features(blast_c_api_native PRIVATE cxx_std_17)
+endif()
+
+# OPERATION CHEM — optional native chemistry C ABI over upstream TChem/Tines.
+# NOTE: this work adds NO direct patches under physx/; the SDK remains pristine.
+# The guard excludes Emscripten (no host science stack in the browser build) and
+# Win32 (the broken MinGW toolchain is not a supported native reference). All
+# inputs are explicit cache variables so a missing dependency is a hard error
+# rather than a silent fallback to an unverified implementation. Mirrors the
+# include/link command line in D:/TEMP/chem-native/compile_validate.sh.
+if(PXW_ENABLE_NATIVE_CHEMISTRY AND NOT EMSCRIPTEN AND NOT WIN32)
+  foreach(_pxw_chem_var
+      PXW_TCHEM_INCLUDE_DIR PXW_TINES_INCLUDE_DIR PXW_KOKKOS_INCLUDE_DIR
+      PXW_KOKKOS_GENERATED_INCLUDE_DIR PXW_OPENBLAS_INCLUDE_DIR PXW_YAML_CPP_INCLUDE_DIR
+      PXW_TCHEM_LIBRARY PXW_TINES_LIBRARY PXW_KOKKOSCONTAINERS_LIBRARY
+      PXW_KOKKOSCORE_LIBRARY PXW_OPENBLAS_LIBRARY PXW_YAML_CPP_LIBRARY)
+    if(NOT ${_pxw_chem_var})
+      message(FATAL_ERROR "PXW_ENABLE_NATIVE_CHEMISTRY requires ${_pxw_chem_var} to be set")
+    endif()
+  endforeach()
+
+  add_library(physx_web_chemistry_c STATIC bindings/c/pxw_chemistry.cpp)
+  target_include_directories(physx_web_chemistry_c PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/bindings/c
+    ${PXW_TCHEM_INCLUDE_DIR}
+    ${PXW_TINES_INCLUDE_DIR}
+    ${PXW_KOKKOS_INCLUDE_DIR}
+    ${PXW_KOKKOS_GENERATED_INCLUDE_DIR}
+    ${PXW_OPENBLAS_INCLUDE_DIR}
+    ${PXW_YAML_CPP_INCLUDE_DIR})
+  target_link_libraries(physx_web_chemistry_c PUBLIC
+    ${PXW_TCHEM_LIBRARY}
+    ${PXW_TINES_LIBRARY}
+    ${PXW_KOKKOSCONTAINERS_LIBRARY}
+    ${PXW_KOKKOSCORE_LIBRARY}
+    ${PXW_OPENBLAS_LIBRARY}
+    ${PXW_YAML_CPP_LIBRARY})
+  find_package(Threads REQUIRED)
+  target_link_libraries(physx_web_chemistry_c PUBLIC Threads::Threads ${CMAKE_DL_LIBS} m)
+  # Upstream Tines libraries are built with OpenMP; both compiling this binding
+  # and linking its consumers must carry the same flag (a static library has no
+  # link step of its own). INTERFACE propagates it to native test executables.
+  target_compile_options(physx_web_chemistry_c PRIVATE -fopenmp)
+  target_link_options(physx_web_chemistry_c INTERFACE -fopenmp)
+  target_compile_features(physx_web_chemistry_c PUBLIC cxx_std_14)
 endif()
 
 add_executable(falling_box_native tests/native/falling_box.cpp)
