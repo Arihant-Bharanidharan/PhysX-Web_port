@@ -265,7 +265,7 @@ full-dependency configure exit 0, and target build exit 0.
 | Unified chemistry API | **INTEGRATED (first-class subsystem)** | one contract mirrored by `pxw_chemistry.h` and `pxw_chemistry_contract.js`; single `pxwChemCreate` entry point; M30 is a consumer |
 | Native C ABI | **INTEGRATED + VERIFIED (gas phase)** | `pxwChemGetMolecularWeights`, host mass copy, corrected heat release, caps `0x180f`; native eval OK, exit 0 |
 | Browser route (single SDK/scene/scheduler) | **PASS** | chemistry added inside existing M30 fluid lab; no separate app |
-| Native GPU chemistry | **NOT ACHIEVED (BLOCKER — EXTENDED)** | CUDA attempt FAIL; no native-GPU PASS claimed |
+| Native GPU chemistry | **FUNCTIONAL PASS (real CUDA device; see §8)** | real `nvcc_wrapper`/Kokkos-CUDA TChem kernels on NVIDIA MX450 cc 7.5; `PHYSX_TCHEM_NATIVE_GPU_PASS`, exit 0, `OVERALL: PASS` vs Cantera oracle + CPU TChem. Public contract mask deliberately stays `0x0000` (factory path unverified on CUDA build) — not an over-claim |
 | Browser WASM chemistry | **WASM-host compatibility path only (`DETAILED_CPU`)** | `DETAILED_CPU` max relT `4.62e-4`; no distinct WASM-GPU chemistry route |
 | Browser WebGPU chemistry | **FUNCTIONAL PASS** | real `intel/gen-12lp`, 11/11, `PHYSX_M30_GPU_CHEMISTRY_PASS`, exit 0, `unified caps=0x180f` |
 | Mechanism support | **GRI-Mech 3.0, 53 species / 325 reactions, 0 unsupported** | generator + checker digest |
@@ -274,18 +274,23 @@ full-dependency configure exit 0, and target build exit 0.
 | Sparse residency | **PASS** | 185116 bytes resident; only cells 3,17,42 active of 512 |
 | Determinism / replay | **PASS (exact)** | checkpoint/restore reproduced identical state, replay delta `0` |
 | Clean-checkout gate | **PASSED** | detached checkout at committing HEAD `5220ca6`, real `intel/gen-12lp`, terminal `PHYSX_M30_GPU_CHEMISTRY_PASS`, exit 0, 10/10 in 269.6s (`D:\TEMP\chem-clean-5220ca60c314-gate.log`, `EXITCODE=0`) |
-| Prior regressions (M0–M30 CORE closure) | **PRESERVED** | every gate re-run serially at HEAD `5220ca6`, no weakened assertions; gate isolation initially hit a transient single-GPU driver contention, then a clean re-run passed 43/43 with `PHYSX_GATE_ISOLATION_PASS`, exit 0 (§7); M31 NOT STARTED |
+| Prior regressions (M0–M30 CORE closure) | **PRESERVED** | every gate re-run serially at HEAD `5220ca6` (§7) and again on the final OPERATION CHEM tree at HEAD `0c302ac` (§8); no weakened assertions; gate isolation initially hit a transient single-GPU driver contention, then a clean re-run passed 43/43 with `PHYSX_GATE_ISOLATION_PASS`, exit 0; M31 NOT STARTED |
 | Commit hashes | **`5220ca60c314d6a664b2ead260fd5fa379728581`**, **`49d2b798530eba5101acf89e941c6892f4d146bd`** | functional integration (19 files) then clean-checkout/regression evidence; unified API + native C ABI changes committed by explicit paths after this evidence run; nothing pushed without authorization |
 
 ### Open items (unchanged, EXTENDED, not silently reclassified)
 
-- Native GPU chemistry (CUDA) — blocked by nvcc 11.8 / libstdc++ 12 toolchain
-  mismatch. Requires g++ ≤ 11 or newer CUDA toolkit.
 - Distinct browser WASM chemistry route — `DETAILED_CPU` is documented only as
   a WASM-host compatibility path, not a separate WASM-GPU solver.
+- Cross-GPU hardware verification of the native-CUDA gate — only the single
+  NVIDIA MX450 (cc 7.5, driver 617.14) was exercised; other CUDA devices remain
+  a M32 hardware-verification obligation (EXTENDED). No claim is made for them.
 
 Resolved since the earlier classification (recorded, not silently reclassified):
 
+- Native GPU chemistry (CUDA) — the nvcc 11.8 / libstdc++ 12 host-compiler
+  mismatch was resolved genuinely with `NVCC_WRAPPER_DEFAULT_COMPILER=/usr/bin/g++-11`
+  (`-ccbin /usr/bin/g++-11`), never by suppressing errors. A clean rebuild of
+  all 38 TChem objects and a real device-kernel gate now pass (§8). No longer open.
 - Clean detached-checkout functional gate — executed from a detached checkout
   at the committing HEAD `5220ca6`; emitted `PHYSX_M30_GPU_CHEMISTRY_PASS`, 10/10,
   exit 0 (`D:\TEMP\chem-clean-5220ca60c314-gate.log`). No longer open.
@@ -351,3 +356,108 @@ checkout — the earlier clean-checkout chemistry gate at 5220ca6 remains the
 separate clean-source evidence recorded above.
 
 M31 remains **NOT STARTED**. No push without authorization.
+
+---
+
+## 8. OPERATION CHEM final closure (2026-11-28, HEAD `0c302ac3f0c75f67df0b062be3b962c2c8d995f1`)
+
+This section supersedes the earlier native-GPU blocker classification above. All
+results below were re-executed on the final tree at HEAD `0c302ac`; none is
+carried forward from a prior run. **Verdict: FULL** for the seven required
+OPERATION CHEM markers and for M0–M30 CORE preservation. The remaining EXTENDED
+items in §6 (distinct WASM-GPU chemistry route, cross-GPU hardware verification,
+unclaimed `SURFACE_KINETICS`) are outside the CORE scope and are not silently
+reclassified as PASS. Nothing was committed or pushed without authorization.
+
+### 8.1 Seven required markers — all VERIFIED from executed runs
+
+The serial closure driver `scripts/verify_chem_closure.mjs` was run with manifest
+`D:\TEMP\chem-closure\manifest.json`; it checks BOTH process exit code 0 and the
+exact terminal marker for each gate, and WebGPU gates were run serially to avoid
+the `DXGI_ERROR_DRIVER_INTERNAL_ERROR 0x887A0020` concurrency failure. It exited
+0 and emitted `OPERATION_CHEM_CLOSURE_PASS`; full log
+`D:\TEMP\chem-closure\closure_final.log`.
+
+| Gate | Marker | Result | Evidence |
+|---|---|---|---|
+| Cantera integration | `PHYSX_CANTERA_INTEGRATION_PASS` | exit 0, checks 19/19, Cantera 3.2.0 | `D:\TEMP\chem-native-cantera\gate_run.log` |
+| Native GPU TChem | `PHYSX_TCHEM_NATIVE_GPU_PASS` | exit 0, real CUDA device + `OVERALL: PASS` | `D:\TEMP\chem-closure\02_native_gpu_evidence.log` |
+| WebGPU chemistry | `PHYSX_WEBGPU_CHEMISTRY_PASS` | exit 0, 16/16, adapter `intel/gen-12lp`, backend 2, caps `0x180f` | `D:\TEMP\chem-closure\` closure run |
+| Advanced reactors | `PHYSX_CHEMISTRY_REACTORS_PASS` | exit 0 | `D:\TEMP\chem-closure\advanced_reactors_evidence.json` |
+| Advanced Jacobian | `PHYSX_CHEMISTRY_JACOBIAN_PASS` | exit 0 | `D:\TEMP\chem-closure\advanced_jac_evidence.json`, `tWorstRel=5.69e-8`, `cWorstRel=2.30e-6`, shape `[53,54]` |
+| Advanced sensitivity | `PHYSX_CHEMISTRY_SENSITIVITY_PASS` | exit 0 | `D:\TEMP\chem-closure\advanced_sens_evidence.json`, `worstRel=3.11e-4`, `reactionIndex=117` |
+| Multiphysics | `PHYSX_CHEMISTRY_MULTIPHYSICS_PASS` | exit 0, 12/12, reuses production `runChemistryGate` | `D:\TEMP\chem-closure\` closure run |
+
+`verify_chem_closure.mjs` emits only `OPERATION_CHEM_CLOSURE_PASS` /
+`OPERATION_CHEM_CLOSURE_PARTIAL`; it never emits any of the seven `PHYSX_*`
+markers itself — those come only from the real gate processes it launches.
+
+### 8.2 Native CUDA gate — genuine device evidence
+
+`scripts/test-tchem-native-gpu.sh` compiles a real `nvcc_wrapper`/Kokkos-CUDA
+driver against upstream TChem `NetProductionRatePerMass` and `RateOfProgress`,
+launches device kernels through `TChem::exec_space` (`Kokkos::Cuda`), copies
+results device→host only for comparison, and requires numeric agreement with the
+Cantera oracle and CPU TChem before emitting the marker. Recorded evidence:
+`KOKKOS_ENABLE_CUDA=1`, `EXEC_IS_KOKKOS_CUDA=1`,
+`CUDA_DEVICE=NVIDIA GeForce MX450 cc=7.5 SMs=14`, device views in `Cuda` memory
+space, `CUDA_KERNEL_LAST_ERROR=0 err=no error`, `GPU_EVAL_OK n=12 ns=53 nr=325`
+(batch 12 ≥ 8), and `OVERALL: PASS` (worst scaled error `0.63` of the `1e-4`
+tolerance vs oracle; `~1e-11` scaled vs CPU TChem). The clean rebuild used
+38 TChem objects with `-ccbin /usr/bin/g++-11`, fixing the host compiler without
+any error-suppression override. Two genuine validator fixes were required:
+rename `state`→`stateHostData` (host-vector collision) and bind mechanism paths
+to `std::string` explicitly so the `(std::string, bool)` overload is not selected
+for raw `const char*` (which parsed Chemkin `chem.inp` as YAML).
+
+### 8.3 Exact capability masks
+
+| Backend | Verified mask | Notes |
+|---|---|---|
+| `NATIVE_CPU` (0) | `0x180f` | gas-phase baseline |
+| `NATIVE_GPU` (1) | `0x0000` | real device kernels PASS at the standalone gate, but the production `pxwChemCreate`/backend-selection factory has **not** been exercised on a CUDA-built binding; the public mask stays 0 to avoid over-claiming through an unverified path |
+| `BROWSER_GPU` (2) | `0x180f` | gas-phase baseline |
+| `WASM_HOST` (3) | `0x180f` | documented `DETAILED_CPU` compatibility path |
+| `CANTERA_ORACLE` (4) | `0x1fdf` | baseline + JACOBIAN, four reactors, PFR/CSTR, SENSITIVITY; `0x20` SURFACE_KINETICS unclaimed |
+
+Adapter over-claim `0x1fff` is clamped to `0x1fdf`; `0x1fdf & 0x20 === 0` and
+`0x1fdf | 0x20 === 0x1fff`. `PXW_CHEM_CAP_NATIVE_GPU 0x00002000` remains a
+real-CUDA-only device-buffer claim with no CPU fallback. Supporting gates:
+`PXW_CHEM_API_PARITY_PASS` (411 checks) and `PXW_CHEM_BACKEND_SELECTION_PASS`
+(32 checks, including `CLAMPED from 0x1fff`), plus the C++ ABI structural compile
+(exit 0). Promoting the public `NATIVE_GPU` mask is deliberately deferred until
+the production factory is validated on the CUDA build and on more than one GPU.
+
+### 8.4 M0–M30 CORE preservation (final tree)
+
+The eight-gate serial regression `D:\TEMP\regress-final-run.ps1` was re-run from
+the final tree at HEAD `0c302ac`. Summary
+`D:\TEMP\regress-final-summary.txt` records every row as `exit=0 | marker=True`:
+M0 `M0 native PASS` (36s), M30 `M30_NAVIER_STOKES_FLUIDS_PASS` (230s),
+FLUIDNUM `M30_FLUID_NUMERICS_PASS` (19s), FLUIDEXT `VERIFY_FLUID_EXTENSIONS_PASS`
+(33s), DISTRIBUTED `M29_DISTRIBUTED_WORLD_PASS` (6s), MIXED
+`MIXED_WORLD_DETERMINISM_PASS` (2764s), GATEISO `PHYSX_GATE_ISOLATION_PASS`
+(1726s), BLACKLIST `PHYSX_INDEPENDENT_AUDIT_PASS` (2s). M0–M30 CORE: **PRESERVED**.
+
+Honesty note: the orchestrator log `D:\TEMP\chem-closure\closure_then_regress.log`
+ends with `CHAIN_ABORT: serial regression did not fully pass`. This is a known
+false negative — `SERIAL_REGRESSION_ALL_PASS` is written with `Write-Host` and is
+not captured by `*>>` redirection in Windows PowerShell 5.1. The underlying
+summary file and all eight gates genuinely passed; the abort is not a gate
+failure and is recorded here rather than relabelled.
+
+### 8.5 Hardware-verification obligations / blockers (EXTENDED, not waived)
+
+- Cross-GPU: only NVIDIA MX450 cc 7.5 (driver 617.14, nvcc 11.8, Kokkos 3.7.01,
+  `Kokkos_ARCH_TURING75=ON`, `-arch=sm_75`) was tested; other CUDA devices need
+  a gate run before any broader capability claim.
+- `SURFACE_KINETICS (0x20)` unclaimed on every backend; `ddX` unvalidated; the
+  TChem analytic-Jacobian FD self-check failed, so the TChem/generated JACOBIAN
+  bit stays clear (Lane D supplies the verified CANTERA_ORACLE Jacobian path).
+- `ReactorNet` is not picklable — checkpoints require explicit state capture.
+- `tsc` unavailable — only an ABI structural check was possible.
+- No distinct browser WASM-GPU chemistry route (`WASM_HOST` is `DETAILED_CPU`).
+- The CANTERA_ORACLE bridge is Node-only and lazily loaded; browser import is safe.
+- No JS physics fallback, no mandatory external server, no combustion-only limit.
+
+**M31 remains NOT STARTED. No commit and no push without authorization.**

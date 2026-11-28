@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PhysX-Web — WebGPU Detailed Chemistry Verification (lane C)</title>
+<style>
+  body{margin:0;background:#060a12;color:#cbd5e1;font:13px/1.5 ui-monospace,monospace}
+  h1{font:600 1rem system-ui;margin:0;padding:.8rem;border-bottom:1px solid #1e293b;color:#e2e8f0}
+  #out{position:absolute;inset:48px 12px 12px;overflow:auto;background:#020617ee;border:1px solid #334155;padding:10px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>OPERATION CHEM — WebGPU detailed chemistry (lane C)</h1>
+<div id="out">initializing…</div>
+<script>
+  // Any uncaught page error or unhandled rejection must fail the gate loudly,
+  // never leave the supervisor waiting for a marker that will not arrive.
+  (function () {
+    var FAIL = "PHYSX_WEBGPU_CHEMISTRY_FAIL";
+    function fatal(msg) {
+      var out = document.getElementById("out");
+      if (out && out.textContent.indexOf(FAIL) < 0) out.textContent += "\n" + FAIL + "\nFatal: " + msg;
+    }
+    window.addEventListener("error", function (e) { fatal((e && e.message) || String(e)); });
+    window.addEventListener("unhandledrejection", function (e) {
+      fatal("unhandled rejection: " + ((e && e.reason && (e.reason.stack || e.reason.message)) || e));
+    });
+  })();
+</script>
+<script type="module" src="./main.js?lc_main=1"></script>
+</body>
+</html>

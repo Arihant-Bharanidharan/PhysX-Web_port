@@ -1,0 +1,19 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PhysX-Web OPERATION CHEM — reactive multiphysics closure</title>
+<style>
+body{margin:0;background:#060a12;color:#cbd5e1;font:13px/1.4 ui-monospace,monospace;overflow:hidden}
+#out{position:absolute;left:12px;right:12px;top:12px;bottom:12px;overflow:auto;background:#020617ee;border:1px solid #334155;padding:10px;white-space:pre-wrap}
+</style></head><body>
+<pre id="out">chemistry multiphysics: initializing…</pre>
+<script>
+var FAILMARK = 'PHYSX_CHEMISTRY_MULTIPHYSICS_FAIL';
+window.addEventListener('error', function (e) {
+  var o = document.getElementById('out');
+  if (o) o.textContent = FAILMARK + '\nPAGE ERROR: ' + (e.message || e) + '\n' + (e.filename || '') + ':' + (e.lineno || '');
+});
+window.addEventListener('unhandledrejection', function (e) {
+  var o = document.getElementById('out');
+  if (o) o.textContent = FAILMARK + '\nREJECTION: ' + ((e.reason && (e.reason.stack || e.reason.message)) || e.reason);
+});
+</script>
+<script type="module" src="./main.js?chemulti=1"></script></body></html>

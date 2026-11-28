@@ -9,9 +9,11 @@
 // This module is a thin facade + capability registry.  It does NOT implement a
 // second scientific library: the concrete gas-phase backend is the validated
 // M30 generated-mechanism engine in m30_chemistry.js, registered below for
-// BROWSER_GPU and WASM_HOST.  Capabilities are advertised only when implemented
-// and independently verified (Cantera oracle), and JACOBIAN is never advertised
-// on any backend — see the bit comment in the contract.
+// BROWSER_GPU and WASM_HOST.  The CANTERA_ORACLE (4) backend delegates to the
+// independently verified advanced Cantera facade in pxw_chemistry_advanced.js.
+// Capabilities are advertised only when implemented AND independently verified:
+// JACOBIAN is withheld on the TChem/generated backends but IS advertised on
+// CANTERA_ORACLE — see the bit comment in the contract.
 
 import * as contract from "./pxw_chemistry_contract.js";
 import {
@@ -21,6 +23,7 @@ import {
   M30_CHEMISTRY_PROFILES,
   M30_CHEMISTRY_FORMAT,
 } from "./m30_chemistry.js";
+import { pxwChemAdvancedCreate } from "./pxw_chemistry_advanced.js";
 
 export * from "./pxw_chemistry_contract.js";
 export {
@@ -30,6 +33,13 @@ export {
   M30_CHEMISTRY_PROFILES,
   M30_CHEMISTRY_FORMAT,
 };
+export {
+  pxwChemAdvancedCreate,
+  pxwChemAdvancedCaps,
+  pxwChemAdvancedStatus,
+  CANTERA_ORACLE_BACKEND,
+  LANE_D_VERIFIED_CAPS,
+} from "./pxw_chemistry_advanced.js";
 
 const {
   PXW_CHEM_CAPS,
@@ -137,6 +147,17 @@ pxwChemRegisterBackend(PXW_CHEM_BACKEND.WASM_HOST, m30GasFactory, {
   mechanism: "GRI-Mech 3.0",
 });
 
+// The CANTERA_ORACLE backend is the independently verified advanced Cantera
+// facade. Its factory returns a Promise<PxwChemAdvancedClient> (the oracle bridge
+// is started lazily), unlike the synchronous M30 gas handle above — callers must
+// await pxwChemCreate(CANTERA_ORACLE, ...). Importing this module in a browser is
+// safe: the Node child-process bridge is only loaded on first client creation.
+pxwChemRegisterBackend(PXW_CHEM_BACKEND.CANTERA_ORACLE,
+  (target, options) => pxwChemAdvancedCreate(options), {
+    name: "cantera-3.2.0-oracle/advanced",
+    mechanism: "GRI-Mech 3.0",
+  });
+
 // Human-readable status for the capability registry (used by gate diagnostics).
 export function pxwChemStatus() {
   const lines = Object.entries(PXW_CHEM_BACKEND).map(([name, id]) => {
@@ -144,5 +165,8 @@ export function pxwChemStatus() {
     const registered = registry.has(id) ? "registered" : "not-registered";
     return `${name}=0x${caps.toString(16).padStart(4, "0")}:${registered}`;
   });
-  return `physx-web-chemistry: ${lines.join(" ")} (JACOBIAN 0x10 not advertised)`;
+  return (
+    `physx-web-chemistry: ${lines.join(" ")} ` +
+    `(JACOBIAN 0x10 withheld on TChem/generated; verified on CANTERA_ORACLE)`
+  );
 }

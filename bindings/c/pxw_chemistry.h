@@ -16,6 +16,8 @@
  *   NATIVE_GPU  - TChem/Tines Kokkos device execution (only if toolchain built).
  *   BROWSER_GPU - WGSL translation of the same generated mechanism (WebGPU).
  *   WASM_HOST   - the same generated mechanism evaluated on the WASM host.
+ *   CANTERA_ORACLE - real Cantera 3.2.0; independently verified Jacobians,
+ *                    sensitivities and reactors (mask 0x1fdf).
  *
  * No separate chemistry application, required native browser server or
  * JavaScript physics fallback is introduced by this API.
@@ -37,11 +39,13 @@ typedef uint32_t PxwChemHandle;
 #define PXW_CHEM_CAP_THERMO                0x00000002u
 #define PXW_CHEM_CAP_NET_PRODUCTION        0x00000004u
 #define PXW_CHEM_CAP_RATE_OF_PROGRESS      0x00000008u
-/* JACOBIAN is present as a call but is NOT advertised by any backend: the
- * upstream matrix is not reproduced by an independent finite-difference oracle
- * (Y columns exact, P column zero by construction, T column convention-
- * sensitive and step-size independent).  Callers must not rely on it as a
- * verified gradient until a corrected check passes. */
+/* JACOBIAN is present as a TChem call but is NOT advertised by the four
+ * TChem/generated backends: the upstream matrix is not reproduced by an
+ * independent finite-difference oracle (Y columns exact, P column zero by
+ * construction, T column convention-sensitive and step-size independent).
+ * It IS verified on the CANTERA_ORACLE backend (4), whose Jacobian is
+ * reproduced by central finite differences in BOTH the T and concentration
+ * columns; callers must query the per-backend verified mask before use. */
 #define PXW_CHEM_CAP_JACOBIAN              0x00000010u
 #define PXW_CHEM_CAP_SURFACE_KINETICS      0x00000020u
 #define PXW_CHEM_CAP_CONST_VOLUME_REACTOR  0x00000040u
@@ -53,10 +57,11 @@ typedef uint32_t PxwChemHandle;
 #define PXW_CHEM_CAP_ENERGY_EXCHANGE       0x00001000u
 
 /* Backend identifiers ---------------------------------------------------- */
-#define PXW_CHEM_BACKEND_NATIVE_CPU   0u
-#define PXW_CHEM_BACKEND_NATIVE_GPU   1u
-#define PXW_CHEM_BACKEND_BROWSER_GPU  2u
-#define PXW_CHEM_BACKEND_WASM_HOST    3u
+#define PXW_CHEM_BACKEND_NATIVE_CPU    0u
+#define PXW_CHEM_BACKEND_NATIVE_GPU    1u
+#define PXW_CHEM_BACKEND_BROWSER_GPU   2u
+#define PXW_CHEM_BACKEND_WASM_HOST     3u
+#define PXW_CHEM_BACKEND_CANTERA_ORACLE 4u
 
 /* Return codes ----------------------------------------------------------- */
 #define PXW_CHEM_OK                 0
@@ -82,6 +87,10 @@ int          pxwChemInitialize(int argc, char **argv);
 void         pxwChemFinalize(void);
 const char * pxwChemVersion(void);        /* "tchem-<ver>/tines-<ver>" */
 uint32_t     pxwChemNativeCapabilities(void); /* static native CPU bitmask */
+/* Verified capability mask for ANY canonical backend id (including
+ * PXW_CHEM_BACKEND_CANTERA_ORACLE). This mirrors the JS contract's
+ * PXW_CHEM_VERIFIED_CAPS exactly; unknown ids return 0. */
+uint32_t     pxwChemVerifiedCapabilitiesForBackend(uint32_t backend);
 
 /* Mechanism lifecycle. chemFile is a Chemkin-style gas mechanism; thermFile
  * may be NULL when the thermodynamic data is inline in chemFile. */

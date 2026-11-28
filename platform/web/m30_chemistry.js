@@ -688,6 +688,11 @@ export function m30CreateChemistryBackend(device, fluid, options = {}) {
   }
 
   async function readState() {
+    // OPERATION CHEM / lane C patch: a destroyed backend has already released
+    // every GPU buffer (see destroy() below), so reading state would otherwise
+    // issue a copy from destroyed buffers instead of failing fast. Keep the
+    // same explicit lifecycle contract as advance().
+    if (destroyed) throw chemFail("lifecycle", "backend destroyed");
     if (!initialized || !M) throw chemFail("lifecycle", "backend not active");
     const staging = device.createBuffer({ label: "m30-chem-read", size: stateBuf.size,
       usage: usage.COPY_DST | usage.MAP_READ });

@@ -62,6 +62,25 @@ constexpr uint32_t kNativeCaps =
   PXW_CHEM_CAP_BATCH |
   PXW_CHEM_CAP_ENERGY_EXCHANGE; // 0x180f — no JACOBIAN
 
+// The CANTERA_ORACLE backend is the independently finite-difference-verified
+// real Cantera 3.2.0 engine (advanced facade + tools/chemistry/chem_advanced.py).
+// It adds JACOBIAN, the reactor kinds, PFR/CSTR and SENSITIVITY to the baseline
+// but still withholds SURFACE_KINETICS (0x20). These values MUST stay bit-for-bit
+// identical to PXW_CHEM_VERIFIED_CAPS in pxw_chemistry_contract.js.
+constexpr uint32_t kOracleCaps =
+  PXW_CHEM_CAP_GAS_MECHANISM |
+  PXW_CHEM_CAP_THERMO |
+  PXW_CHEM_CAP_NET_PRODUCTION |
+  PXW_CHEM_CAP_RATE_OF_PROGRESS |
+  PXW_CHEM_CAP_JACOBIAN |
+  PXW_CHEM_CAP_CONST_VOLUME_REACTOR |
+  PXW_CHEM_CAP_CONST_PRESSURE_REACTOR |
+  PXW_CHEM_CAP_CSTR |
+  PXW_CHEM_CAP_PFR |
+  PXW_CHEM_CAP_SENSITIVITY |
+  PXW_CHEM_CAP_BATCH |
+  PXW_CHEM_CAP_ENERGY_EXCHANGE; // 0x1fdf — no SURFACE_KINETICS
+
 struct Model {
   TChem::KineticModelData kmd;
   kmcd_type kmcd;
@@ -156,6 +175,21 @@ void pxwChemFinalize(void) {
 const char *pxwChemVersion(void) { return "tchem-2.2.1/tines-1.0/native-cpu"; }
 
 uint32_t pxwChemNativeCapabilities(void) { return kNativeCaps; }
+
+uint32_t pxwChemVerifiedCapabilitiesForBackend(uint32_t backend) {
+  switch (backend) {
+    case PXW_CHEM_BACKEND_NATIVE_CPU:
+    case PXW_CHEM_BACKEND_BROWSER_GPU:
+    case PXW_CHEM_BACKEND_WASM_HOST:
+      return kNativeCaps;                 // 0x180f
+    case PXW_CHEM_BACKEND_NATIVE_GPU:
+      return 0u;                          // never verified
+    case PXW_CHEM_BACKEND_CANTERA_ORACLE:
+      return kOracleCaps;                 // 0x1fdf
+    default:
+      return 0u;                          // unknown backend -> no caps
+  }
+}
 
 int pxwChemCreate(const char *chemFile, const char *thermFile, PxwChemHandle *out) {
   if (!chemFile || !out) return fail(PXW_CHEM_ERR_ARG, "chemFile/out required");

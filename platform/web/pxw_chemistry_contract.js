@@ -7,8 +7,9 @@
 // Keep the numeric values bit-for-bit identical to the C header.
 //
 // A capability is advertised only when it is implemented AND independently
-// verified for that backend.  JACOBIAN is deliberately absent from every
-// verified mask (see the bit comment in the C header).
+// verified for that backend.  JACOBIAN is withheld from the TChem/generated
+// backends (see the bit comment in the C header) but IS advertised for the
+// independently finite-difference-verified CANTERA_ORACLE backend.
 
 /** Capability bits — identical to PXW_CHEM_CAP_* in pxw_chemistry.h. */
 export const PXW_CHEM_CAPS = Object.freeze({
@@ -16,7 +17,7 @@ export const PXW_CHEM_CAPS = Object.freeze({
   THERMO: 0x00000002,
   NET_PRODUCTION: 0x00000004,
   RATE_OF_PROGRESS: 0x00000008,
-  JACOBIAN: 0x00000010, // defined upstream but NOT advertised by any verified backend
+  JACOBIAN: 0x00000010, // withheld on TChem/generated; verified on CANTERA_ORACLE
   SURFACE_KINETICS: 0x00000020,
   CONST_VOLUME_REACTOR: 0x00000040,
   CONST_PRESSURE_REACTOR: 0x00000080,
@@ -29,28 +30,37 @@ export const PXW_CHEM_CAPS = Object.freeze({
 
 /** Backend identifiers — identical to PXW_CHEM_BACKEND_* in pxw_chemistry.h. */
 export const PXW_CHEM_BACKEND = Object.freeze({
-  NATIVE_CPU: 0,   // TChem/Tines Kokkos host execution
-  NATIVE_GPU: 1,   // TChem/Tines Kokkos device execution (toolchain blocked)
-  BROWSER_GPU: 2,  // WGSL translation of the generated mechanism (WebGPU)
-  WASM_HOST: 3,    // the same generated mechanism evaluated on the WASM host
+  NATIVE_CPU: 0,     // TChem/Tines Kokkos host execution
+  NATIVE_GPU: 1,     // TChem/Tines Kokkos device execution (toolchain blocked)
+  BROWSER_GPU: 2,    // WGSL translation of the generated mechanism (WebGPU)
+  WASM_HOST: 3,      // the same generated mechanism evaluated on the WASM host
+  CANTERA_ORACLE: 4, // real Cantera 3.2.0 oracle (advanced thermo/kinetics/reactors)
 });
 
 /**
- * Verified gas-phase capability mask per backend:
- *   GAS_MECHANISM | THERMO | NET_PRODUCTION | RATE_OF_PROGRESS | BATCH |
- *   ENERGY_EXCHANGE = 0x180f.
+ * Verified capability mask per backend.
  *
- * NATIVE_GPU is 0: the CUDA attempt (nvcc 11.8 vs libstdc++ 12) never produced
- * a PASS, so no native-GPU capability is claimed.  WASM_HOST is the documented
- * DETAILED_CPU compatibility path (same generated algorithm on the host), not
- * a distinct WASM-GPU solver.  Neither backend advertises JACOBIAN, surface
- * kinetics, reactors, PFR/CSTR or sensitivity.
+ * The four gas-phase backends (NATIVE_CPU, BROWSER_GPU, WASM_HOST) advertise
+ * the baseline 0x180f = GAS_MECHANISM | THERMO | NET_PRODUCTION |
+ * RATE_OF_PROGRESS | BATCH | ENERGY_EXCHANGE.  NATIVE_GPU is 0: the CUDA
+ * attempt (nvcc 11.8 vs libstdc++ 12) never produced a PASS, so no native-GPU
+ * capability is claimed.  WASM_HOST is the documented DETAILED_CPU
+ * compatibility path (same generated algorithm on the host), not a distinct
+ * WASM-GPU solver.  None of those four advertises JACOBIAN, surface kinetics,
+ * reactors, PFR/CSTR or sensitivity.
+ *
+ * CANTERA_ORACLE (4) is the independently finite-difference-verified real
+ * Cantera 3.2.0 backend.  Its mask 0x1fdf adds JACOBIAN, the four reactor
+ * kinds, PFR/CSTR and SENSITIVITY to the baseline; SURFACE_KINETICS (0x20)
+ * remains unclaimed.  Evidence: the executed Lane D gates recorded in
+ * tools/chemistry/chem_advanced.py (D:\TEMP\chem-advanced\gate_evidence.json).
  */
 export const PXW_CHEM_VERIFIED_CAPS = Object.freeze({
   [PXW_CHEM_BACKEND.NATIVE_CPU]: 0x180f,
   [PXW_CHEM_BACKEND.NATIVE_GPU]: 0x0000,
   [PXW_CHEM_BACKEND.BROWSER_GPU]: 0x180f,
   [PXW_CHEM_BACKEND.WASM_HOST]: 0x180f,
+  [PXW_CHEM_BACKEND.CANTERA_ORACLE]: 0x1fdf,
 });
 
 /** State layout: [rho, P, T, Y[0..nSpecies-1]] with real_type = double. */
