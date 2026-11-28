@@ -65,14 +65,15 @@ contract define the subsystem:
 
 The validated M30 generated-mechanism engine is registered as the gas-phase
 implementation for both `BROWSER_GPU` and `WASM_HOST`; `NATIVE_CPU` is the
-TChem/Tines host implementation, `NATIVE_GPU` is registered with zero caps until
-a toolchain produces a real PASS. Combustion/M30 is a consumer of this API, not
-its owner. The four backend distinctions `NATIVE_CPU`, `NATIVE_GPU`,
-`BROWSER_GPU`, `WASM_HOST` are preserved end to end.
+TChem/Tines host implementation, and `NATIVE_GPU` advertises the `0x080d`
+kinetic batch subset verified on a real CUDA device (§8.3). Combustion/M30 is a
+consumer of this API, not its owner. The four backend distinctions `NATIVE_CPU`,
+`NATIVE_GPU`, `BROWSER_GPU`, `WASM_HOST` are preserved end to end.
 
 Only verified gas-phase calls are advertised: `0x180f` =
 `GAS_MECHANISM | THERMO | NET_PRODUCTION | RATE_OF_PROGRESS | BATCH |
-ENERGY_EXCHANGE`. `pxwChemJacobian` remains bound but deliberately unadvertised
+ENERGY_EXCHANGE` on `NATIVE_CPU`/`BROWSER_GPU`/`WASM_HOST`, and `0x080d` =
+`GAS_MECHANISM | NET_PRODUCTION | RATE_OF_PROGRESS | BATCH` on `NATIVE_GPU`. `pxwChemJacobian` remains bound but deliberately unadvertised
 (`JACOBIAN 0x10` cleared, with the rationale recorded in both contract files).
 
 ### Root causes found and fixed (documented upstream divergence within the port)
@@ -265,7 +266,7 @@ full-dependency configure exit 0, and target build exit 0.
 | Unified chemistry API | **INTEGRATED (first-class subsystem)** | one contract mirrored by `pxw_chemistry.h` and `pxw_chemistry_contract.js`; single `pxwChemCreate` entry point; M30 is a consumer |
 | Native C ABI | **INTEGRATED + VERIFIED (gas phase)** | `pxwChemGetMolecularWeights`, host mass copy, corrected heat release, caps `0x180f`; native eval OK, exit 0 |
 | Browser route (single SDK/scene/scheduler) | **PASS** | chemistry added inside existing M30 fluid lab; no separate app |
-| Native GPU chemistry | **FUNCTIONAL PASS (real CUDA device; see §8)** | real `nvcc_wrapper`/Kokkos-CUDA TChem kernels on NVIDIA MX450 cc 7.5; `PHYSX_TCHEM_NATIVE_GPU_PASS`, exit 0, `OVERALL: PASS` vs Cantera oracle + CPU TChem. Public contract mask deliberately stays `0x0000` (factory path unverified on CUDA build) — not an over-claim |
+| Native GPU chemistry | **FUNCTIONAL PASS (real CUDA device; see §8)** | real `nvcc_wrapper`/Kokkos-CUDA TChem kernels on NVIDIA MX450 cc 7.5; `PHYSX_TCHEM_NATIVE_GPU_PASS`, exit 0, `OVERALL: PASS` vs Cantera oracle + CPU TChem. public `NATIVE_GPU` mask promoted to `0x080d` only after the production binding was exercised through the public C API on a real CUDA device (§8.3) — gas-phase kinetic subset only, no THERMO/ENERGY_EXCHANGE/JACOBIAN/reactor/sensitivity/SURFACE_KINETICS over-claim |
 | Browser WASM chemistry | **WASM-host compatibility path only (`DETAILED_CPU`)** | `DETAILED_CPU` max relT `4.62e-4`; no distinct WASM-GPU chemistry route |
 | Browser WebGPU chemistry | **FUNCTIONAL PASS** | real `intel/gen-12lp`, 11/11, `PHYSX_M30_GPU_CHEMISTRY_PASS`, exit 0, `unified caps=0x180f` |
 | Mechanism support | **GRI-Mech 3.0, 53 species / 325 reactions, 0 unsupported** | generator + checker digest |
@@ -281,9 +282,10 @@ full-dependency configure exit 0, and target build exit 0.
 
 - Distinct browser WASM chemistry route — `DETAILED_CPU` is documented only as
   a WASM-host compatibility path, not a separate WASM-GPU solver.
-- Cross-GPU hardware verification of the native-CUDA gate — only the single
-  NVIDIA MX450 (cc 7.5, driver 617.14) was exercised; other CUDA devices remain
-  a M32 hardware-verification obligation (EXTENDED). No claim is made for them.
+- Cross-GPU hardware verification of the native-CUDA gates — only the single
+  NVIDIA MX450 (cc 7.5, driver 617.14) was exercised by the standalone kernel
+  gate and the production public-API gate; other CUDA devices remain a M32
+  hardware-verification obligation (EXTENDED). No claim is made for them.
 
 Resolved since the earlier classification (recorded, not silently reclassified):
 
@@ -415,18 +417,38 @@ for raw `const char*` (which parsed Chemkin `chem.inp` as YAML).
 | Backend | Verified mask | Notes |
 |---|---|---|
 | `NATIVE_CPU` (0) | `0x180f` | gas-phase baseline |
-| `NATIVE_GPU` (1) | `0x0000` | real device kernels PASS at the standalone gate, but the production `pxwChemCreate`/backend-selection factory has **not** been exercised on a CUDA-built binding; the public mask stays 0 to avoid over-claiming through an unverified path |
+| `NATIVE_GPU` (1) | `0x080d` | GAS_MECHANISM \| NET_PRODUCTION \| RATE_OF_PROGRESS \| BATCH only. Standalone device kernels PASS and the production binding was additionally exercised through the public `pxwChem*` C API on a real CUDA device: `PXW_CHEM_PUBLIC_API_CUDA_PASS`, `OVERALL: PASS` (§8.3). THERMO, ENERGY_EXCHANGE, JACOBIAN, reactors, sensitivity, SURFACE_KINETICS and the `0x2000` device-buffer ABI remain withheld |
 | `BROWSER_GPU` (2) | `0x180f` | gas-phase baseline |
 | `WASM_HOST` (3) | `0x180f` | documented `DETAILED_CPU` compatibility path |
 | `CANTERA_ORACLE` (4) | `0x1fdf` | baseline + JACOBIAN, four reactors, PFR/CSTR, SENSITIVITY; `0x20` SURFACE_KINETICS unclaimed |
 
 Adapter over-claim `0x1fff` is clamped to `0x1fdf`; `0x1fdf & 0x20 === 0` and
 `0x1fdf | 0x20 === 0x1fff`. `PXW_CHEM_CAP_NATIVE_GPU 0x00002000` remains a
-real-CUDA-only device-buffer claim with no CPU fallback. Supporting gates:
-`PXW_CHEM_API_PARITY_PASS` (411 checks) and `PXW_CHEM_BACKEND_SELECTION_PASS`
-(32 checks, including `CLAMPED from 0x1fff`), plus the C++ ABI structural compile
-(exit 0). Promoting the public `NATIVE_GPU` mask is deliberately deferred until
-the production factory is validated on the CUDA build and on more than one GPU.
+real-CUDA-only device-buffer claim with no CPU fallback and is **NOT
+IMPLEMENTED** (this binding marshals host SoA buffers only), so it is not
+advertised on any backend. Supporting gates: `PXW_CHEM_API_PARITY_PASS`
+(412 checks) and `PXW_CHEM_BACKEND_SELECTION_PASS` (33 checks, including
+`CLAMPED from 0x1fff`), plus the C++ ABI structural compile (exit 0).
+
+Promotion of `NATIVE_GPU` from `0x0000` to `0x080d` was gated on
+`scripts/test-tchem-public-api-cuda.sh`, which is intentionally **not** a
+re-run of the upstream LANE A kernel driver: it compiles the **production**
+`bindings/c/pxw_chemistry.cpp` with `nvcc_wrapper`/`g++-11` against the
+CUDA-built Kokkos 3.7.01 / Tines / TChem stack, links a driver that consumes
+only the public `pxwChem*` C API, and runs it on a real NVIDIA MX450 (cc 7.5).
+The gate requires `KOKKOS_ENABLE_CUDA=1`, `EXEC_IS_KOKKOS_CUDA=1`,
+`BACKEND_IS_NATIVE_GPU=1`, `CAPS_MATCH_GPU_MASK=1`,
+`VERIFIED_CAPS_GPU=0x080d`, `CUDA_KERNEL_LAST_ERROR=0 err=no error`,
+`SHAPES ns=53 nr=325 stride=56 n=12` and `GPU_EVAL_OK` before emitting
+`PXW_CHEM_PUBLIC_API_CUDA_PASS`; it emits no `PHYSX_*` marker, has no CPU
+fallback, and never claims device thermo (thermal scalars are written as zeros).
+`gpu_compare.py` then compares only the kinetic keys (`omega`, `ropFwd`,
+`ropRev`) against the Cantera oracle and CPU TChem and reports `OVERALL: PASS`
+(`D:\TEMP\chem-closure\08_public_api_cuda_evidence.log`). No-silent-downgrade
+is preserved: an explicit GPU/profile request still fails rather than falling
+back when no device is available. Cross-GPU verification beyond MX450 remains
+an EXTENDED obligation (§8.5), so only the four gas-phase operations actually
+executed on device are advertised.
 
 ### 8.4 M0–M30 CORE preservation (final tree)
 
@@ -449,7 +471,8 @@ failure and is recorded here rather than relabelled.
 ### 8.5 Hardware-verification obligations / blockers (EXTENDED, not waived)
 
 - Cross-GPU: only NVIDIA MX450 cc 7.5 (driver 617.14, nvcc 11.8, Kokkos 3.7.01,
-  `Kokkos_ARCH_TURING75=ON`, `-arch=sm_75`) was tested; other CUDA devices need
+  `Kokkos_ARCH_TURING75=ON`, `-arch=sm_75`) was tested by both the standalone
+  device-kernel gate and the production public-API gate; other CUDA devices need
   a gate run before any broader capability claim.
 - `SURFACE_KINETICS (0x20)` unclaimed on every backend; `ddX` unvalidated; the
   TChem analytic-Jacobian FD self-check failed, so the TChem/generated JACOBIAN

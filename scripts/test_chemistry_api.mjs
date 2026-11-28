@@ -123,21 +123,35 @@ check(/interface PxwCpuAdvanceResult\s*\{[^}]*\breadonly T: number[^}]*\breadonl
 // ---------------------------------------------------------------------------
 const { NATIVE_CPU, NATIVE_GPU, BROWSER_GPU, WASM_HOST, CANTERA_ORACLE } = contract.PXW_CHEM_BACKEND;
 const GAS_CAPS = 0x180f;
+const GPU_CAPS = 0x080d;
 const ORACLE_CAPS = 0x1fdf;
 check(contract.PXW_CHEM_VERIFIED_CAPS[NATIVE_CPU] === GAS_CAPS &&
-      contract.PXW_CHEM_VERIFIED_CAPS[NATIVE_GPU] === 0 &&
+      contract.PXW_CHEM_VERIFIED_CAPS[NATIVE_GPU] === GPU_CAPS &&
       contract.PXW_CHEM_VERIFIED_CAPS[BROWSER_GPU] === GAS_CAPS &&
       contract.PXW_CHEM_VERIFIED_CAPS[WASM_HOST] === GAS_CAPS,
-  "verified masks: NATIVE_CPU/BROWSER_GPU/WASM_HOST=0x180f, NATIVE_GPU=0x0000");
+  "verified masks: NATIVE_CPU/BROWSER_GPU/WASM_HOST=0x180f, NATIVE_GPU=0x080d");
 check(contract.PXW_CHEM_VERIFIED_CAPS[CANTERA_ORACLE] === ORACLE_CAPS &&
       (ORACLE_CAPS & contract.PXW_CHEM_CAPS.SURFACE_KINETICS) === 0 &&
       (ORACLE_CAPS | contract.PXW_CHEM_CAPS.SURFACE_KINETICS) === 0x1fff,
   "CANTERA_ORACLE verified mask is exactly 0x1fdf (no SURFACE_KINETICS 0x20)");
 check((contract.PXW_CHEM_VERIFIED_CAPS[BROWSER_GPU] & contract.PXW_CHEM_CAPS.JACOBIAN) === 0 &&
       (contract.PXW_CHEM_VERIFIED_CAPS[WASM_HOST] & contract.PXW_CHEM_CAPS.JACOBIAN) === 0 &&
+      (contract.PXW_CHEM_VERIFIED_CAPS[NATIVE_GPU] & contract.PXW_CHEM_CAPS.JACOBIAN) === 0 &&
       (contract.PXW_CHEM_VERIFIED_CAPS[CANTERA_ORACLE] & contract.PXW_CHEM_CAPS.JACOBIAN) !== 0,
-  "JACOBIAN withheld on gas backends, verified on CANTERA_ORACLE");
-check(pxwChemHasCapability(NATIVE_GPU, contract.PXW_CHEM_CAPS.GAS_MECHANISM) === false &&
+  "JACOBIAN withheld on gas backends (incl. NATIVE_GPU), verified on CANTERA_ORACLE");
+check(GPU_CAPS === (contract.PXW_CHEM_CAPS.GAS_MECHANISM |
+                   contract.PXW_CHEM_CAPS.NET_PRODUCTION |
+                   contract.PXW_CHEM_CAPS.RATE_OF_PROGRESS |
+                   contract.PXW_CHEM_CAPS.BATCH) &&
+      (contract.PXW_CHEM_VERIFIED_CAPS[NATIVE_GPU] &
+       (contract.PXW_CHEM_CAPS.THERMO | contract.PXW_CHEM_CAPS.ENERGY_EXCHANGE |
+        contract.PXW_CHEM_CAPS.JACOBIAN | contract.PXW_CHEM_CAPS.SURFACE_KINETICS)) === 0,
+  "NATIVE_GPU advertises only the verified 0x080d kinetic batch subset");
+check(pxwChemHasCapability(NATIVE_GPU, contract.PXW_CHEM_CAPS.GAS_MECHANISM) === true &&
+      pxwChemHasCapability(NATIVE_GPU, contract.PXW_CHEM_CAPS.NET_PRODUCTION) === true &&
+      pxwChemHasCapability(NATIVE_GPU, contract.PXW_CHEM_CAPS.RATE_OF_PROGRESS) === true &&
+      pxwChemHasCapability(NATIVE_GPU, contract.PXW_CHEM_CAPS.BATCH) === true &&
+      pxwChemHasCapability(NATIVE_GPU, contract.PXW_CHEM_CAPS.THERMO) === false &&
       pxwChemHasCapability(WASM_HOST, contract.PXW_CHEM_CAPS.GAS_MECHANISM) === true,
   "capability query agrees with the verified masks");
 const list = pxwChemListBackends();
@@ -150,9 +164,9 @@ const caps = pxwChemGetCapabilities(WASM_HOST, { nSpecies: 53, nReactions: 325 }
 check(caps.backend === WASM_HOST && caps.caps === GAS_CAPS &&
       caps.nSpecies === 53 && caps.nReactions === 325 && caps.stateStride === 56,
   "static capability query returns C-ABI-equivalent struct");
-check(/NATIVE_GPU=0x0000/.test(pxwChemStatus()) &&
+check(/NATIVE_GPU=0x080d/.test(pxwChemStatus()) &&
       /JACOBIAN 0x10 withheld on TChem\/generated; verified on CANTERA_ORACLE/.test(pxwChemStatus()),
-  "diagnostic status reports NATIVE_GPU=0x0000 and withheld/verified JACOBIAN");
+  "diagnostic status reports NATIVE_GPU=0x080d and withheld/verified JACOBIAN");
 
 for (const [backend, cap, name] of [
   [WASM_HOST, contract.PXW_CHEM_CAPS.JACOBIAN, "JACOBIAN"],

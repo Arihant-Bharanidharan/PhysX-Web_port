@@ -206,8 +206,11 @@ export async function runChemistryGate(backend, { test, note }) {
     assert(cap.backendId === PXW_CHEM_BACKEND.BROWSER_GPU, `wrong backendId ${cap.backendId}`);
     assert(cap.caps === verified && cap.caps === 0x180f, `unexpected caps 0x${cap.caps.toString(16)}`);
     assert((cap.caps & PXW_CHEM_CAPS.JACOBIAN) === 0, "JACOBIAN must not be advertised (unverified)");
-    assert(PXW_CHEM_VERIFIED_CAPS[PXW_CHEM_BACKEND.NATIVE_GPU] === 0,
-      "NATIVE_GPU must advertise nothing (CUDA toolchain never produced a PASS)");
+    assert(PXW_CHEM_VERIFIED_CAPS[PXW_CHEM_BACKEND.NATIVE_GPU] === 0x080d &&
+      (PXW_CHEM_VERIFIED_CAPS[PXW_CHEM_BACKEND.NATIVE_GPU] &
+        (PXW_CHEM_CAPS.THERMO | PXW_CHEM_CAPS.ENERGY_EXCHANGE |
+         PXW_CHEM_CAPS.JACOBIAN | PXW_CHEM_CAPS.SURFACE_KINETICS)) === 0,
+      "NATIVE_GPU advertises only the verified 0x080d kinetic batch subset");
     let refused = false;
     try { pxwChemCreate(PXW_CHEM_BACKEND.BROWSER_GPU, { device, fluid }, { requiredCaps: PXW_CHEM_CAPS.SURFACE_KINETICS }); }
     catch { refused = true; }

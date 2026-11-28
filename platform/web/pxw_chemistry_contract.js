@@ -31,7 +31,7 @@ export const PXW_CHEM_CAPS = Object.freeze({
 /** Backend identifiers — identical to PXW_CHEM_BACKEND_* in pxw_chemistry.h. */
 export const PXW_CHEM_BACKEND = Object.freeze({
   NATIVE_CPU: 0,     // TChem/Tines Kokkos host execution
-  NATIVE_GPU: 1,     // TChem/Tines Kokkos device execution (toolchain blocked)
+  NATIVE_GPU: 1,     // TChem/Tines Kokkos device execution (CUDA build only)
   BROWSER_GPU: 2,    // WGSL translation of the generated mechanism (WebGPU)
   WASM_HOST: 3,      // the same generated mechanism evaluated on the WASM host
   CANTERA_ORACLE: 4, // real Cantera 3.2.0 oracle (advanced thermo/kinetics/reactors)
@@ -40,13 +40,21 @@ export const PXW_CHEM_BACKEND = Object.freeze({
 /**
  * Verified capability mask per backend.
  *
- * The four gas-phase backends (NATIVE_CPU, BROWSER_GPU, WASM_HOST) advertise
- * the baseline 0x180f = GAS_MECHANISM | THERMO | NET_PRODUCTION |
- * RATE_OF_PROGRESS | BATCH | ENERGY_EXCHANGE.  NATIVE_GPU is 0: the CUDA
- * attempt (nvcc 11.8 vs libstdc++ 12) never produced a PASS, so no native-GPU
- * capability is claimed.  WASM_HOST is the documented DETAILED_CPU
- * compatibility path (same generated algorithm on the host), not a distinct
- * WASM-GPU solver.  None of those four advertises JACOBIAN, surface kinetics,
+ * NATIVE_CPU, BROWSER_GPU and WASM_HOST advertise the baseline 0x180f =
+ * GAS_MECHANISM | THERMO | NET_PRODUCTION | RATE_OF_PROGRESS | BATCH |
+ * ENERGY_EXCHANGE.  WASM_HOST is the documented DETAILED_CPU compatibility
+ * path (same generated algorithm on the host), not a distinct WASM-GPU solver.
+ *
+ * NATIVE_GPU (1) advertises 0x080d = GAS_MECHANISM | NET_PRODUCTION |
+ * RATE_OF_PROGRESS | BATCH: only the kinetic batch operations that were
+ * genuinely executed on a real NVIDIA GPU (MX450, cc 7.5) through the CUDA
+ * production binding and independently compared against the Cantera oracle and
+ * CPU TChem.  THERMO and ENERGY_EXCHANGE were not computed on device (thermal
+ * scalars are written as zeros), and JACOBIAN, reactors, sensitivity and
+ * surface kinetics remain unclaimed.  This is evidence for one GPU only;
+ * cross-GPU verification is still an open limitation.
+ *
+ * None of the four gas-phase backends advertises JACOBIAN, surface kinetics,
  * reactors, PFR/CSTR or sensitivity.
  *
  * CANTERA_ORACLE (4) is the independently finite-difference-verified real
@@ -57,7 +65,7 @@ export const PXW_CHEM_BACKEND = Object.freeze({
  */
 export const PXW_CHEM_VERIFIED_CAPS = Object.freeze({
   [PXW_CHEM_BACKEND.NATIVE_CPU]: 0x180f,
-  [PXW_CHEM_BACKEND.NATIVE_GPU]: 0x0000,
+  [PXW_CHEM_BACKEND.NATIVE_GPU]: 0x080d,
   [PXW_CHEM_BACKEND.BROWSER_GPU]: 0x180f,
   [PXW_CHEM_BACKEND.WASM_HOST]: 0x180f,
   [PXW_CHEM_BACKEND.CANTERA_ORACLE]: 0x1fdf,

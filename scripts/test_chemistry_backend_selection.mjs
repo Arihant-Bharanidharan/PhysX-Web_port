@@ -19,6 +19,7 @@ import {
 
 const { PXW_CHEM_BACKEND, PXW_CHEM_CAPS } = contract;
 const GAS_CAPS = contract.PXW_CHEM_VERIFIED_CAPS[PXW_CHEM_BACKEND.NATIVE_CPU]; // 0x180f
+const GPU_CAPS = contract.PXW_CHEM_VERIFIED_CAPS[PXW_CHEM_BACKEND.NATIVE_GPU]; // 0x080d
 const ORACLE_CAPS = contract.PXW_CHEM_VERIFIED_CAPS[PXW_CHEM_BACKEND.CANTERA_ORACLE]; // 0x1fdf
 const GRI = { name: "GRI-Mech 3.0", digest: "0123bcaa6f1a8e2fe4769797a807e1164411a73c6396cfa295375b736179d8f7" };
 
@@ -43,16 +44,17 @@ async function expectThrows(code, fn, label) {
 console.log("== backend selection functional test ==");
 pxwChemForgetAdaptersForTest();
 
-// Register adapters that reflect CURRENT verified reality only. NATIVE_GPU has
-// zero verified caps and reports an unavailable device; no capability is faked.
+// Register adapters that reflect CURRENT verified reality only. NATIVE_GPU
+// advertises the 0x080d kinetic subset verified on a real CUDA device, but the
+// device is unavailable in this environment; no capability is faked.
 pxwChemRegisterAdapter(PXW_CHEM_PROFILE.TCHEM_NATIVE_CPU, {
   backend: PXW_CHEM_BACKEND.NATIVE_CPU, library: "tchem", caps: GAS_CAPS,
   mechanisms: [GRI], maxCells: 4096,
 });
 pxwChemRegisterAdapter(PXW_CHEM_PROFILE.TCHEM_NATIVE_GPU, {
-  backend: PXW_CHEM_BACKEND.NATIVE_GPU, library: "tchem", caps: 0,
+  backend: PXW_CHEM_BACKEND.NATIVE_GPU, library: "tchem", caps: GPU_CAPS,
   mechanisms: [GRI], maxCells: 8192,
-  discover: () => ({ ok: false, reason: "native GPU not yet verified in this environment" }),
+  discover: () => ({ ok: false, reason: "no native GPU device in this environment" }),
 });
 pxwChemRegisterAdapter(PXW_CHEM_PROFILE.WEBGPU_CHEMISTRY, {
   backend: PXW_CHEM_BACKEND.BROWSER_GPU, library: "generated", caps: GAS_CAPS,
@@ -152,7 +154,10 @@ check(pxwChemSelectBackend({}, { caps: ORACLE_CAPS, mechanism: GRI }).backend ==
 // 8. Matrix is human-readable and does not claim unverified caps.
 const matrix = pxwChemBackendMatrix().join("\n");
 check(/tchem-native-gpu/.test(matrix), "matrix includes native GPU profile");
-check(/caps=0x0/.test(matrix), "matrix reports native GPU caps as zero");
+check(/tchem-native-gpu:.*caps=0x80d/.test(matrix),
+  "matrix reports the native GPU 0x080d verified kinetic subset");
+check(/tchem-native-gpu:.*caps=0x0\b/.test(matrix) === false,
+  "matrix no longer reports native GPU caps as zero");
 check(/cantera-oracle:.*caps=0x1fdf/.test(matrix), "matrix reports the oracle's exact 0x1fdf caps");
 check(/cantera-oracle:.*CLAMPED from 0x1fff/.test(matrix), "matrix reports the oracle SURFACE_KINETICS clamp (0x1fff -> 0x1fdf)");
 check(/caps=0x1fff/.test(matrix) === false, "matrix never advertises SURFACE_KINETICS (0x20) as effective caps");

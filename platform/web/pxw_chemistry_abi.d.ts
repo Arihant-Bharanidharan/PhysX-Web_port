@@ -43,7 +43,8 @@ export declare const PXW_CHEM_CAPS: Readonly<{
 export declare const PXW_CHEM_BACKEND: Readonly<{
   /** TChem/Tines Kokkos host execution. */
   NATIVE_CPU: 0;
-  /** TChem/Tines Kokkos device execution. Currently unverified (0 caps). */
+  /** TChem/Tines Kokkos device execution. Verified kinetic subset (0x080d)
+   * on a CUDA build; see PXW_CHEM_VERIFIED_CAPS. */
   NATIVE_GPU: 1;
   /** WGSL translation of the generated mechanism on WebGPU. */
   BROWSER_GPU: 2;
@@ -54,8 +55,12 @@ export declare const PXW_CHEM_BACKEND: Readonly<{
 }>;
 
 /** Verified mask per backend. 0x180f = GAS_MECHANISM | THERMO |
- * NET_PRODUCTION | RATE_OF_PROGRESS | BATCH | ENERGY_EXCHANGE (gas backends).
- * NATIVE_GPU is 0x0000: no native-GPU chemistry gate has passed yet.
+ * NET_PRODUCTION | RATE_OF_PROGRESS | BATCH | ENERGY_EXCHANGE (NATIVE_CPU,
+ * BROWSER_GPU, WASM_HOST). NATIVE_GPU is 0x080d = GAS_MECHANISM |
+ * NET_PRODUCTION | RATE_OF_PROGRESS | BATCH: only the kinetic operations
+ * actually executed on an NVIDIA GPU through the CUDA production binding and
+ * compared against the Cantera oracle; THERMO/ENERGY_EXCHANGE/JACOBIAN/
+ * reactors/sensitivity/surface kinetics are withheld.
  * CANTERA_ORACLE is 0x1fdf: baseline + JACOBIAN + reactors + PFR/CSTR +
  * SENSITIVITY; SURFACE_KINETICS (0x20) remains unclaimed. */
 export declare const PXW_CHEM_VERIFIED_CAPS: Readonly<Record<0 | 1 | 2 | 3 | 4, number>>;

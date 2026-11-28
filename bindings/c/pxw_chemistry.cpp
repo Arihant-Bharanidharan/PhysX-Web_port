@@ -62,6 +62,21 @@ constexpr uint32_t kNativeCaps =
   PXW_CHEM_CAP_BATCH |
   PXW_CHEM_CAP_ENERGY_EXCHANGE; // 0x180f — no JACOBIAN
 
+// Capabilities genuinely executed and independently verified on a real CUDA
+// device through the public C ABI (PHYSX_TCHEM_NATIVE_GPU_PASS and the narrow
+// PXW_CHEM_PUBLIC_API_CUDA_PASS gate: GRI 3.0, 53 species / 325 reactions,
+// NVIDIA MX450 cc 7.5, omega/ropFwd/ropRev compared against the Cantera oracle
+// and CPU TChem).  Only the kinetic batch operations that were actually run on
+// the device are advertised: the GPU driver writes thermal scalars as zeros,
+// so THERMO, ENERGY_EXCHANGE, JACOBIAN, reactors, sensitivity and surface
+// kinetics stay withheld.  These values MUST stay bit-for-bit identical to
+// PXW_CHEM_VERIFIED_CAPS[NATIVE_GPU] in pxw_chemistry_contract.js.
+constexpr uint32_t kGpuCaps =
+  PXW_CHEM_CAP_GAS_MECHANISM |
+  PXW_CHEM_CAP_NET_PRODUCTION |
+  PXW_CHEM_CAP_RATE_OF_PROGRESS |
+  PXW_CHEM_CAP_BATCH; // 0x080d — kinetic batch operations only
+
 // The CANTERA_ORACLE backend is the independently finite-difference-verified
 // real Cantera 3.2.0 engine (advanced facade + tools/chemistry/chem_advanced.py).
 // It adds JACOBIAN, the reactor kinds, PFR/CSTR and SENSITIVITY to the baseline
@@ -183,7 +198,7 @@ uint32_t pxwChemVerifiedCapabilitiesForBackend(uint32_t backend) {
     case PXW_CHEM_BACKEND_WASM_HOST:
       return kNativeCaps;                 // 0x180f
     case PXW_CHEM_BACKEND_NATIVE_GPU:
-      return 0u;                          // never verified
+      return kGpuCaps;                    // 0x080d — verified kinetic batch ops
     case PXW_CHEM_BACKEND_CANTERA_ORACLE:
       return kOracleCaps;                 // 0x1fdf
     default:
@@ -250,8 +265,16 @@ int pxwChemDestroy(PxwChemHandle handle) {
 int pxwChemGetCapabilities(PxwChemHandle handle, PxwChemCapabilities *out) {
   if (!out) return fail(PXW_CHEM_ERR_ARG, "out required");
   return withModel(handle, [&](Model &m) -> int {
+#if defined(KOKKOS_ENABLE_CUDA)
+    // A CUDA-enabled Kokkos build executes every TChem::*::runDeviceBatch call
+    // through TChem::exec_space (Kokkos::Cuda), so report the verified device
+    // backend/mask.  No capability is claimed that was not executed on device.
+    out->backend = PXW_CHEM_BACKEND_NATIVE_GPU;
+    out->caps = kGpuCaps;
+#else
     out->backend = PXW_CHEM_BACKEND_NATIVE_CPU;
     out->caps = kNativeCaps;
+#endif
     out->nSpecies = static_cast<uint32_t>(m.nSpec);
     out->nReactions = static_cast<uint32_t>(m.nReac);
     out->stateStride = static_cast<uint32_t>(m.stride);

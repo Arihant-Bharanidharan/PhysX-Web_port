@@ -12,8 +12,17 @@
  * query pxwChemGetCapabilities()/pxwChemNativeCapabilities() before use.
  *
  * Backends remain distinct:
- *   NATIVE_CPU  - TChem/Tines (Kokkos Serial/OpenMP host) in the SDK process.
+ *   NATIVE_CPU  - TChem/Tines (Kokkos Serial/OpenMP host) in the SDK process;
+ *                 verified mask 0x180f.
  *   NATIVE_GPU  - TChem/Tines Kokkos device execution (only if toolchain built).
+ *                 On a CUDA build, pxwChemGetCapabilities() reports this
+ *                 backend with verified mask 0x080d: GAS_MECHANISM,
+ *                 NET_PRODUCTION, RATE_OF_PROGRESS and BATCH were executed on
+ *                 a real NVIDIA GPU and compared against the Cantera oracle.
+ *                 THERMO, ENERGY_EXCHANGE, JACOBIAN, reactors, sensitivity and
+ *                 surface kinetics are deliberately withheld (not verified on
+ *                 device). The proposed 0x2000 device-buffer-ABI bit is NOT
+ *                 IMPLEMENTED: this binding marshals host SoA buffers only.
  *   BROWSER_GPU - WGSL translation of the same generated mechanism (WebGPU).
  *   WASM_HOST   - the same generated mechanism evaluated on the WASM host.
  *   CANTERA_ORACLE - real Cantera 3.2.0; independently verified Jacobians,
