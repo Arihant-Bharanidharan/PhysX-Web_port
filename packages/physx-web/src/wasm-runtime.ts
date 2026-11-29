@@ -77,6 +77,8 @@ export class WasmSession implements PhysicsSession {
   private readonly checkpoints = new CheckpointTable();
   private readonly world: number;
   private disposed = false;
+  private scratchPointer = 0;
+  private scratchBytes = 0;
 
   private readonly createWorld: NativeFn;
   private readonly createBox: NativeFn;
@@ -131,6 +133,24 @@ export class WasmSession implements PhysicsSession {
 
   private free(pointer: number): void {
     if (typeof this.module._free === "function") this.module._free(pointer);
+  }
+
+  // One session-owned heap workspace avoids repeated JS/WASM allocator calls.
+  // Large snapshots remain temporary so a single spike does not pin memory.
+  private scratch(bytes: number): number {
+    if (bytes > 1024 * 1024) return this.malloc(bytes);
+    if (bytes > this.scratchBytes) {
+      const nextBytes = Math.max(64, Math.min(1024 * 1024, 2 ** Math.ceil(Math.log2(bytes))));
+      const nextPointer = this.malloc(nextBytes);
+      if (this.scratchPointer) this.free(this.scratchPointer);
+      this.scratchPointer = nextPointer;
+      this.scratchBytes = nextBytes;
+    }
+    return this.scratchPointer;
+  }
+
+  private releaseScratch(pointer: number): void {
+    if (pointer !== this.scratchPointer) this.free(pointer);
   }
 
   private heapF32(): Float32Array {
@@ -206,7 +226,7 @@ export class WasmSession implements PhysicsSession {
   async setVelocity(handle: BodyHandle, velocity: Vec3): Promise<void> {
     this.assertAlive();
     const body = this.handles.get(handle);
-    const pointer = this.malloc(12);
+    const pointer = this.scratch(12);
     try {
       const floats = this.heapF32();
       floats[pointer / 4 + 0] = velocity[0];
@@ -214,7 +234,7 @@ export class WasmSession implements PhysicsSession {
       floats[pointer / 4 + 2] = velocity[2];
       this.setBodyLinearVelocity(this.world, body, pointer, 1);
     } finally {
-      this.free(pointer);
+      this.releaseScratch(pointer);
     }
   }
 
@@ -239,7 +259,7 @@ export class WasmSession implements PhysicsSession {
     this.assertAlive();
     const capacity = this.handles.size;
     if (capacity === 0) return [];
-    const pointer = this.malloc(capacity * BODY_STRIDE_FLOATS * 4);
+    const pointer = this.scratch(capacity * BODY_STRIDE_FLOATS * 4);
     try {
       const count = this.getBodyStates(this.world, pointer, capacity);
       const floats = this.heapF32();
@@ -263,7 +283,7 @@ export class WasmSession implements PhysicsSession {
       }
       return out;
     } finally {
-      this.free(pointer);
+      this.releaseScratch(pointer);
     }
   }
 
@@ -273,9 +293,9 @@ export class WasmSession implements PhysicsSession {
     const lengthSq = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
     if (!(lengthSq > 1e-12)) return null;
     const distance = Math.sqrt(lengthSq);
-    const originPtr = this.malloc(12);
-    const directionPtr = this.malloc(12);
-    const hitPtr = this.malloc(HIT_WORDS * 4);
+    const originPtr = this.scratch(12 + 12 + HIT_WORDS * 4);
+    const directionPtr = originPtr + 12;
+    const hitPtr = directionPtr + 12;
     try {
       const floats = this.heapF32();
       const words = this.heapU32();
@@ -298,22 +318,20 @@ export class WasmSession implements PhysicsSession {
         distance: floats[base + 8] ?? 0,
       };
     } finally {
-      this.free(originPtr);
-      this.free(directionPtr);
-      this.free(hitPtr);
+      this.releaseScratch(originPtr);
     }
   }
 
   private snapshotBytes(): Uint8Array {
     const size = this.serializedWorldSize(this.world);
     if (size <= 0) throw new CapabilityError("wasm.serialize", "pxwGetSerializedWorldSize returned no bytes");
-    const pointer = this.malloc(size);
+    const pointer = this.scratch(size);
     try {
       const written = this.serializeWorld(this.world, pointer, size);
       if (written <= 0) throw new CapabilityError("wasm.serialize", "pxwSerializeWorld failed");
       return this.heapU8().slice(pointer, pointer + written);
     } finally {
-      this.free(pointer);
+      this.releaseScratch(pointer);
     }
   }
 
@@ -325,13 +343,13 @@ export class WasmSession implements PhysicsSession {
   async restoreCheckpoint(checkpoint: CheckpointHandle): Promise<void> {
     this.assertAlive();
     const bytes = this.checkpoints.get(checkpoint) as Uint8Array;
-    const pointer = this.malloc(bytes.byteLength);
+    const pointer = this.scratch(bytes.byteLength);
     try {
       this.heapU8().set(bytes, pointer);
       const result = this.deserializeWorld(this.world, pointer, bytes.byteLength);
       if (result < 0) throw new CapabilityError("wasm.restore", "pxwDeserializeWorld rejected the checkpoint");
     } finally {
-      this.free(pointer);
+      this.releaseScratch(pointer);
     }
   }
 
@@ -345,6 +363,12 @@ export class WasmSession implements PhysicsSession {
     this.disposed = true;
     this.checkpoints.clear();
     this.handles.clear();
-    this.destroyWorld(this.world);
+    try {
+      this.destroyWorld(this.world);
+    } finally {
+      if (this.scratchPointer) this.free(this.scratchPointer);
+      this.scratchPointer = 0;
+      this.scratchBytes = 0;
+    }
   }
 }
