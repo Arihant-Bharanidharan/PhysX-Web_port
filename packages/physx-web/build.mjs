@@ -82,6 +82,9 @@ const required = [
   // M31.3 reconstruction amendment: the optional browser WebGPU
   // denoise/upscale entry and its same-origin OIDN weights.
   "dist/reconstruction.js", "dist/reconstruction.d.ts",
+  // OPERATION PRISM ULTRA: optional PBR materials + hardware-aware graphics presets.
+  "dist/materials.js", "dist/materials.d.ts",
+  "dist/graphics-presets.js", "dist/graphics-presets.d.ts",
   "dist/vendor/reconstruction/NOTICE.md",
   "dist/vendor/reconstruction/tzas/rt_hdr_calb_cnrm_small.tza",
   "dist/vendor/reconstruction/tzas/rt_hdr_small.tza",

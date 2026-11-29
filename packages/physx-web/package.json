@@ -60,6 +60,14 @@
       "types": "./dist/reconstruction.d.ts",
       "default": "./dist/reconstruction.js"
     },
+    "./materials": {
+      "types": "./dist/materials.d.ts",
+      "default": "./dist/materials.js"
+    },
+    "./graphics-presets": {
+      "types": "./dist/graphics-presets.d.ts",
+      "default": "./dist/graphics-presets.js"
+    },
     "./bvh": {
       "types": "./dist/bvh.d.ts",
       "default": "./dist/bvh.js"

@@ -302,7 +302,7 @@ async function sweepGate(tag, startedAt) {
 const NEW_SRC = [
   "rendering.ts", "assets.ts", "lighting.ts", "animation.ts", "pathtracing.ts",
   "bvh.ts", "geometry.ts", "navigation.ts", "audio.ts", "project.ts",
-  "reconstruction.ts",
+  "reconstruction.ts", "materials.ts", "graphics-presets.ts",
 ].map((f) => `packages/physx-web/src/${f}`);
 
 function auditGate() {
@@ -453,6 +453,17 @@ const ALL_GATES = [
     [path.join(REPO, "scripts", "m31_reconstruction_driver.mjs")], REPO,
     [...NEW_SRC, "packages/physx-web/dist", "examples/m31-3-reconstruction-lab",
       "scripts/m31_reconstruction_driver.mjs", "scripts/m31_browser_gate.mjs",
+      "scripts/lib_gate_runner.mjs", "packages/physx-web/package.json"],
+    (r) => /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), true),
+  nodeGate("ultra-graphics-node", "PRISM ULTRA Node-only graphics gate",
+    [path.join(REPO, "scripts", "verify_ultra_graphics.mjs")], REPO,
+    [...NEW_SRC, "scripts/verify_ultra_graphics.mjs", "packages/physx-web/package.json"],
+    (r) => r.stdout.startsWith("PHYSX_ULTRA_GRAPHICS_PASS") &&
+      /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), false),
+  nodeGate("m31-4-ultra-showcase-driver", "M31.4 PRISM ULTRA real-browser showcase driver",
+    [path.join(REPO, "scripts", "m31_4_ultra_showcase_driver.mjs")], REPO,
+    [...NEW_SRC, "packages/physx-web/dist", "examples/m31-4-ultra-showcase",
+      "scripts/m31_4_ultra_showcase_driver.mjs", "scripts/m31_browser_gate.mjs",
       "scripts/lib_gate_runner.mjs", "packages/physx-web/package.json"],
     (r) => /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), true),
   {
