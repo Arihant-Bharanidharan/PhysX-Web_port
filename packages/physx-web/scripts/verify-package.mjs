@@ -37,7 +37,7 @@ check("manifest identity", () => {
   // M31.1 / M31.2 additive optional entry points (frozen M31 keys above unchanged).
   const optionalKeys = ["./rendering", "./assets", "./lighting", "./animation",
     "./pathtracing", "./bvh", "./geometry", "./navigation", "./audio", "./project",
-    "./reconstruction", "./materials", "./graphics-presets"];
+    "./reconstruction", "./materials", "./graphics-presets", "./sdk", "./api-inventory"];
   for (const key of optionalKeys) assert(key in pkg.exports, `missing optional export ${key}`);
   for (const dir of ["dist/", "docs/"]) assert(pkg.files.includes(dir), `files missing ${dir}`);
   return `name=${pkg.name} version=${pkg.version} exports=${Object.keys(pkg.exports).length}`;
@@ -142,6 +142,8 @@ const BROWSER_FILES = [
   "dist/project.js", "dist/reconstruction.js",
   // OPERATION PRISM ULTRA optional entries.
   "dist/materials.js", "dist/graphics-presets.js",
+  // OPERATION GENESIS unified facade + shared session + API inventory.
+  "dist/sdk.js", "dist/session.js", "dist/api-inventory.js",
 ];
 
 check("browser entries have no Node builtins or absolute paths", () => {
@@ -172,6 +174,7 @@ check("public entries have no private vendor static imports", () => {
     "dist/index.js", "dist/advanced.js", "dist/editor.js",
     "dist/capabilities.js", "dist/discovery.js", "dist/webgpu-session.js",
     "dist/wasm-runtime.js", "dist/native-session.js",
+    "dist/sdk.js", "dist/session.js", "dist/api-inventory.js",
   ];
   const staticImport = /\b(?:import|export)\b[^\n]*?\bfrom\s*["']\.\/vendor\//;
   for (const file of files) {

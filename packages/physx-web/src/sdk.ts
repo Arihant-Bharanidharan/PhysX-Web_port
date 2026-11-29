@@ -1,0 +1,454 @@
+/** `physx-web/sdk` — OPERATION GENESIS unified development library.
+ *
+ * ONE engine, ONE import:
+ *
+ *   import { PhysX } from "physx-web";
+ *
+ * The facade is a pure routing layer. Every method delegates to an existing,
+ * independently gated production module; nothing here re-implements physics,
+ * rendering or denoising. Third-party modules stay lazy: importing `physx-web`
+ * never evaluates three.js, the path tracer, denoiser, CDP, or any native host.
+ *
+ * ACCESS TIERS
+ *  - `PhysX.simple.*`    beginner-friendly, opinionated defaults.
+ *  - `PhysX.<namespace>` advanced configuration, one namespace per subsystem.
+ *  - `PhysX.raw.*`       documented lazy access to the real upstream public
+ *                        APIs. Returns upstream objects owned by the caller's
+ *                        handle; NEVER accepts or returns an arbitrary native
+ *                        pointer into browser code.
+ *
+ * The M31 named exports remain available from the same module (see index.ts).
+ */
+
+import { discoverBackends, selectBackend } from "./discovery.js";
+import { getCapabilities } from "./capabilities.js";
+import { BackendUnavailableError, CapabilityError, StaleHandleError } from "./errors.js";
+import { createPhysics } from "./session.js";
+import { loadModule, VENDOR } from "./loader.js";
+
+import * as rendering from "./rendering.js";
+import * as graphicsPresets from "./graphics-presets.js";
+import * as materials from "./materials.js";
+import * as lighting from "./lighting.js";
+import * as pathtracing from "./pathtracing.js";
+import * as reconstruction from "./reconstruction.js";
+import * as geometry from "./geometry.js";
+import * as bvh from "./bvh.js";
+import * as navigation from "./navigation.js";
+import * as animation from "./animation.js";
+import * as audio from "./audio.js";
+import * as assets from "./assets.js";
+import * as editor from "./editor.js";
+import * as project from "./project.js";
+import * as chemistry from "./chemistry.js";
+
+import type { PhysicsOptions, PhysicsSession, Vec3 } from "./types.js";
+
+type AnyRecord = Record<string, any>;
+
+/** Lazy upstream module access. No module is evaluated until its loader is
+ *  called; every loader is the same cached `loadModule` used by the M31 gates. */
+const rawModules = Object.freeze({
+  backend: (): Promise<AnyRecord> => loadModule<AnyRecord>(VENDOR.webgpuBackend),
+  renderInterop: (): Promise<AnyRecord> => loadModule<AnyRecord>(VENDOR.renderInterop),
+  wasmGlue: (): Promise<AnyRecord> => loadModule<AnyRecord>(VENDOR.wasmGlue),
+  chemistry: (): Promise<AnyRecord> => loadModule<AnyRecord>(VENDOR.chemistry),
+  recorder: (): Promise<AnyRecord> => loadModule<AnyRecord>(VENDOR.recorder),
+  kernelEngine: (): Promise<AnyRecord> => loadModule<AnyRecord>(VENDOR.kernelEngine),
+  wgslStructural: (): Promise<AnyRecord> => loadModule<AnyRecord>(VENDOR.wgslStructural),
+  streamingWorld: (): Promise<AnyRecord> => loadModule<AnyRecord>(VENDOR.streamingWorld),
+  networkProvider: (): Promise<AnyRecord> => loadModule<AnyRecord>(VENDOR.networkProvider),
+  femPartition: (): Promise<AnyRecord> => loadModule<AnyRecord>(VENDOR.femPartition),
+  sparseFluid: (): Promise<AnyRecord> => loadModule<AnyRecord>(VENDOR.sparseFluid),
+  fluidEngine: (): Promise<AnyRecord> => loadModule<AnyRecord>(VENDOR.fluidEngine),
+  numericsReference: (): Promise<AnyRecord> => loadModule<AnyRecord>(VENDOR.numericsReference),
+  broadphaseReference: (): Promise<AnyRecord> => loadModule<AnyRecord>(VENDOR.broadphaseReference),
+  three: (): Promise<AnyRecord> => loadModule<AnyRecord>("three"),
+  threeWebGPU: (): Promise<AnyRecord> => loadModule<AnyRecord>("three/webgpu"),
+  threeTSL: (): Promise<AnyRecord> => loadModule<AnyRecord>("three/tsl"),
+  pathTracer: (): Promise<AnyRecord> => loadModule<AnyRecord>("three-gpu-pathtracer/webgpu"),
+  meshBVH: (): Promise<AnyRecord> => loadModule<AnyRecord>("three-mesh-bvh"),
+  xatlas: (): Promise<AnyRecord> => loadModule<AnyRecord>("xatlas-web"),
+  upscaler: (): Promise<AnyRecord> => loadModule<AnyRecord>("@pmndrs/upscaler"),
+  denoiser: (): Promise<AnyRecord> => loadModule<AnyRecord>("denoiser"),
+  manifold: (): Promise<AnyRecord> => loadModule<AnyRecord>("manifold-3d"),
+  meshoptimizer: (): Promise<AnyRecord> => loadModule<AnyRecord>("meshoptimizer"),
+  draco: (): Promise<AnyRecord> => loadModule<AnyRecord>("draco3d"),
+  ktxParse: (): Promise<AnyRecord> => loadModule<AnyRecord>("ktx-parse"),
+  recastCore: (): Promise<AnyRecord> => loadModule<AnyRecord>("@recast-navigation/core"),
+  recastGenerators: (): Promise<AnyRecord> => loadModule<AnyRecord>("@recast-navigation/generators"),
+  /** Web Audio is a browser global, not an installable module. Returning the
+   *  real constructors keeps RAW access honest and avoids an invented specifier. */
+  webAudio: async (): Promise<AnyRecord> => {
+    const scope = globalThis as AnyRecord;
+    return {
+      AudioContext: scope.AudioContext,
+      AudioListener: scope.AudioListener,
+      PannerNode: scope.PannerNode,
+      available: typeof scope.AudioContext === "function",
+    };
+  },
+});
+
+/** Call an upstream subsystem method through its lazy module, preserving the
+ *  caller's argument order and returning the upstream result unchanged. */
+async function callSubsystem(
+  module: () => Promise<AnyRecord>,
+  method: string,
+  ...args: unknown[]
+): Promise<any> {
+  const mod = await module();
+  const fn = mod?.[method];
+  if (typeof fn !== "function") {
+    throw new CapabilityError(method, `upstream module does not expose ${method}()`);
+  }
+  return fn.apply(mod, args);
+}
+
+/** Backend-scoped advanced scene creation on a single registered GPUDevice. */
+async function createAdvancedScene(options: AnyRecord = {}): Promise<any> {
+  const m27 = await rawModules.renderInterop();
+  const device = options.device != null
+    ? await m27.initializeWebGPUDevice({ device: options.device })
+    : await m27.initializeWebGPUDevice({});
+  const rest: AnyRecord = { ...options };
+  delete rest.device;
+  delete rest.backend;
+  return m27.createPhysicsScene({ device, ...rest });
+}
+
+async function requestWebGPUBackend(options: AnyRecord = {}): Promise<any> {
+  return callSubsystem(rawModules.backend, "requestWebGPUBackend", options);
+}
+
+async function createStreamingWorld(options: AnyRecord = {}): Promise<any> {
+  const backend = options.backend ?? (await requestWebGPUBackend(options));
+  const rest: AnyRecord = { ...options };
+  delete rest.device;
+  delete rest.backend;
+  return callSubsystem(rawModules.streamingWorld, "m29CreateStreamingWorld", backend, rest);
+}
+
+async function createSparseFluidWorld(options: AnyRecord = {}): Promise<any> {
+  const m27 = await rawModules.renderInterop();
+  const device = options.device != null
+    ? await m27.initializeWebGPUDevice({ device: options.device })
+    : await m27.initializeWebGPUDevice({});
+  const rest: AnyRecord = { ...options };
+  delete rest.device;
+  delete rest.backend;
+  return callSubsystem(rawModules.sparseFluid, "m30CreateSparseWorld", device, rest);
+}
+
+async function loadRecording(bytes: Uint8Array, options: AnyRecord = {}): Promise<any> {
+  const backend = options.backend ?? (await requestWebGPUBackend(options));
+  const rest: AnyRecord = { ...options };
+  delete rest.backend;
+  return callSubsystem(rawModules.recorder, "m26LoadRecording", backend, bytes, rest);
+}
+
+/** The complete engine. Frozen so consumer code cannot silently replace a
+ *  subsystem and invalidate the shared-device/ownership invariants. */
+export const PhysX = Object.freeze({
+  version: "0.31.0",
+
+  // ---------------------------------------------------------------- SIMPLE --
+  simple: Object.freeze({
+    /** One real backend session (auto → webgpu → wasm). */
+    createWorld: createPhysics,
+    addBox: (session: PhysicsSession, desc: AnyRecord) => session.addBox(desc as any),
+    addSphere: (session: PhysicsSession, desc: AnyRecord) => session.addSphere(desc as any),
+    addGround: (session: PhysicsSession, desc: AnyRecord = {}) => session.addGroundPlane(desc as any),
+    step: (session: PhysicsSession, dt?: number) => session.step(dt),
+    getBodies: (session: PhysicsSession) => session.getBodies(),
+    raycast: (session: PhysicsSession, from: Vec3, to: Vec3) => session.raycast(from, to),
+    dispose: (session: PhysicsSession) => session.dispose(),
+
+    /** Resolve the one shared device and create a Three.js WebGPURenderer. */
+    async render(canvas: HTMLCanvasElement, device?: unknown) {
+      const resolved = await rendering.resolveSharedDevice(device ? { device } : {});
+      return rendering.createThreeRenderer({ canvas, device: resolved.device });
+    },
+    /** Create one of the seven PBR presets through the real materials module. */
+    material: materials.createMaterial,
+    /** Configure a named upstream lighting preset on a RendererHandle. */
+    lighting: lighting.configureLighting,
+    /** Hardware-aware graphics preset helpers (applied settings, never a
+     *  physics/chemistry mutation). Pass a real GPUDevice to `detect`. */
+    graphics: Object.freeze({
+      presetNames: graphicsPresets.GRAPHICS_PRESET_NAMES,
+      unsupported: graphicsPresets.UNSUPPORTED_FEATURES,
+      detect: graphicsPresets.detectGraphicsHardware,
+      auto: graphicsPresets.autoGraphicsPreset,
+      resolve: graphicsPresets.resolveGraphicsPreset,
+    }),
+  }),
+
+  // ---------------------------------------------------------- PHYSICS CORE --
+  physics: Object.freeze({
+    create: createPhysics,
+    discoverBackends,
+    selectBackend,
+    getCapabilities,
+    requestBackend: requestWebGPUBackend,
+    createAdvancedScene,
+    errors: Object.freeze({ BackendUnavailableError, CapabilityError, StaleHandleError }),
+  }),
+
+  rigid: Object.freeze({
+    addBox: (session: PhysicsSession, desc: AnyRecord) => session.addBox(desc as any),
+    addSphere: (session: PhysicsSession, desc: AnyRecord) => session.addSphere(desc as any),
+    addCapsule: (session: PhysicsSession, desc: AnyRecord) => session.addCapsule(desc as any),
+    addGround: (session: PhysicsSession, desc: AnyRecord = {}) => session.addGroundPlane(desc as any),
+    remove: (session: PhysicsSession, handle: Parameters<PhysicsSession["removeBody"]>[0]) =>
+      session.removeBody(handle),
+    setVelocity: (session: PhysicsSession, handle: Parameters<PhysicsSession["setVelocity"]>[0], v: Vec3) =>
+      session.setVelocity(handle, v),
+    getBodies: (session: PhysicsSession) => session.getBodies(),
+    step: (session: PhysicsSession, dt?: number) => session.step(dt),
+  }),
+
+  collision: Object.freeze({
+    raycast: (session: PhysicsSession, from: Vec3, to: Vec3) => session.raycast(from, to),
+    broadphaseReference: (): Promise<AnyRecord> => rawModules.broadphaseReference(),
+  }),
+
+  joints: Object.freeze({
+    // Upstream joint construction lives in the real physics backend; no safe
+    // browser binding is exposed yet. RAW access is the documented route.
+    backend: (): Promise<AnyRecord> => rawModules.backend(),
+    status: Object.freeze({ classification: "MISSING BINDING" as const }),
+  }),
+
+  vehicles: Object.freeze({
+    backend: (): Promise<AnyRecord> => rawModules.backend(),
+    status: Object.freeze({ classification: "MISSING BINDING" as const }),
+  }),
+
+  characters: Object.freeze({
+    navigation: navigation.createNavigation,
+    status: Object.freeze({ classification: "AVAILABLE THROUGH RAW UPSTREAM API" as const }),
+  }),
+
+  particles: Object.freeze({
+    createSparseWorld: createSparseFluidWorld,
+    fluidEngine: (): Promise<AnyRecord> => rawModules.fluidEngine(),
+    backend: (): Promise<AnyRecord> => rawModules.backend(),
+  }),
+
+  deformables: Object.freeze({
+    femPartition: (): Promise<AnyRecord> => rawModules.femPartition(),
+    geometry: geometry.createGeometryEngine,
+  }),
+
+  destruction: Object.freeze({
+    // Blast is a native SDK; the browser port has no verified destruction gate.
+    status: Object.freeze({ classification: "BACKEND UNSUPPORTED" as const }),
+  }),
+
+  fluids: Object.freeze({
+    createSparseWorld: createSparseFluidWorld,
+    engine: (): Promise<AnyRecord> => rawModules.fluidEngine(),
+    numericsReference: (): Promise<AnyRecord> => rawModules.numericsReference(),
+  }),
+
+  chemistry: Object.freeze({
+    create: chemistry.createChemistry,
+    capabilitiesFor: chemistry.capabilitiesFor,
+    assertCapability: chemistry.assertCapability,
+    status: chemistry.chemistryStatus,
+    advanced: (): Promise<AnyRecord> => rawModules.chemistry(),
+  }),
+
+  // -------------------------------------------------------------- GRAPHICS --
+  graphics: Object.freeze({
+    resolveSharedDevice: rendering.resolveSharedDevice,
+    createRenderer: rendering.createThreeRenderer,
+    perspectiveCamera: rendering.createPerspectiveCamera,
+    orthographicCamera: rendering.createOrthographicCamera,
+    loadThreeRuntime: rendering.loadThreeRuntime,
+    getSharedDeviceGeneration: rendering.getSharedDeviceGeneration,
+    detectHardware: graphicsPresets.detectGraphicsHardware,
+    autoPreset: graphicsPresets.autoGraphicsPreset,
+    resolvePreset: graphicsPresets.resolveGraphicsPreset,
+    presetNames: graphicsPresets.GRAPHICS_PRESET_NAMES,
+    supportedPresetKeys: graphicsPresets.GRAPHICS_SETTING_KEYS,
+    unsupportedFeatures: graphicsPresets.UNSUPPORTED_FEATURES,
+  }),
+
+  materials: Object.freeze({
+    create: materials.createMaterial,
+    createPhysical: materials.createPhysicalMaterial,
+    createNode: materials.createNodeMaterial,
+    presets: materials.MATERIAL_PRESET_NAMES,
+    tsl: materials.getTslAccess,
+    telemetry: materials.getMaterialTelemetry,
+  }),
+
+  lighting: Object.freeze({
+    configure: lighting.configureLighting,
+    postProcessing: lighting.applyPostProcessing,
+    presets: lighting.LIGHTING_PRESET_NAMES,
+  }),
+
+  /** Post-processing, volumetrics and environmental effects. Each entry is a
+   *  real upstream-backed route; the honest status is published alongside it. */
+  effects: Object.freeze({
+    postProcessing: lighting.applyPostProcessing,
+    volumetricFog: Object.freeze({ classification: "NOT INTEGRATED" as const, loader: rawModules.threeTSL }),
+    atmosphericScattering: Object.freeze({ classification: "NOT INTEGRATED" as const, loader: rawModules.threeTSL }),
+    proceduralSky: Object.freeze({ classification: "AVAILABLE THROUGH RAW UPSTREAM API" as const, loader: rawModules.three }),
+    water: Object.freeze({
+      classification: "AVAILABLE THROUGH RAW UPSTREAM API" as const,
+      loader: rawModules.three,
+      materialPreset: "water",
+    }),
+    decals: Object.freeze({ classification: "NOT INTEGRATED" as const, loader: rawModules.three }),
+    vegetationInstancing: Object.freeze({
+      classification: "AVAILABLE THROUGH RAW UPSTREAM API" as const, loader: rawModules.three,
+    }),
+    particles: Object.freeze({ classification: "AVAILABLE THROUGH RAW UPSTREAM API" as const, loader: rawModules.backend }),
+    hardwareRayTracing: Object.freeze({ classification: "BACKEND UNSUPPORTED" as const }),
+  }),
+
+  pathtracing: Object.freeze({
+    create: pathtracing.createPathTracer,
+    status: pathtracing.getPathTracingStatus,
+    lastStatus: pathtracing.getLastCreatePathTracerStatus,
+    module: pathtracing.PATH_TRACING_MODULE,
+  }),
+
+  reconstruction: Object.freeze({
+    create: reconstruction.createReconstruction,
+    capabilities: reconstruction.getReconstructionCapabilities,
+    selectProvider: reconstruction.selectReconstructionProvider,
+    denoiserPass: reconstruction.DenoiserPass,
+    upscalerPass: reconstruction.UpscalerPass,
+    validateBuffers: reconstruction.validateBuffers,
+    estimateTextureBytes: reconstruction.estimateTextureBytes,
+    historyResetReason: reconstruction.historyResetReason,
+    qualityRenderScale: reconstruction.QUALITY_RENDER_SCALE,
+    nativeProviders: reconstruction.NATIVE_PROVIDERS,
+  }),
+
+  // ------------------------------------------------------------- ASSETS --
+  geometry: Object.freeze({
+    createEngine: geometry.createGeometryEngine,
+    buildVisualBVH: bvh.buildVisualBVH,
+    manifold: (): Promise<AnyRecord> => rawModules.manifold(),
+  }),
+
+  navigation: Object.freeze({
+    create: navigation.createNavigation,
+    recast: (): Promise<AnyRecord> => rawModules.recastCore(),
+    generators: (): Promise<AnyRecord> => rawModules.recastGenerators(),
+  }),
+
+  animation: Object.freeze({
+    createController: animation.createAnimationController,
+    sampleClipDescriptor: animation.sampleClipDescriptor,
+  }),
+
+  audio: Object.freeze({
+    createSpatial: audio.createSpatialAudio,
+    browserContext: (): Promise<AnyRecord> => rawModules.webAudio(),
+  }),
+
+  assets: Object.freeze({
+    createManager: assets.createAssetManager,
+    exportGLB: assets.exportGLB,
+    decoders: assets.ASSET_DECODER_PATHS,
+    meshoptimizer: (): Promise<AnyRecord> => rawModules.meshoptimizer(),
+    draco: (): Promise<AnyRecord> => rawModules.draco(),
+    ktxParse: (): Promise<AnyRecord> => rawModules.ktxParse(),
+  }),
+
+  streaming: Object.freeze({
+    createWorld: createStreamingWorld,
+    networkProvider: (): Promise<AnyRecord> => rawModules.networkProvider(),
+    loadRecording,
+  }),
+
+  timeline: Object.freeze({
+    createController: animation.createAnimationController,
+    sample: animation.sampleClipDescriptor,
+    checkpoint: (session: PhysicsSession) => session.createCheckpoint(),
+    restore: (session: PhysicsSession, handle: Parameters<PhysicsSession["restoreCheckpoint"]>[0]) =>
+      session.restoreCheckpoint(handle),
+  }),
+
+  editor: Object.freeze({
+    create: editor.createEditor,
+    composeEntity: editor.createEntityComposer,
+  }),
+
+  kernels: Object.freeze({
+    engine: (): Promise<AnyRecord> => rawModules.kernelEngine(),
+    wgslStructural: (): Promise<AnyRecord> => rawModules.wgslStructural(),
+  }),
+
+  project: Object.freeze({
+    createStore: project.createProjectStore,
+  }),
+
+  diagnostics: Object.freeze({
+    capabilities: getCapabilities,
+    materialTelemetry: materials.getMaterialTelemetry,
+    reconstructionCapabilities: reconstruction.getReconstructionCapabilities,
+    pathTracingStatus: pathtracing.getPathTracingStatus,
+    sharedDeviceGeneration: rendering.getSharedDeviceGeneration,
+    formats: (): Promise<AnyRecord> => rawModules.renderInterop(),
+  }),
+
+  native: Object.freeze({
+    // Documented RAW upstream access, always owned by a caller-created handle.
+    // No arbitrary native pointer is accepted anywhere in this namespace.
+    createSession: (options: PhysicsOptions) => createPhysics({ ...options, backend: "native" }),
+    renderInterop: Object.freeze({
+      initializeWebGPUDevice: (options: AnyRecord = {}) =>
+        callSubsystem(rawModules.renderInterop, "initializeWebGPUDevice", options),
+      createRenderInterop: (args: AnyRecord) =>
+        callSubsystem(rawModules.renderInterop, "createRenderInterop", args),
+      getDeviceOwnership: (device: unknown) =>
+        callSubsystem(rawModules.renderInterop, "getDeviceOwnership", device),
+      getDeviceBackend: (device: unknown) =>
+        callSubsystem(rawModules.renderInterop, "getDeviceBackend", device),
+    }),
+    modules: rawModules,
+  }),
+
+  // ------------------------------------------------------------ RAW TIER --
+  raw: Object.freeze({
+    modules: rawModules,
+    /** Call a named method on a lazy upstream module. Arguments are passed
+     *  through unchanged; the returned object is owned by the caller. */
+    call: callSubsystem,
+    /** Backend identity/ownership, never a raw pointer. */
+    backendIdentity: async (device: unknown) => {
+      const m27 = await rawModules.renderInterop();
+      return {
+        backend: await m27.getDeviceBackend(device),
+        ownership: await m27.getDeviceOwnership(device),
+      };
+    },
+  }),
+
+  /** Access-tier entry points. `advanced` and `simple` are aliases of the
+   *  namespaces above, not separate implementations. */
+  access: Object.freeze({
+    simple: {
+      createWorld: createPhysics,
+      render: (canvas: HTMLCanvasElement, device?: unknown) =>
+        rendering.createThreeRenderer({ canvas, device: device as any }),
+      material: materials.createMaterial,
+    },
+    advanced: {
+      physics: createPhysics,
+      graphics: rendering.createThreeRenderer,
+      geometry: geometry.createGeometryEngine,
+    },
+    raw: rawModules,
+  }),
+});
+
+export type PhysXSDK = typeof PhysX;

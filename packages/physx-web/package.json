@@ -88,6 +88,14 @@
       "types": "./dist/project.d.ts",
       "default": "./dist/project.js"
     },
+    "./sdk": {
+      "types": "./dist/sdk.d.ts",
+      "default": "./dist/sdk.js"
+    },
+    "./api-inventory": {
+      "types": "./dist/api-inventory.d.ts",
+      "default": "./dist/api-inventory.js"
+    },
     "./package.json": "./package.json"
   },
   "types": "./dist/index.d.ts",

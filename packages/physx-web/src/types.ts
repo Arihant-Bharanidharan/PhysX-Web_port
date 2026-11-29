@@ -151,6 +151,49 @@ export interface CapabilityInventory {
   readonly chemistryWithheldNativeGpu: readonly string[];
 }
 
+/** OPERATION GENESIS — the six honest classifications an exposed API may carry.
+ *  A status describes the API contract; it is NEVER inferred from a successful
+ *  import or constructor call. Functional verification is a separate field. */
+export type ApiStatus =
+  | "VERIFIED CALLABLE"
+  | "AVAILABLE THROUGH RAW UPSTREAM API"
+  | "EXPERIMENTAL"
+  | "MISSING BINDING"
+  | "BACKEND UNSUPPORTED"
+  | "NOT INTEGRATED";
+
+/** How an API is exposed on the unified `PhysX` facade. Kept separate from
+ *  verification: a method can be publicly exposed but unverified, or available
+ *  only through a RAW upstream loader. */
+export type ApiExposure = "PUBLIC FACADE" | "RAW LOADER" | "STATUS ONLY";
+
+/** Functional verification evidence, deliberately separate from `exposure`.
+ *  `marker` is an EXACT terminal gate marker only when `kind === "gate"`;
+ *  selftest-only evidence never masquerades as a gate marker. */
+export interface ApiVerification {
+  readonly kind: "gate" | "selftest" | "none";
+  readonly marker: string | null;
+  readonly evidence: string;
+}
+
+export interface ApiInventoryEntry {
+  readonly id: string;
+  /** Exact public path, e.g. `PhysX.physics.create`. */
+  readonly path: string;
+  readonly namespace: string;
+  readonly status: ApiStatus;
+  readonly exposure: ApiExposure;
+  readonly verification: ApiVerification;
+  readonly limitation: string;
+}
+
+export interface ApiInventory {
+  readonly format: string;
+  readonly version: string;
+  readonly statuses: readonly ApiStatus[];
+  readonly entries: readonly ApiInventoryEntry[];
+}
+
 /** Structural type for the advanced editor document (versioned serialization). */
 export interface EditorDocument {
   format: "physx-web-editor";

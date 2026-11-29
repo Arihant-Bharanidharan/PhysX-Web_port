@@ -26,9 +26,10 @@ only from `physx-web` and its declared export subpaths.
 
 ## Reference
 
-13. [Troubleshooting](troubleshooting.md) — diagnostics and error catalog.
-14. [Migration](migration.md) — from upstream PhysX and raw milestone imports.
-15. [Limitations](limitations.md) — extended, explicit boundaries.
+13. [Genesis unified SDK](genesis-sdk.md) — one facade, access tiers, machine-readable API inventory, honest statuses.
+14. [Troubleshooting](troubleshooting.md) — diagnostics and error catalog.
+15. [Migration](migration.md) — from upstream PhysX and raw milestone imports.
+16. [Limitations](limitations.md) — extended, explicit boundaries.
 
 ## Honesty note
 

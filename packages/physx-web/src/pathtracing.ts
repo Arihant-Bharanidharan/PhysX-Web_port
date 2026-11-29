@@ -12,6 +12,14 @@
  * accumulating into the canvas until `maxSamples` is reached; camera motion is
  * signalled with `updateCamera()` and accumulation is restarted with `reset()`.
  *
+ * Real upstream `WebGPUPathTracer` hooks wired here (all guarded, all optional):
+ * `getSampleCountsAsync()`, `setSceneAsync()` + `setBVHWorker()`,
+ * `updateEnvironment()`, `updateLights()`, `renderScale`, `pause`,
+ * `getRenderTime()`, `setSize()`. Each forwards to the installed upstream
+ * version and returns null/false when absent; none of them upgrades the status
+ * below. `three-gpu-pathtracer@0.0.28` is the version these names were checked
+ * against; a future version that removes one degrades gracefully.
+ *
  * HONESTY CONTRACT (frozen M31.1 contract §6, capsule invariant):
  *   - Import success is NOT capability success. An import probe can only say a
  *     module resolved; it can never qualify WebGPU path tracing. Consequently
@@ -55,6 +63,10 @@ export interface PathTracerTelemetry {
   reconstructionResets: number;
   denoiseRequests: number;
   upscaleRequests: number;
+  /** Real upstream sample-count readbacks (getSampleCountsAsync). */
+  sampleCountReads: number;
+  /** Real upstream render-time reads (getRenderTime). */
+  renderTimeReads: number;
 }
 
 export interface PathTracer {
@@ -77,6 +89,26 @@ export interface PathTracer {
   setUpscaler(upscaler: any): void;
   /** Current render target size and accumulated sample count, when available. */
   getRenderInfo(): { width: number; height: number; samples: number };
+  /** Real upstream GPU sample-count readback. Returns null when the installed
+   *  upstream version does not expose it; never fabricates convergence numbers. */
+  getSampleCountsAsync(): Promise<{ min: number; max: number; avg: number; samplesPerSecond: number } | null>;
+  /** Register a real upstream BVH worker constructor (e.g. GenerateMeshBVHWorker
+   *  from three-mesh-bvh). Required before setSceneAsync; caller owns the worker. */
+  setBVHWorker(workerConstructor: unknown): boolean;
+  /** Real upstream async scene/BVH setup. Requires a registered BVH worker;
+   *  upstream errors are propagated, never swallowed into a fake success. */
+  setSceneAsync(scene: unknown, camera: unknown): Promise<boolean>;
+  /** Re-read the upstream scene environment / lights after a scene change. */
+  updateEnvironment(): void;
+  updateLights(): void;
+  /** Upstream render scale (1 = native). Visual quality only; never physics. */
+  setRenderScale(scale: number): number;
+  /** Pause / resume upstream accumulation. */
+  setPaused(paused: boolean): boolean;
+  /** Milliseconds since the last upstream reset, or null when unavailable. */
+  getRenderTime(): number | null;
+  /** Resize the single shared path-trace target through upstream setSize(). */
+  setSize(width: number, height: number): void;
   /** Report a domain-level reconstruction history reset (camera cut, seek, edit). */
   noteReconstructionReset(reason: string): void;
   dispose(): void;
@@ -266,7 +298,7 @@ export async function createPathTracer(
   const telemetry: PathTracerTelemetry = {
     renderCalls: 0, qualityChanges: 0, resetCalls: 0, cameraUpdates: 0, disposeCalls: 0,
     denoiserAttachments: 0, upscalerAttachments: 0, reconstructionResets: 0,
-    denoiseRequests: 0, upscaleRequests: 0,
+    denoiseRequests: 0, upscaleRequests: 0, sampleCountReads: 0, renderTimeReads: 0,
   };
   /** Latest render size / accumulated sample count reported by the upstream tracer. */
   let renderInfo = { width: 0, height: 0, samples: 0 };
@@ -354,6 +386,74 @@ export async function createPathTracer(
     getRenderInfo(): { width: number; height: number; samples: number } {
       if (disposed) return { width: 0, height: 0, samples: 0 };
       return { ...readRenderInfo() };
+    },
+    async getSampleCountsAsync() {
+      if (disposed || typeof instance?.getSampleCountsAsync !== "function") return null;
+      try {
+        telemetry.sampleCountReads += 1;
+        const counts = await instance.getSampleCountsAsync();
+        const read = {
+          min: Number(counts?.min ?? 0), max: Number(counts?.max ?? 0),
+          avg: Number(counts?.avg ?? 0), samplesPerSecond: Number(counts?.samplesPerSecond ?? 0),
+        };
+        return Object.fromEntries(
+          Object.entries(read).map(([key, value]) => [key, Number.isFinite(value) ? value : 0]),
+        ) as typeof read;
+      } catch {
+        // The GPU readback failed; never fall back to an invented sample count.
+        return null;
+      }
+    },
+    setBVHWorker(workerConstructor: unknown): boolean {
+      if (disposed || typeof instance?.setBVHWorker !== "function") return false;
+      try { instance.setBVHWorker(workerConstructor); return true; } catch { return false; }
+    },
+    async setSceneAsync(scene: unknown, camera: unknown): Promise<boolean> {
+      if (disposed || typeof instance?.setSceneAsync !== "function") return false;
+      try { await instance.setSceneAsync(scene, camera); return true; } catch (error) {
+        // Propagate the real upstream failure (e.g. missing BVH worker) as a
+        // typed error rather than reporting a fabricated successful scene setup.
+        throw new OptionalModuleUnavailableError(
+          PATH_TRACING_MODULE, `setSceneAsync failed: ${describeError(error)}`,
+        );
+      }
+    },
+    updateEnvironment(): void {
+      if (disposed || typeof instance?.updateEnvironment !== "function") return;
+      try { instance.updateEnvironment(); } catch { /* best effort */ }
+    },
+    updateLights(): void {
+      if (disposed || typeof instance?.updateLights !== "function") return;
+      try { instance.updateLights(); } catch { /* best effort */ }
+    },
+    setRenderScale(scale: number): number {
+      if (disposed || !Number.isFinite(scale) || scale <= 0) return 1;
+      try {
+        instance.renderScale = scale;
+        const applied = Number(instance.renderScale);
+        return Number.isFinite(applied) ? applied : 1;
+      } catch { return 1; }
+    },
+    setPaused(paused: boolean): boolean {
+      if (disposed) return false;
+      try {
+        instance.pause = Boolean(paused);
+        return Boolean(instance.pause);
+      } catch { return false; }
+    },
+    getRenderTime(): number | null {
+      if (disposed || typeof instance?.getRenderTime !== "function") return null;
+      try {
+        telemetry.renderTimeReads += 1;
+        const ms = Number(instance.getRenderTime());
+        return Number.isFinite(ms) ? ms : null;
+      } catch { return null; }
+    },
+    setSize(width: number, height: number): void {
+      if (disposed || typeof instance?.setSize !== "function") return;
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+      try { instance.setSize(Math.floor(width), Math.floor(height)); } catch { /* best effort */ }
+      readRenderInfo();
     },
     noteReconstructionReset(reason: string): void {
       if (disposed) return;
