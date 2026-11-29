@@ -155,13 +155,26 @@ check("honest statuses for deferred / unsupported surfaces", () => {
   require("effects.hardwareRayTracing", "BACKEND UNSUPPORTED");
   require("joints.status", "MISSING BINDING");
   require("vehicles.status", "MISSING BINDING");
-  require("effects.volumetricFog", "NOT INTEGRATED");
-  require("effects.atmosphericScattering", "NOT INTEGRATED");
-  require("effects.decals", "NOT INTEGRATED");
+  // OPERATION PRISM: real upstream-backed effects are now exposed as
+  // EXPERIMENTAL public-facade factories, not fabricated VERIFIED claims.
+  require("effects.volumetricFog", "EXPERIMENTAL");
+  require("effects.atmosphericScattering", "EXPERIMENTAL");
+  require("effects.decals", "EXPERIMENTAL");
+  for (const id of ["effects.createSky", "effects.createFog", "effects.createVolumetricFog",
+    "effects.createDecal", "effects.capabilities"]) {
+    require(id, "EXPERIMENTAL");
+  }
+  require("pathtracing.createPipeline", "EXPERIMENTAL");
   for (const e of inventory.entries.filter(e => e.namespace === "pathtracing")) {
     assert(e.status !== "VERIFIED CALLABLE", `pathtracing ${e.id} claimed VERIFIED`);
   }
-  return "no path-traced frame promoted; unsupported surfaces unchanged";
+  // Every promoted effect entry must stay an honest approximation: no VERIFIED
+  // status and no gate marker may be attached to a decorative effect.
+  for (const e of inventory.entries.filter(e => e.namespace === "effects")) {
+    assert(e.status !== "VERIFIED CALLABLE", `effects ${e.id} claimed VERIFIED`);
+    assert(e.verification.kind !== "gate", `effects ${e.id} claimed a gate marker`);
+  }
+  return "effects promoted to EXPERIMENTAL approximations; no path-traced frame promoted; unsupported surfaces unchanged";
 });
 
 check("all agreed namespaces are inventoried", () => {

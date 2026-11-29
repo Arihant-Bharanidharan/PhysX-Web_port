@@ -85,6 +85,10 @@ const required = [
   // OPERATION PRISM ULTRA: optional PBR materials + hardware-aware graphics presets.
   "dist/materials.js", "dist/materials.d.ts",
   "dist/graphics-presets.js", "dist/graphics-presets.d.ts",
+  // OPERATION PRISM: explicit path-tracing/denoise pipeline and the lazy
+  // upstream-backed sky/fog/decal effects entry.
+  "dist/pathtracing-pipeline.js", "dist/pathtracing-pipeline.d.ts",
+  "dist/effects.js", "dist/effects.d.ts",
   // OPERATION GENESIS: unified facade, its shared session factory, and the
   // machine-readable API inventory (exposure separate from verification).
   "dist/sdk.js", "dist/sdk.d.ts",

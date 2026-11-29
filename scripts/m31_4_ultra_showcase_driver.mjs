@@ -120,11 +120,74 @@ if (payload) {
     results.materialTelemetry.materialsDisposed >= 6,
     'material telemetry counted real constructions and disposals');
 
+  // ---- OPERATION PRISM: three terminal markers, emitted only after real ops ----
+  const markerNames = [
+    'PHYSX_PUBLIC_PATH_TRACING_PASS',
+    'PHYSX_PATH_TRACING_DENOISE_PASS',
+    'PHYSX_PRISM_ULTRA_FUNCTIONAL_PASS',
+  ];
+  const emitted = Array.isArray(results.prismMarkers)
+    ? results.prismMarkers.map((m) => m && m.name) : [];
+  for (const name of markerNames) {
+    check(emitted.includes(name), 'fixture emitted ' + name);
+    check(payload.checks.some((line) => String(line).startsWith('PRISM_MARKER|' + name + '|')),
+      'fixture logged ' + name + ' as terminal evidence');
+  }
+  check(emitted.length === markerNames.length,
+    'exactly the three required PRISM markers were emitted');
+
+  const pt = results.pathTracing || {};
+  check(pt.requested && pt.applied && Array.isArray(pt.applied.rejected),
+    'path tracing reported requested-vs-applied configuration');
+  check(pt.applied && pt.applied.applied && pt.applied.applied.maxSamples === 6 &&
+    pt.applied.applied.maxBounces === 2 && pt.applied.applied.width === 64 &&
+    pt.applied.applied.denoiseCadence === 0,
+    'requested path-tracing budgets were genuinely applied');
+  check(pt.sampleCounts && Number.isFinite(pt.sampleCounts.min) && pt.sampleCounts.min > 0,
+    'real GPU sample-count readback reported min > 0');
+  check(pt.inspect && pt.inspect.width === 64 && pt.inspect.height === 64,
+    'inspect() reported the real 64x64 render target');
+  check(Array.isArray(pt.hdrSize) && pt.hdrSize[0] === 64 && pt.hdrSize[1] === 64,
+    'genuine accumulated HDR texture was exposed');
+  check(pt.telemetry && pt.telemetry.configureCalls === 1 &&
+    pt.telemetry.renderCalls >= 6 && pt.telemetry.cameraChanges === 1 &&
+    pt.telemetry.sceneUpdates === 1,
+    'production path-tracing call surface was genuinely exercised');
+  check(pt.status !== 'VERIFIED' && pt.createStatus !== 'VERIFIED',
+    'path tracing stays non-VERIFIED');
+
+  const pipeline = results.pipeline || {};
+  const timings = pipeline.timings || {};
+  check(pipeline.modelName === 'rt_hdr_small',
+    'OIDN fast/no-aux model selected in the pipeline');
+  check(Array.isArray(pipeline.denoisedSize) && pipeline.denoisedSize[0] === 64,
+    'denoiseNow() produced a full-resolution denoised texture');
+  for (const key of ['initMs', 'shaderCompileMs', 'firstFrameMs', 'steadySampleMs', 'denoiseMs']) {
+    check(Number.isFinite(timings[key]), 'pipeline timing ' + key + ' measured');
+  }
+  check(timings.reconstructionMs === null,
+    'no-upscale reconstruction timing is honestly null');
+
+  const fx = results.effects || {};
+  check(fx.sky && fx.sky.classification === 'UPSTREAM SKYMESH' &&
+    fx.fog && fx.fog.classification === 'TSL FOG APPROXIMATION' &&
+    fx.volumetric && fx.volumetric.classification === 'TSL VOLUMETRIC APPROXIMATION' &&
+    fx.decal && fx.decal.classification === 'UPSTREAM DECALGEOMETRY',
+    'sky / fog / volumetric / decal effects were genuinely constructed');
+  check(fx.dynamicLight && Number.isFinite(fx.dynamicLight.signatureDelta) &&
+    fx.dynamicLight.signatureDelta > 0,
+    'dynamic light produced a measurable real-frame change');
+  check(fx.animatedObject && fx.animatedObject.physicsSimulation === false,
+    'animated object is honestly marked as scripted, not physics-simulated');
+
   const lines = payload.checks.map((line) => String(line)).join('\n');
   check(lines.includes('GRAPHICS_PRESET|'), 'fixture logged the resolved preset line');
   check(lines.includes('FRAME_TIMING|'), 'fixture logged real frame timing');
   check(lines.includes('MATERIAL_DIFF|'), 'fixture logged the real material difference');
   check(lines.includes('RENDERED_OUTPUT|'), 'fixture logged the real rendered output');
+  check(lines.includes('PATH_TRACING_SAMPLES|'), 'fixture logged real path-traced sample counts');
+  check(lines.includes('PIPELINE_TIMINGS|'), 'fixture logged separated pipeline timings');
+  check(lines.includes('EFFECTS_FRAME|'), 'fixture logged the effects-composed real frame');
 }
 
 console.log('=== M31.4 ULTRA DRIVER SUMMARY ===');

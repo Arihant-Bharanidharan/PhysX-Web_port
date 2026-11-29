@@ -303,6 +303,7 @@ const NEW_SRC = [
   "rendering.ts", "assets.ts", "lighting.ts", "animation.ts", "pathtracing.ts",
   "bvh.ts", "geometry.ts", "navigation.ts", "audio.ts", "project.ts",
   "reconstruction.ts", "materials.ts", "graphics-presets.ts",
+  "pathtracing-pipeline.ts", "effects.ts",
 ].map((f) => `packages/physx-web/src/${f}`);
 
 function auditGate() {

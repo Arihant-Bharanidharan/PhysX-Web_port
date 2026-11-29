@@ -31,6 +31,8 @@ import * as graphicsPresets from "./graphics-presets.js";
 import * as materials from "./materials.js";
 import * as lighting from "./lighting.js";
 import * as pathtracing from "./pathtracing.js";
+import * as pathtracingPipeline from "./pathtracing-pipeline.js";
+import * as effects from "./effects.js";
 import * as reconstruction from "./reconstruction.js";
 import * as geometry from "./geometry.js";
 import * as bvh from "./bvh.js";
@@ -274,6 +276,9 @@ export const PhysX = Object.freeze({
     presetNames: graphicsPresets.GRAPHICS_PRESET_NAMES,
     supportedPresetKeys: graphicsPresets.GRAPHICS_SETTING_KEYS,
     unsupportedFeatures: graphicsPresets.UNSUPPORTED_FEATURES,
+    /** Cinematic still/accumulation path-tracing settings. Visual only: this
+     *  constant never names a physics or chemistry parameter. */
+    cinematicPathTracing: graphicsPresets.CINEMATIC_PATH_TRACING,
   }),
 
   materials: Object.freeze({
@@ -291,19 +296,41 @@ export const PhysX = Object.freeze({
     presets: lighting.LIGHTING_PRESET_NAMES,
   }),
 
-  /** Post-processing, volumetrics and environmental effects. Each entry is a
-   *  real upstream-backed route; the honest status is published alongside it. */
+  /** Post-processing, volumetrics and environmental effects. The legacy status
+   *  marker objects are preserved for backward compatibility, but each now maps
+   *  to a real upstream-backed factory through its `create` field. Presence of a
+   *  factory is EXPOSURE, not proof of a rendered effect; the classification on
+   *  every marker stays honest (decorative approximation, not full transport). */
   effects: Object.freeze({
     postProcessing: lighting.applyPostProcessing,
-    volumetricFog: Object.freeze({ classification: "NOT INTEGRATED" as const, loader: rawModules.threeTSL }),
-    atmosphericScattering: Object.freeze({ classification: "NOT INTEGRATED" as const, loader: rawModules.threeTSL }),
+    /** Real factories (OPERATION PRISM). Every one loads an upstream module
+     *  lazily and returns null when that module is unavailable. */
+    createSky: effects.createSky,
+    createFog: effects.createFog,
+    createVolumetricFog: effects.createVolumetricFog,
+    createDecal: effects.createDecal,
+    capabilities: effects.getEffectsCapabilities,
+    volumetricFog: Object.freeze({
+      classification: "EXPERIMENTAL" as const, loader: rawModules.threeTSL,
+      create: effects.createVolumetricFog,
+      approximation: true,
+    }),
+    atmosphericScattering: Object.freeze({
+      classification: "EXPERIMENTAL" as const, loader: rawModules.threeTSL,
+      create: effects.createSky,
+      approximation: true,
+    }),
     proceduralSky: Object.freeze({ classification: "AVAILABLE THROUGH RAW UPSTREAM API" as const, loader: rawModules.three }),
     water: Object.freeze({
       classification: "AVAILABLE THROUGH RAW UPSTREAM API" as const,
       loader: rawModules.three,
       materialPreset: "water",
     }),
-    decals: Object.freeze({ classification: "NOT INTEGRATED" as const, loader: rawModules.three }),
+    decals: Object.freeze({
+      classification: "EXPERIMENTAL" as const, loader: rawModules.three,
+      create: effects.createDecal,
+      approximation: false,
+    }),
     vegetationInstancing: Object.freeze({
       classification: "AVAILABLE THROUGH RAW UPSTREAM API" as const, loader: rawModules.three,
     }),
@@ -316,6 +343,9 @@ export const PhysX = Object.freeze({
     status: pathtracing.getPathTracingStatus,
     lastStatus: pathtracing.getLastCreatePathTracerStatus,
     module: pathtracing.PATH_TRACING_MODULE,
+    /** Explicit path tracer -> HDR -> OIDN -> optional upscale pipeline. The
+     *  pipeline never denoises per interactive sample; invocation is explicit. */
+    createPipeline: pathtracingPipeline.createPathTracingPipeline,
   }),
 
   reconstruction: Object.freeze({

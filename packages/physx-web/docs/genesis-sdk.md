@@ -88,10 +88,10 @@ These statuses are deliberate and must not be promoted without new evidence:
 
 | Surface | Status | Why |
 |---|---|---|
-| `pathtracing.create`, `pathtracing.status` | `EXPERIMENTAL` | The bounded `PHYSX_PATH_TRACING_REAL_FRAME_PASS` gate executed real frames through the DIRECT upstream `WebGPUPathTracer` (64×64, 6 samples, ~24.7 s on this host, GPU sample-count readback `min=4`), NOT through this wrapper route. Import/constructor success never qualifies. `OIDNDenoiser` is blocked by the missing `oidn-webgpu` package. |
+| `pathtracing.create`, `pathtracing.status`, `pathtracing.createPipeline` | `EXPERIMENTAL` | The bounded `PHYSX_PATH_TRACING_REAL_FRAME_PASS` gate executed real frames through the DIRECT upstream `WebGPUPathTracer` (64×64, 6 samples, ~24.7 s on this host, GPU sample-count readback `min=4`), NOT through this wrapper route. Import/constructor success never qualifies. `OIDNDenoiser` is blocked by the missing `oidn-webgpu` package. The pipeline composes the wrapper with the verified OIDN `DenoiserPass` but never denoises per interactive sample (`denoiseCadence: 0` by default); no real-time claim is made. |
 | `joints.status`, `vehicles.status` | `MISSING BINDING` | Upstream constructors exist, but no typed browser-safe binding is exposed. Use RAW upstream access. |
 | `destruction.status`, `effects.hardwareRayTracing` | `BACKEND UNSUPPORTED` | Blast is native-only; no RTX/DXR backend is implemented or measured. |
-| `effects.volumetricFog`, `effects.atmosphericScattering`, `effects.decals` | `NOT INTEGRATED` | Loader/status only; no verified integration exists. |
+| `effects.volumetricFog`, `effects.atmosphericScattering`, `effects.decals`, `effects.createSky`, `effects.createFog`, `effects.createVolumetricFog`, `effects.createDecal`, `effects.capabilities` | `EXPERIMENTAL` | Real lazy upstream-backed factories now exist (analytic `SkyMesh`, TSL fog / height-fog / godrays, projected `DecalGeometry`). They are **decorative approximations**, not participating-media ray marching or full spectral atmospheric transport; missing upstream modules return `null`, never a fabricated mesh. Exposure is not proof of a rendered effect, so no gate marker or `VERIFIED` status is attached. |
 | `reconstruction.*` | `VERIFIED CALLABLE` (gate) | Provider availability is explicit; no real-time denoise cost is claimed. |
 
 Visual quality and physical/chemical accuracy are separate concerns. Graphics
@@ -101,6 +101,42 @@ denoise cost remain unmeasured (`null`) in the showcase telemetry. Remote-effect
 routes such as `effects.water` and `effects.vegetationInstancing` are upstream
 visual assets, not fluid solvers or virtualized-geometry (Nanite-equivalent)
 claims.
+
+### OPERATION PRISM: path tracing, neural denoise, effects
+
+Three additive subpath exports are available; all are lazy and never evaluated on
+import of `physx-web`:
+
+```ts
+import { createPathTracer } from "physx-web/pathtracing";
+import { createPathTracingPipeline } from "physx-web/pathtracing-pipeline";
+import { createSky, createFog, createVolumetricFog, createDecal,
+         getEffectsCapabilities } from "physx-web/effects";
+```
+
+- `createPathTracer(renderer, opts)` wraps the one shared-device upstream
+  `WebGPUPathTracer`. It exposes `configure` (requested-vs-applied reporting),
+  `render`, `renderSamples`, `getHDRTexture`, `changeCamera`, `updateCamera`,
+  `updateScene`, `reset`, `pause`, `resume`, `cancel`, `exportImage`, `dispose`
+  and telemetry. It returns `null` when the module is unavailable and always
+  reports `EXPERIMENTAL` from `getStatus()`.
+- `createPathTracingPipeline(tracer, renderer, opts)` composes the tracer's
+  genuine accumulated HDR texture with the verified OIDN `DenoiserPass`.
+  Denoising is never implicit per interactive sample: `denoiseCadence: 0` is the
+  default and `denoiseNow()` / `sampleNow()` are explicit. Timings
+  (`init`, `shaderCompile`, `firstFrame`, `steadySample`, `denoise`,
+  `reconstruction`) are measured around real calls and stay `null` until then;
+  no real-time claim is made.
+- Effects factories are thin wrappers over upstream `SkyMesh`, TSL fog nodes and
+  projected `DecalGeometry`. `getEffectsCapabilities()` reports which upstream
+  modules resolved; a capability is exposure, not a rendered frame. Full
+  atmospheric transport and ray-marched participating media are listed in
+  `graphics.unsupportedFeatures` as `full-atmospheric-transport` and are never
+  claimed.
+
+`graphics.cinematicPathTracing` publishes the visual-only cinematic still
+settings (`denoise: true`, `denoiseCadence: 0`); it never names a physics or
+chemistry parameter.
 
 ## Minimal examples
 

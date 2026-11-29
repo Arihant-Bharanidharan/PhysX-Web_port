@@ -56,6 +56,14 @@
       "types": "./dist/pathtracing.d.ts",
       "default": "./dist/pathtracing.js"
     },
+    "./pathtracing-pipeline": {
+      "types": "./dist/pathtracing-pipeline.d.ts",
+      "default": "./dist/pathtracing-pipeline.js"
+    },
+    "./effects": {
+      "types": "./dist/effects.d.ts",
+      "default": "./dist/effects.js"
+    },
     "./reconstruction": {
       "types": "./dist/reconstruction.d.ts",
       "default": "./dist/reconstruction.js"

@@ -94,6 +94,26 @@ export const GRAPHICS_PRESETS: Readonly<Record<Exclude<GraphicsPresetName, "cust
     }),
   });
 
+/** Cinematic path-tracing configuration (OPERATION PRISM).
+ *
+ *  Cinematic is a still/accumulation mode, not an interactive real-time preset.
+ *  OIDN denoising is explicit (`denoiseCadence: 0` means manual invocation via
+ *  the pipeline's `denoiseNow()`); the measured cost is never reported as a
+ *  real-time frame budget. Every field is visual only — this constant never
+ *  names a physics or chemistry parameter. Applied-vs-requested differences
+ *  are reported by `PathTracer.configure()` at runtime, not assumed here. */
+export const CINEMATIC_PATH_TRACING = Object.freeze({
+  maxSamples: 64,
+  maxBounces: 4,
+  sampling: "sobol",
+  renderToCanvas: true,
+  /** OIDN is invoked explicitly, never after every interactive sample. */
+  denoise: true,
+  denoiseEffect: "oidn",
+  denoiseCadence: 0,
+  note: "Still/accumulation mode; neural denoise runs only on explicit invocation.",
+});
+
 /** Effects named in the mission brief that are NOT implemented here. Each is
  *  listed with the honest reason it is not exposed as supported. */
 export interface UnsupportedFeature {
@@ -110,7 +130,7 @@ export const UNSUPPORTED_FEATURES: readonly UnsupportedFeature[] = Object.freeze
   { name: "contact-shadows", reason: "No contact-shadow pass is implemented or verified." },
   { name: "screen-space-global-illumination", reason: "No SSGI pass is integrated; indirect light is not claimed." },
   { name: "subsurface-scattering", reason: "three.js has no dedicated SSS BRDF; the skin preset is an approximation only." },
-  { name: "atmospheric-scattering", reason: "No atmospheric scattering sky model is integrated or verified." },
+  { name: "full-atmospheric-transport", reason: "Only the upstream analytic SkyMesh is integrated (decorative approximation); no full spectral atmospheric-transport simulation exists or is claimed." },
   { name: "hardware-ray-tracing", reason: "Reserved for a future backend; not implemented (mission section 13).", futureBackend: "hardware-rt" },
   { name: "native-dlss-ray-reconstruction", reason: "Future backend integration only.", futureBackend: "nvidia" },
   { name: "amd-ray-regeneration", reason: "Future backend integration only.", futureBackend: "amd" },
