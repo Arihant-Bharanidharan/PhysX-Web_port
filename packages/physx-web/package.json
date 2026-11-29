@@ -1,0 +1,61 @@
+{
+  "name": "physx-web",
+  "version": "0.31.0",
+  "description": "Unified PhysX-Web SDK: one installable ESM package for browser WebGPU, native host, and WASM physics with chemistry, deterministic replay, and zero-copy renderer interop.",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE.md",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "dist/",
+    "docs/",
+    "README.md",
+    "LICENSE.md",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./advanced": {
+      "types": "./dist/advanced.d.ts",
+      "default": "./dist/advanced.js"
+    },
+    "./editor": {
+      "types": "./dist/editor.d.ts",
+      "default": "./dist/editor.js"
+    },
+    "./chemistry": {
+      "types": "./dist/chemistry.d.ts",
+      "default": "./dist/chemistry.js"
+    },
+    "./capabilities": {
+      "types": "./dist/capabilities.d.ts",
+      "default": "./dist/capabilities.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "types": "./dist/index.d.ts",
+  "module": "./dist/index.js",
+  "keywords": [
+    "physx",
+    "physics",
+    "webgpu",
+    "wasm",
+    "simulation",
+    "robotics",
+    "chemistry"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit --strict -p tsconfig.json",
+    "pack": "node scripts/pack.mjs",
+    "verify": "node scripts/verify-package.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.6.3"
+  }
+}

@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PhysX-Web M31 Browser Lab (public SDK only)</title>
+  <link rel="stylesheet" href="./style.css">
+  <!--
+    Import map: map the FROZEN public package specifiers to built dist files.
+    `dist/` is produced by `npm run build` inside packages/physx-web; it is a
+    build artifact, not source. For the npm-installed alternative see README.md.
+    These URLs are relative to this page and are NOT imports inside main.js.
+  -->
+  <script type="importmap">
+  {
+    "imports": {
+      "physx-web": "../../packages/physx-web/dist/index.js",
+      "physx-web/advanced": "../../packages/physx-web/dist/advanced.js",
+      "physx-web/editor": "../../packages/physx-web/dist/editor.js",
+      "physx-web/capabilities": "../../packages/physx-web/dist/capabilities.js"
+    }
+  }
+  </script>
+  <script>
+    // Surface module-load failures (e.g. dist/ not built yet) as visible text.
+    function showFatal(message) {
+      var node = document.getElementById("fatal");
+      if (!node) return;
+      node.hidden = false;
+      node.textContent = "Startup error: " + message +
+        "\nIf this mentions a missing module, build the package first: cd packages/physx-web && npm run build";
+    }
+    addEventListener("error", function (event) { showFatal(event.message || String(event.error || event)); });
+    addEventListener("unhandledrejection", function (event) { showFatal(String(event.reason && event.reason.message || event.reason)); });
+  </script>
+</head>
+<body>
+  <header>
+    <h1>PhysX-Web M31 Browser Lab</h1>
+    <p class="subtitle">Public SDK surface only. DOM/JSON output; no renderer, no repository-internal imports.</p>
+    <pre id="fatal" class="fatal" hidden></pre>
+    <pre id="status" class="status">Loading SDK…</pre>
+  </header>
+
+  <main>
+    <section id="discovery-section">
+      <h2>1. Backend discovery</h2>
+      <p>Reports come from <code>physx-web</code> and <code>physx-web/capabilities</code>. Availability is shown verbatim; nothing is silently downgraded.</p>
+      <div class="controls">
+        <button id="refresh-discovery" type="button">Refresh discovery</button>
+      </div>
+      <pre id="discovery" class="out">Not queried yet.</pre>
+    </section>
+
+    <section id="capabilities-section">
+      <h2>2. Capabilities inventory</h2>
+      <p>Machine-readable inventory from <code>physx-web/capabilities</code>, plus format constants from <code>physx-web/advanced</code> (no device is created here).</p>
+      <div class="controls">
+        <button id="refresh-capabilities" type="button">Refresh inventory</button>
+      </div>
+      <pre id="capabilities" class="out">Not queried yet.</pre>
+    </section>
+
+    <section id="session-section">
+      <h2>3. Physics session (simple layer)</h2>
+      <fieldset>
+        <legend>Backend request</legend>
+        <label><input type="radio" name="backend" value="auto" checked> auto</label>
+        <label><input type="radio" name="backend" value="webgpu"> webgpu</label>
+        <label><input type="radio" name="backend" value="wasm"> wasm</label>
+      </fieldset>
+      <p class="note">An explicit <code>webgpu</code> or <code>wasm</code> request that cannot be satisfied fails with a visible error. <code>auto</code> may select WASM, and that selection is printed explicitly.</p>
+      <div class="controls">
+        <button id="create-session" type="button">Create small scene</button>
+        <button id="step-once" type="button">Step (1/60)</button>
+        <button id="step-ten" type="button">Step 10</button>
+        <button id="list-bodies" type="button">List bodies</button>
+        <button id="raycast" type="button">Raycast</button>
+        <button id="make-checkpoint" type="button">Create checkpoint</button>
+        <button id="restore-checkpoint" type="button">Restore checkpoint</button>
+        <button id="serialize" type="button">Serialize</button>
+        <button id="dispose-session" type="button">Dispose session</button>
+      </div>
+      <pre id="session" class="out">No session.</pre>
+    </section>
+
+    <section id="editor-section">
+      <h2>4. Editor adapter (transactional)</h2>
+      <p>Stable handles, generation display, transaction undo/redo, stale-handle rejection, seek and replay through <code>physx-web/editor</code>.</p>
+      <div class="controls">
+        <button id="editor-init" type="button">Create editor</button>
+        <button id="editor-create" type="button">Create body</button>
+        <button id="editor-update" type="button">Update first handle</button>
+        <button id="editor-transaction" type="button">Commit transaction</button>
+        <button id="editor-rollback" type="button">Rollback transaction</button>
+        <button id="editor-stale" type="button">Stale handle demo</button>
+        <button id="editor-undo" type="button">Undo</button>
+        <button id="editor-redo" type="button">Redo</button>
+        <button id="editor-generation" type="button">Show generation</button>
+        <button id="editor-seek" type="button">Seek frame 0</button>
+        <button id="editor-replay" type="button">Replay 0 → 2</button>
+        <button id="editor-snapshot" type="button">Snapshot document</button>
+        <button id="editor-load" type="button">Load snapshot</button>
+        <button id="editor-serialize" type="button">Serialize document</button>
+        <button id="editor-dispose" type="button">Dispose editor</button>
+      </div>
+      <pre id="editor" class="out">No editor.</pre>
+    </section>
+  </main>
+
+  <footer>
+    <p>No gates were run to produce this page. WebGPU gates must be run separately to claim a PASS. See README.md.</p>
+  </footer>
+
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

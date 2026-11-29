@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PhysX-Web M31 External Renderer Interop</title>
+  <!--
+    Import map: FROZEN public package specifiers -> built dist files.
+    `dist/` is produced by `npm run build` in packages/physx-web.
+    For the npm-installed alternative see README.md.
+  -->
+  <script type="importmap">
+  {
+    "imports": {
+      "physx-web/advanced": "../../packages/physx-web/dist/advanced.js"
+    }
+  }
+  </script>
+  <style>
+    body { max-width: 960px; margin: 0 auto; padding: 1.5rem;
+      font: 14px/1.5 ui-sans-serif, system-ui, sans-serif;
+      background: #0e1117; color: #d7dce5; }
+    h1 { font-size: 1.4rem; }
+    canvas { width: 100%; height: 360px; display: block; background: #05070b;
+      border: 1px solid #2b3240; border-radius: 8px; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #0b0e13;
+      border: 1px solid #2b3240; border-radius: 5px; padding: 0.75rem;
+      font: 12px/1.5 ui-monospace, Consolas, monospace; }
+    .controls { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.75rem 0; }
+    button { background: #212936; color: inherit; border: 1px solid #2b3240;
+      border-radius: 5px; padding: 0.35rem 0.65rem; font: inherit; cursor: pointer; }
+    button:focus-visible { outline: 2px solid #79b8ff; outline-offset: 2px; }
+    .hint { color: #9aa5b5; }
+  </style>
+  <script>
+    function showFatal(message) {
+      const node = document.getElementById("log");
+      if (!node) return;
+      node.textContent = "Startup error: " + message +
+        "\nIf this mentions a missing module, build the package first: cd packages/physx-web && npm run build";
+    }
+    addEventListener("error", function (event) { showFatal(event.message || String(event.error || event)); });
+    addEventListener("unhandledrejection", function (event) { showFatal(String(event.reason && event.reason.message || event.reason)); });
+  </script>
+</head>
+<body>
+  <h1>PhysX-Web M31 external-renderer interop</h1>
+  <p class="hint">
+    Integration example only: it consumes the SDK's WebGPU device, physics scene
+    and renderer helpers. It is <strong>not</strong> a new physics engine and
+    <strong>not</strong> a new renderer. Binding uses <code>path: "direct"</code>.
+  </p>
+  <canvas id="view" width="960" height="360" aria-label="Physics scene rendered through the SDK interop helper"></canvas>
+  <div class="controls">
+    <button id="render" type="button">Render one frame</button>
+    <button id="step-render" type="button">Step + render</button>
+    <button id="check-binding" type="button">Check device binding</button>
+    <button id="dispose" type="button">Dispose</button>
+  </div>
+  <pre id="log">Initializing…</pre>
+  <p class="hint">No gates were run for this example. WebGPU gates must be run separately to claim a PASS.</p>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

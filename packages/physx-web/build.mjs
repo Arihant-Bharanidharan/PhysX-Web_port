@@ -1,0 +1,77 @@
+/** M31 reproducible build for the unified `physx-web` ESM package.
+ *
+ * Steps (all local, no network, no global state):
+ *   1. assert the package version equals the version compiled into source
+ *   2. type-check + emit strict declarations with tsc (allowJs:false)
+ *   3. copy the vendored runtime tree verbatim into dist/vendor/ so the
+ *      relative import graph stays byte-compatible with upstream PhysX
+ *   4. assert every declared export target exists on disk
+ *
+ * The WASM glue/binary are copied side by side so
+ * `new URL("physx-web.wasm", import.meta.url)` resolves without a server route
+ * or an absolute path.
+ */
+
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
+
+const root = dirname(fileURLToPath(import.meta.url));
+const fail = (message) => { throw new Error(`build: ${message}`); };
+
+const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+const versionSource = readFileSync(join(root, "src", "version.ts"), "utf8");
+const versionMatch = versionSource.match(/export const VERSION\s*=\s*["']([^"']+)["']/);
+if (!versionMatch) fail("src/version.ts does not declare VERSION");
+if (versionMatch[1] !== pkg.version) {
+  fail(`version mismatch: package.json=${pkg.version} src/version.ts=${versionMatch[1]}`);
+}
+
+const tsc = join(root, "node_modules", "typescript", "bin", "tsc");
+if (!existsSync(tsc)) fail("typescript is not installed (npm ci first)");
+
+const dist = join(root, "dist");
+rmSync(dist, { recursive: true, force: true });
+mkdirSync(dist, { recursive: true });
+
+// tsc emits JS + .d.ts for every src/*.ts. Vendor .d.ts shims are consumed at
+// type-check time and copied verbatim below (tsc never re-emits .d.ts inputs).
+execFileSync(process.execPath, [tsc, "-p", join(root, "tsconfig.json")], {
+  cwd: root,
+  stdio: "inherit",
+});
+
+const vendorSource = join(root, "src", "vendor");
+if (!existsSync(vendorSource)) fail("src/vendor is missing");
+cpSync(vendorSource, join(dist, "vendor"), { recursive: true });
+
+// Assert each declared export resolves to a real built file.
+const targets = new Set();
+for (const value of Object.values(pkg.exports)) {
+  if (typeof value === "string") targets.add(value);
+  else {
+    for (const path of Object.values(value)) if (typeof path === "string") targets.add(path);
+  }
+}
+for (const target of targets) {
+  if (!existsSync(join(root, target))) fail(`declared export target is missing: ${target}`);
+}
+
+// Assert the co-located WASM pair and the five public entries.
+const required = [
+  "dist/index.js", "dist/index.d.ts",
+  "dist/advanced.js", "dist/advanced.d.ts",
+  "dist/editor.js", "dist/editor.d.ts",
+  "dist/chemistry.js", "dist/chemistry.d.ts",
+  "dist/capabilities.js", "dist/capabilities.d.ts",
+  "dist/vendor/wasm/physx-web.js", "dist/vendor/wasm/physx-web.wasm",
+  "dist/vendor/platform/web/pxw_chemistry.js",
+  "dist/vendor/scripts/chem_advanced_bridge.mjs",
+  "dist/vendor/tools/chemistry/chem_advanced.py",
+];
+for (const file of required) {
+  if (!existsSync(join(root, file))) fail(`required artifact is missing: ${file}`);
+}
+
+console.log(`build: physx-web@${pkg.version} emitted ${targets.size} export targets and verbatim vendor tree.`);

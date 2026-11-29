@@ -1,0 +1,350 @@
+/** Scalar WASM session bound directly to the real upstream PhysX C ABI.
+ *
+ * No JS physics is implemented here: every body, step, query and serialization
+ * is performed by `pxw*` exports of the vendored Emscripten module. Scratch
+ * buffers come from the module heap (`_malloc`/`_free`); all reads use the
+ * module's typed heap views so pointer arithmetic stays byte-correct.
+ */
+
+import { BackendUnavailableError, CapabilityError } from "./errors.js";
+import { CheckpointTable, HandleTable } from "./handles.js";
+import { loadModule, VENDOR } from "./loader.js";
+import type { WasmGlueModule } from "./loader.js";
+import type {
+  BackendReport,
+  BodyDesc,
+  BodyHandle,
+  BodyMode,
+  BodyState,
+  CheckpointHandle,
+  PhysicsOptions,
+  PhysicsSession,
+  QueryHit,
+  Vec3,
+  WasmModuleLike,
+} from "./types.js";
+
+const BODY_STRIDE_FLOATS = 14;   // pxw_body_state_t: 56 bytes / 14 words
+const HIT_WORDS = 9;             // pxw_query_hit_t: 36 bytes / 9 words
+const MODE: Record<BodyMode, number> = { static: 0, dynamic: 1, kinematic: 2 };
+
+type NativeFn = (...args: number[]) => number;
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function bind(module: WasmModuleLike, name: string, signature: string[]): NativeFn {
+  const direct = module[`_${name}`];
+  if (typeof direct === "function") return direct as NativeFn;
+  if (typeof module.cwrap === "function") {
+    return module.cwrap(name, "number", signature) as NativeFn;
+  }
+  throw new CapabilityError("wasm.abi", `C ABI export pxw${name} is missing from the WASM module`);
+}
+
+/** Instantiate the real WASM module. In browsers the glue resolves the
+ *  co-located binary via import.meta.url; Node consumers must inject a factory
+ *  that reads the binary with fs and passes `wasmBinary` (fetch(file://) fails). */
+export async function instantiateWasm(options: PhysicsOptions): Promise<WasmModuleLike> {
+  if (options.wasmFactory) return options.wasmFactory();
+  try {
+    const glue = await loadModule<WasmGlueModule>(VENDOR.wasmGlue);
+    return await glue.default({});
+  } catch (error) {
+    throw new BackendUnavailableError(
+      "wasm",
+      `real WASM module could not be instantiated; inject wasmFactory reading the binary via fs: ${describe(error)}`,
+    );
+  }
+}
+
+export async function createWasmSession(
+  detail: BackendReport,
+  options: PhysicsOptions,
+): Promise<PhysicsSession> {
+  const module = await instantiateWasm(options);
+  return new WasmSession(module, detail, options.gravity ?? [0, -9.81, 0]);
+}
+
+export class WasmSession implements PhysicsSession {
+  readonly backend = "cpu-wasm" as const;
+  readonly backendDetail: BackendReport;
+  readonly generation = 1;
+
+  private readonly module: WasmModuleLike;
+  private readonly handles = new HandleTable<number>();
+  private readonly checkpoints = new CheckpointTable();
+  private readonly world: number;
+  private disposed = false;
+
+  private readonly createWorld: NativeFn;
+  private readonly createBox: NativeFn;
+  private readonly createSphere: NativeFn;
+  private readonly createCapsule: NativeFn;
+  private readonly createPlane: NativeFn;
+  private readonly createGroundPlane: NativeFn;
+  private readonly stepWorld: NativeFn;
+  private readonly destroyBody: NativeFn;
+  private readonly getBodyStates: NativeFn;
+  private readonly setBodyLinearVelocity: NativeFn;
+  private readonly raycastWorld: NativeFn;
+  private readonly serializedWorldSize: NativeFn;
+  private readonly serializeWorld: NativeFn;
+  private readonly deserializeWorld: NativeFn;
+  private readonly destroyWorld: NativeFn;
+
+  constructor(module: WasmModuleLike, detail: BackendReport, gravity: Vec3) {
+    this.module = module;
+    this.backendDetail = detail;
+    this.createWorld = bind(module, "pxwCreateWorld", ["number", "number", "number"]);
+    this.createBox = bind(module, "pxwCreateBox", ["number", "number", "number", "number", "number", "number", "number", "number", "number"]);
+    this.createSphere = bind(module, "pxwCreateSphere", ["number", "number", "number", "number", "number", "number", "number"]);
+    this.createCapsule = bind(module, "pxwCreateCapsule", ["number", "number", "number", "number", "number", "number", "number", "number"]);
+    this.createPlane = bind(module, "pxwCreatePlane", ["number", "number", "number", "number", "number", "number", "number"]);
+    this.createGroundPlane = bind(module, "pxwCreateGroundPlane", ["number"]);
+    this.stepWorld = bind(module, "pxwStep", ["number", "number"]);
+    this.destroyBody = bind(module, "pxwDestroyBody", ["number", "number"]);
+    this.getBodyStates = bind(module, "pxwGetBodyStates", ["number", "number", "number"]);
+    this.setBodyLinearVelocity = bind(module, "pxwSetBodyLinearVelocity", ["number", "number", "number", "number"]);
+    this.raycastWorld = bind(module, "pxwRaycast", ["number", "number", "number", "number", "number"]);
+    this.serializedWorldSize = bind(module, "pxwGetSerializedWorldSize", ["number"]);
+    this.serializeWorld = bind(module, "pxwSerializeWorld", ["number", "number", "number"]);
+    this.deserializeWorld = bind(module, "pxwDeserializeWorld", ["number", "number", "number"]);
+    this.destroyWorld = bind(module, "pxwDestroyWorld", ["number"]);
+    this.world = this.createWorld(gravity[0], gravity[1], gravity[2]);
+    if (!this.world) throw new CapabilityError("wasm.world", "pxwCreateWorld returned a null world handle");
+  }
+
+  private assertAlive(): void {
+    if (this.disposed) throw new CapabilityError("wasm.session", "session has been disposed");
+  }
+
+  private malloc(bytes: number): number {
+    if (typeof this.module._malloc !== "function") {
+      throw new CapabilityError("wasm.heap", "module does not export _malloc");
+    }
+    const pointer = this.module._malloc(bytes);
+    if (!pointer) throw new CapabilityError("wasm.heap", `_malloc(${bytes}) failed`);
+    return pointer;
+  }
+
+  private free(pointer: number): void {
+    if (typeof this.module._free === "function") this.module._free(pointer);
+  }
+
+  private heapF32(): Float32Array {
+    if (!this.module.HEAPF32) throw new CapabilityError("wasm.heap", "HEAPF32 view is unavailable");
+    return this.module.HEAPF32;
+  }
+
+  private heapU32(): Uint32Array {
+    if (!this.module.HEAPU32) throw new CapabilityError("wasm.heap", "HEAPU32 view is unavailable");
+    return this.module.HEAPU32;
+  }
+
+  private heapU8(): Uint8Array {
+    if (!this.module.HEAPU8) throw new CapabilityError("wasm.heap", "HEAPU8 view is unavailable");
+    return this.module.HEAPU8;
+  }
+
+  async step(dt = 1 / 60): Promise<void> {
+    this.assertAlive();
+    this.stepWorld(this.world, dt);
+  }
+
+  async addBox(desc: BodyDesc): Promise<BodyHandle> {
+    this.assertAlive();
+    const position = desc.position ?? [0, 0, 0];
+    const half = desc.halfExtents ?? [0.5, 0.5, 0.5];
+    const body = this.createBox(
+      this.world, MODE[desc.mode ?? "dynamic"],
+      position[0], position[1], position[2],
+      half[0], half[1], half[2], desc.mass ?? 1,
+    );
+    if (!body) throw new CapabilityError("wasm.addBox", "pxwCreateBox returned a null body handle");
+    return this.handles.create(body, "box");
+  }
+
+  async addSphere(desc: BodyDesc): Promise<BodyHandle> {
+    this.assertAlive();
+    const position = desc.position ?? [0, 0, 0];
+    const body = this.createSphere(
+      this.world, MODE[desc.mode ?? "dynamic"],
+      position[0], position[1], position[2], desc.radius ?? 1, desc.mass ?? 1,
+    );
+    if (!body) throw new CapabilityError("wasm.addSphere", "pxwCreateSphere returned a null body handle");
+    return this.handles.create(body, "sphere");
+  }
+
+  async addCapsule(desc: BodyDesc): Promise<BodyHandle> {
+    this.assertAlive();
+    const position = desc.position ?? [0, 0, 0];
+    const body = this.createCapsule(
+      this.world, MODE[desc.mode ?? "dynamic"],
+      position[0], position[1], position[2],
+      desc.radius ?? 0.5, desc.halfHeight ?? 1, desc.mass ?? 1,
+    );
+    if (!body) throw new CapabilityError("wasm.addCapsule", "pxwCreateCapsule returned a null body handle");
+    return this.handles.create(body, "capsule");
+  }
+
+  async addGroundPlane(desc: Partial<BodyDesc> = {}): Promise<BodyHandle> {
+    this.assertAlive();
+    const position = desc.position ?? [0, 0, 0];
+    const body = this.createPlane(this.world, position[0], position[1], position[2], 0, 1, 0);
+    if (!body) throw new CapabilityError("wasm.addGroundPlane", "pxwCreatePlane returned a null body handle");
+    return this.handles.create(body, "plane");
+  }
+
+  async removeBody(handle: BodyHandle): Promise<void> {
+    this.assertAlive();
+    const body = this.handles.remove(handle);
+    this.destroyBody(this.world, body);
+  }
+
+  async setVelocity(handle: BodyHandle, velocity: Vec3): Promise<void> {
+    this.assertAlive();
+    const body = this.handles.get(handle);
+    const pointer = this.malloc(12);
+    try {
+      const floats = this.heapF32();
+      floats[pointer / 4 + 0] = velocity[0];
+      floats[pointer / 4 + 1] = velocity[1];
+      floats[pointer / 4 + 2] = velocity[2];
+      this.setBodyLinearVelocity(this.world, body, pointer, 1);
+    } finally {
+      this.free(pointer);
+    }
+  }
+
+  /** Map a raw C ABI `pxw_body_t` value to its public JS handle.
+   *
+   * The C ABI encodes `(generation << 16) | (index + 1)`, while JS handles
+   * use monotonic ids starting at 1. The `HandleTable` stores the raw C
+   * value as its entry value, so we key a snapshot map by that value and
+   * return the public `id`/`generation`/`kind`. This keeps the ids emitted
+   * by `getBodies()`/`raycast()` reusable with `setVelocity`/`removeBody`,
+   * as the public docs promise.
+   */
+  private cValueToHandle(): Map<number, BodyHandle> {
+    const byCValue = new Map<number, BodyHandle>();
+    for (const entry of this.handles.snapshot()) {
+      byCValue.set(entry.value, Object.freeze({ id: entry.id, generation: entry.generation, kind: entry.kind }));
+    }
+    return byCValue;
+  }
+
+  async getBodies(): Promise<BodyState[]> {
+    this.assertAlive();
+    const capacity = this.handles.size;
+    if (capacity === 0) return [];
+    const pointer = this.malloc(capacity * BODY_STRIDE_FLOATS * 4);
+    try {
+      const count = this.getBodyStates(this.world, pointer, capacity);
+      const floats = this.heapF32();
+      const words = this.heapU32();
+      const handleByCValue = this.cValueToHandle();
+      const out: BodyState[] = [];
+      for (let index = 0; index < count; index += 1) {
+        const base = pointer / 4 + index * BODY_STRIDE_FLOATS;
+        const cValue = words[base] ?? 0;
+        const handle = handleByCValue.get(cValue);
+        const id = handle?.id ?? cValue;
+        out.push({
+          id,
+          generation: handle?.generation ?? 0,
+          kind: handle?.kind ?? "body",
+          position: [floats[base + 1] ?? 0, floats[base + 2] ?? 0, floats[base + 3] ?? 0],
+          rotation: [floats[base + 4] ?? 0, floats[base + 5] ?? 0, floats[base + 6] ?? 0, floats[base + 7] ?? 1],
+          linearVelocity: [floats[base + 8] ?? 0, floats[base + 9] ?? 0, floats[base + 10] ?? 0],
+          angularVelocity: [floats[base + 11] ?? 0, floats[base + 12] ?? 0, floats[base + 13] ?? 0],
+        });
+      }
+      return out;
+    } finally {
+      this.free(pointer);
+    }
+  }
+
+  async raycast(from: Vec3, to: Vec3): Promise<QueryHit | null> {
+    this.assertAlive();
+    const delta: Vec3 = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    const lengthSq = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+    if (!(lengthSq > 1e-12)) return null;
+    const distance = Math.sqrt(lengthSq);
+    const originPtr = this.malloc(12);
+    const directionPtr = this.malloc(12);
+    const hitPtr = this.malloc(HIT_WORDS * 4);
+    try {
+      const floats = this.heapF32();
+      const words = this.heapU32();
+      floats[originPtr / 4 + 0] = from[0];
+      floats[originPtr / 4 + 1] = from[1];
+      floats[originPtr / 4 + 2] = from[2];
+      floats[directionPtr / 4 + 0] = delta[0] / distance;
+      floats[directionPtr / 4 + 1] = delta[1] / distance;
+      floats[directionPtr / 4 + 2] = delta[2] / distance;
+      const didHit = this.raycastWorld(this.world, originPtr, directionPtr, distance, hitPtr);
+      if (!didHit) return null;
+      const base = hitPtr / 4;
+      const cValue = words[base + 1] ?? 0;
+      const handle = this.cValueToHandle().get(cValue);
+      return {
+        hit: (words[base] ?? 0) !== 0,
+        body: handle?.id ?? cValue,
+        position: [floats[base + 2] ?? 0, floats[base + 3] ?? 0, floats[base + 4] ?? 0],
+        normal: [floats[base + 5] ?? 0, floats[base + 6] ?? 0, floats[base + 7] ?? 0],
+        distance: floats[base + 8] ?? 0,
+      };
+    } finally {
+      this.free(originPtr);
+      this.free(directionPtr);
+      this.free(hitPtr);
+    }
+  }
+
+  private snapshotBytes(): Uint8Array {
+    const size = this.serializedWorldSize(this.world);
+    if (size <= 0) throw new CapabilityError("wasm.serialize", "pxwGetSerializedWorldSize returned no bytes");
+    const pointer = this.malloc(size);
+    try {
+      const written = this.serializeWorld(this.world, pointer, size);
+      if (written <= 0) throw new CapabilityError("wasm.serialize", "pxwSerializeWorld failed");
+      return this.heapU8().slice(pointer, pointer + written);
+    } finally {
+      this.free(pointer);
+    }
+  }
+
+  async createCheckpoint(): Promise<CheckpointHandle> {
+    this.assertAlive();
+    return this.checkpoints.create(this.snapshotBytes());
+  }
+
+  async restoreCheckpoint(checkpoint: CheckpointHandle): Promise<void> {
+    this.assertAlive();
+    const bytes = this.checkpoints.get(checkpoint) as Uint8Array;
+    const pointer = this.malloc(bytes.byteLength);
+    try {
+      this.heapU8().set(bytes, pointer);
+      const result = this.deserializeWorld(this.world, pointer, bytes.byteLength);
+      if (result < 0) throw new CapabilityError("wasm.restore", "pxwDeserializeWorld rejected the checkpoint");
+    } finally {
+      this.free(pointer);
+    }
+  }
+
+  async serialize(): Promise<Uint8Array> {
+    this.assertAlive();
+    return this.snapshotBytes();
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.checkpoints.clear();
+    this.handles.clear();
+    this.destroyWorld(this.world);
+  }
+}

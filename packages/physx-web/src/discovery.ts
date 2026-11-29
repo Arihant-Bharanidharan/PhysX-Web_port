@@ -1,0 +1,100 @@
+/** Unified backend discovery. The same function is exported from the SIMPLE
+ *  entry and the capabilities entry. It probes the real WebGPU backend, reports
+ *  WASM runtime presence, and reports native CUDA as unavailable unless a host
+ *  is injected at session creation. No capability is inferred from docs. */
+
+import { BackendUnavailableError } from "./errors.js";
+import { loadModule, VENDOR } from "./loader.js";
+import type { WebGPUBackendModule } from "./loader.js";
+import type { BackendReport, BackendSelection } from "./types.js";
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export async function discoverBackends(): Promise<BackendReport[]> {
+  const reports: BackendReport[] = [];
+
+  // 1. WebGPU — probe the real vendored backend (never a JS simulation).
+  try {
+    const module = await loadModule<WebGPUBackendModule>(VENDOR.webgpuBackend);
+    const probe = await module.requestWebGPUBackend();
+    reports.push({
+      kind: "webgpu",
+      selection: "webgpu",
+      available: probe.available === true,
+      reason: probe.available === true ? undefined : (probe.unavailableReason ?? "WebGPU adapter unavailable."),
+      capabilities: {
+        backend: "webgpu",
+        available: probe.available === true,
+        physicsFeatures: probe.physicsFeatures ?? [],
+        computeFeatures: probe.computeFeatures ?? [],
+        supportsWebgpuBroadphase: probe.supportsWebgpuBroadphase === true,
+        supportsWebgpuRenderInterop: probe.supportsWebgpuRenderInterop === true,
+        limits: probe.limits ?? {},
+      },
+    });
+  } catch (error) {
+    reports.push({
+      kind: "webgpu",
+      selection: "webgpu",
+      available: false,
+      reason: `WebGPU backend module could not be loaded: ${describe(error)}`,
+      capabilities: { backend: "webgpu", available: false },
+    });
+  }
+
+  // 2. WASM — real upstream PhysX WASM runtime presence (scalar build).
+  const wasmAvailable = typeof WebAssembly !== "undefined";
+  reports.push({
+    kind: "cpu-wasm",
+    selection: "wasm",
+    available: wasmAvailable,
+    reason: wasmAvailable
+      ? "Scalar WASM runtime present; Node consumers must inject wasmFactory (fetch(file://) is unusable)."
+      : "WebAssembly is not available in this runtime.",
+    capabilities: { backend: "cpu-wasm", available: wasmAvailable },
+  });
+
+  // 3. Native CUDA — only reachable through an injected native host.
+  reports.push({
+    kind: "native-cuda",
+    selection: "native",
+    available: false,
+    reason: "Native CUDA backend requires an injected nativeHost with kind 'native-cuda'.",
+    capabilities: { backend: "native-cuda", available: false },
+  });
+
+  return reports;
+}
+
+/** Select a backend report according to the documented fallback policy:
+ *  explicit selections fail closed; only `auto` may fall back from WebGPU to
+ *  WASM, and the chosen report is returned explicitly so it can be surfaced on
+ *  the session as `backendDetail`. */
+export function selectBackend(
+  selection: BackendSelection,
+  reports: readonly BackendReport[],
+  nativeHostInjected = false,
+): BackendReport {
+  if (selection === "auto") {
+    const chosen = reports.find((r) => r.selection === "webgpu" && r.available)
+      ?? reports.find((r) => r.selection === "wasm" && r.available);
+    if (!chosen) throw new BackendUnavailableError("auto", "no backend is available in this environment");
+    return chosen;
+  }
+
+  const report = reports.find((r) => r.selection === selection);
+  if (!report) throw new BackendUnavailableError(selection, "unknown backend selection");
+
+  if (selection === "native" && nativeHostInjected) {
+    // An injected native host is authoritative for availability; capabilities
+    // are filled in by native-session.ts from host.getCapabilities().
+    return { ...report, available: true, reason: undefined };
+  }
+
+  if (!report.available) {
+    throw new BackendUnavailableError(selection, report.reason);
+  }
+  return report;
+}

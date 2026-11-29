@@ -1,0 +1,255 @@
+/** M31 package verification. Runs against the built `dist/` tree.
+ *
+ * Checks the installability contract that a clean consumer relies on:
+ *   - manifest / export targets
+ *   - byte-for-byte vendored runtime tree (no path rewriting, no drift)
+ *   - browser-safe entries (no Node builtins, absolute paths, static Node-only
+ *     chemistry bridge, or mandatory backend server)
+ *   - runtime capability inventory: exact chemistry masks, withheld bits,
+ *     quoted gate markers and production file:line citations only
+ *   - no private/vendor static imports from the SIMPLE/advanced entries
+ */
+
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const results = [];
+function check(name, fn) {
+  try {
+    const detail = fn();
+    results.push({ name, ok: true, detail });
+  } catch (error) {
+    results.push({ name, ok: false, detail: error.message });
+  }
+}
+function assert(condition, message) { if (!condition) throw new Error(message); }
+
+const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+
+check("manifest identity", () => {
+  assert(pkg.name === "physx-web", `name=${pkg.name}`);
+  assert(pkg.type === "module", `type=${pkg.type}`);
+  assert(pkg.sideEffects === false, "sideEffects must be false for tree-shaking");
+  const keys = [".", "./advanced", "./editor", "./chemistry", "./capabilities", "./package.json"];
+  for (const key of keys) assert(key in pkg.exports, `missing export ${key}`);
+  for (const dir of ["dist/", "docs/"]) assert(pkg.files.includes(dir), `files missing ${dir}`);
+  return `name=${pkg.name} version=${pkg.version} exports=${Object.keys(pkg.exports).length}`;
+});
+
+check("export targets exist", () => {
+  const targets = new Set();
+  for (const value of Object.values(pkg.exports)) {
+    if (typeof value === "string") targets.add(value);
+    else for (const p of Object.values(value)) if (typeof p === "string") targets.add(p);
+  }
+  for (const target of targets) {
+    assert(existsSync(join(root, target)), `missing export target ${target}`);
+  }
+  return `${targets.size} targets present`;
+});
+
+function walk(dir, root = dir) {
+  const out = [];
+  if (!existsSync(dir)) return out;
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    if (statSync(full).isDirectory()) out.push(...walk(full, root));
+    else out.push(relative(root, full).split(sep).join("/"));
+  }
+  return out.sort();
+}
+
+/** Remove JS comments while preserving string/template literals, so hygiene
+ *  checks inspect executable content rather than prose in vendored sources. */
+function stripComments(text) {
+  let out = "";
+  let state = "code";
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    const n = text[i + 1];
+    if (state === "code") {
+      if (c === "/" && n === "/") { state = "line"; out += "  "; i += 2; continue; }
+      if (c === "/" && n === "*") { state = "block"; out += "  "; i += 2; continue; }
+      if (c === "'" || c === '"' || c === "`") state = c;
+      out += c; i++; continue;
+    }
+    if (state === "line") {
+      if (c === "\n") { state = "code"; out += "\n"; } else out += " ";
+      i++; continue;
+    }
+    if (state === "block") {
+      if (c === "*" && n === "/") { state = "code"; out += "  "; i += 2; continue; }
+      out += c === "\n" ? "\n" : " ";
+      i++; continue;
+    }
+    out += c;
+    if (c === "\\") { out += n ?? ""; i += 2; continue; }
+    if (c === state) state = "code";
+    i++;
+  }
+  return out;
+}
+
+check("vendored tree is byte-identical", () => {
+  const sourceRoot = join(root, "src", "vendor");
+  const distRoot = join(root, "dist", "vendor");
+  assert(existsSync(sourceRoot), "src/vendor missing");
+  assert(existsSync(distRoot), "dist/vendor missing (run npm run build)");
+  const sourceFiles = walk(sourceRoot);
+  const distFiles = walk(distRoot);
+  assert(JSON.stringify(sourceFiles) === JSON.stringify(distFiles),
+    `vendor file lists differ: src=${sourceFiles.length} dist=${distFiles.length}`);
+  for (const file of sourceFiles) {
+    const a = readFileSync(join(sourceRoot, file));
+    const b = readFileSync(join(distRoot, file));
+    assert(a.equals(b), `vendor file drifted: ${file}`);
+  }
+  return `${sourceFiles.length} vendored files match upstream bytes`;
+});
+
+const BROWSER_FILES = [
+  "dist/index.js", "dist/advanced.js", "dist/editor.js",
+  "dist/chemistry.js", "dist/capabilities.js", "dist/discovery.js",
+  "dist/errors.js", "dist/loader.js", "dist/handles.js",
+  "dist/types.js", "dist/version.js", "dist/capabilities-data.js",
+  "dist/webgpu-session.js", "dist/wasm-runtime.js", "dist/native-session.js",
+  "dist/vendor/platform/web/webgpu_backend.js",
+  "dist/vendor/platform/web/m27_render_interop.js",
+  "dist/vendor/platform/web/m26_recorder.js",
+  "dist/vendor/platform/web/m28_kernel_engine.js",
+  "dist/vendor/platform/web/m28_wgsl_structural.js",
+  "dist/vendor/platform/web/m29_streaming_world.js",
+  "dist/vendor/platform/web/m29_network_provider.js",
+  "dist/vendor/platform/web/m29_fem_partition.js",
+  "dist/vendor/platform/web/m30_sparse_fluid.js",
+  "dist/vendor/platform/web/m30_fluid_engine.js",
+  "dist/vendor/platform/web/m30_numerics_ref.js",
+  "dist/vendor/platform/web/pxw_chemistry.js",
+  "dist/vendor/platform/web/pxw_chemistry_advanced.js",
+  "dist/vendor/platform/web/pxw_chemistry_contract.js",
+  "dist/vendor/platform/web/pxw_chemistry_backend.js",
+];
+
+check("browser entries have no Node builtins or absolute paths", () => {
+  const builtin = /["']node:[a-z_]+["']|require\s*\(/;
+  const absolute = /[A-Za-z]:\\|file:\/\/\/[A-Za-z]:|\/home\/|\/usr\/|\/tmp\/|http:\/\/localhost|http:\/\/127\.0\.0\.1/;
+  for (const file of BROWSER_FILES) {
+    const full = join(root, file);
+    assert(existsSync(full), `missing browser file ${file}`);
+    const text = stripComments(readFileSync(full, "utf8"));
+    assert(!builtin.test(text), `Node builtin in browser file ${file}`);
+    assert(!absolute.test(text), `absolute path / server route in browser file ${file}`);
+  }
+  return `${BROWSER_FILES.length} files clean`;
+});
+
+check("chemistry bridge is only dynamically imported", () => {
+  const file = join(root, "dist/vendor/platform/web/pxw_chemistry_advanced.js");
+  const lines = readFileSync(file, "utf8").split(/\r?\n/);
+  for (const line of lines) {
+    if (!line.includes("chem_advanced_bridge.mjs")) continue;
+    assert(!/^\s*(?:import|export)\b/.test(line), `static bridge import: ${line.trim()}`);
+  }
+  return "Node bridge absent from static import graph";
+});
+
+check("public entries have no private vendor static imports", () => {
+  const files = [
+    "dist/index.js", "dist/advanced.js", "dist/editor.js",
+    "dist/capabilities.js", "dist/discovery.js", "dist/webgpu-session.js",
+    "dist/wasm-runtime.js", "dist/native-session.js",
+  ];
+  const staticImport = /\b(?:import|export)\b[^\n]*?\bfrom\s*["']\.\/vendor\//;
+  for (const file of files) {
+    const text = readFileSync(join(root, file), "utf8");
+    assert(!staticImport.test(text), `static vendor import in ${file}`);
+  }
+  return `${files.length} entries use lazy loadModule only`;
+});
+
+// ---- runtime capability inventory -----------------------------------------
+const capUrl = pathToFileURL(join(root, "dist", "capabilities.js")).href;
+const chemUrl = pathToFileURL(join(root, "dist", "chemistry.js")).href;
+let caps, chem;
+try {
+  caps = await import(capUrl);
+  chem = await import(chemUrl);
+  check("capability modules load without Node-only side effects", () => "ESM import succeeded");
+} catch (error) {
+  check("capability modules load without Node-only side effects", () => { throw error; });
+}
+
+if (caps) {
+  check("chemistry masks are exact", () => {
+    const expected = {
+      NATIVE_CPU: 0x180f, NATIVE_GPU: 0x080d, BROWSER_GPU: 0x180f,
+      WASM_HOST: 0x180f, CANTERA_ORACLE: 0x1fdf,
+    };
+    const actual = caps.CHEMISTRY_VERIFIED_MASKS;
+    for (const [key, bit] of Object.entries(expected)) {
+      assert(actual[key] === bit, `${key}=0x${(actual[key] ?? -1).toString(16)}, expected 0x${bit.toString(16)}`);
+    }
+    return Object.entries(actual).map(([k, v]) => `${k}=0x${v.toString(16)}`).join(" ");
+  });
+
+  check("withheld NATIVE_GPU capabilities are preserved", () => {
+    const expected = [
+      "THERMO", "JACOBIAN", "SURFACE_KINETICS", "CONST_VOLUME_REACTOR",
+      "CONST_PRESSURE_REACTOR", "CSTR", "PFR", "SENSITIVITY",
+      "ENERGY_EXCHANGE", "DEVICE_BUFFER_ABI",
+    ];
+    const list = caps.CHEMISTRY_WITHHELD_NATIVE_GPU;
+    for (const bit of expected) assert(list.includes(bit), `missing withheld bit ${bit}`);
+    return `${list.length} withheld bits`;
+  });
+
+  check("gate markers are quoted, not invented", () => {
+    const required = [
+      "M19_WASM_SHAPE_SNAPSHOT_PASS", "M24_WEBGPU_ROLLBACK_PASS",
+      "M26_M27_INTEGRATION_PASS", "PHYSX_M30_GPU_CHEMISTRY_PASS",
+      "OPERATION_CHEM_CLOSURE_PASS",
+    ];
+    for (const marker of required) assert(caps.GATE_MARKERS.includes(marker), `missing gate ${marker}`);
+    return `${caps.GATE_MARKERS.length} gate markers`;
+  });
+
+  check("every inventory entry cites production evidence", () => {
+    const inventory = caps.getCapabilities();
+    assert(inventory.entries.length > 0, "empty inventory");
+    for (const entry of inventory.entries) {
+      assert(/^[\w./-]+\.(?:h|js|mjs|py|c|cpp|sh|ts):\d+(?:[,\-]\d+)*$/.test(entry.source),
+        `entry ${entry.id} has non-production source: ${entry.source}`);
+      assert(entry.gate && entry.limitation && typeof entry.verified === "boolean",
+        `entry ${entry.id} is incomplete`);
+      assert(entry.verified === true, `entry ${entry.id} is not verified`);
+    }
+    return `${inventory.entries.length} entries, all verified with file:line citations`;
+  });
+}
+
+if (chem) {
+  check("chemistry public API and withheld enforcement", () => {
+    for (const name of ["pxwChemCreate", "pxwChemCapsFor", "capabilitiesFor",
+      "assertCapability", "createChemistry", "chemistryStatus", "PXW_CHEM_BACKEND"]) {
+      assert(name in chem, `missing chemistry export ${name}`);
+    }
+    const gpu = chem.PXW_CHEM_BACKEND.NATIVE_GPU;
+    const info = chem.capabilitiesFor(gpu);
+    assert(info.caps === 0x080d, `NATIVE_GPU caps=0x${info.caps.toString(16)}`);
+    assert(info.withheld.includes("DEVICE_BUFFER_ABI"), "device-buffer bit not withheld");
+    let refused = false;
+    try { chem.assertCapability(gpu, chem.PXW_CHEM_CAPS.THERMO); }
+    catch { refused = true; }
+    assert(refused, "assertCapability did not refuse withheld THERMO on NATIVE_GPU");
+    return "NATIVE_GPU=0x080d, withheld enforced";
+  });
+}
+
+const failed = results.filter((r) => !r.ok);
+for (const result of results) {
+  console.log(`${result.ok ? "PASS" : "FAIL"}  ${result.name}${result.detail ? ` — ${result.detail}` : ""}`);
+}
+console.log(`\nverify-package: ${results.length - failed.length}/${results.length} checks passed.`);
+if (failed.length) process.exit(1);
