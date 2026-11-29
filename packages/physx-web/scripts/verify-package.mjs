@@ -36,7 +36,8 @@ check("manifest identity", () => {
   for (const key of keys) assert(key in pkg.exports, `missing export ${key}`);
   // M31.1 / M31.2 additive optional entry points (frozen M31 keys above unchanged).
   const optionalKeys = ["./rendering", "./assets", "./lighting", "./animation",
-    "./pathtracing", "./bvh", "./geometry", "./navigation", "./audio", "./project"];
+    "./pathtracing", "./bvh", "./geometry", "./navigation", "./audio", "./project",
+    "./reconstruction"];
   for (const key of optionalKeys) assert(key in pkg.exports, `missing optional export ${key}`);
   for (const dir of ["dist/", "docs/"]) assert(pkg.files.includes(dir), `files missing ${dir}`);
   return `name=${pkg.name} version=${pkg.version} exports=${Object.keys(pkg.exports).length}`;
@@ -138,7 +139,7 @@ const BROWSER_FILES = [
   "dist/rendering.js", "dist/assets.js", "dist/lighting.js",
   "dist/animation.js", "dist/pathtracing.js", "dist/bvh.js",
   "dist/geometry.js", "dist/navigation.js", "dist/audio.js",
-  "dist/project.js",
+  "dist/project.js", "dist/reconstruction.js",
 ];
 
 check("browser entries have no Node builtins or absolute paths", () => {
@@ -183,8 +184,9 @@ check("optional entries never statically import third-party engines", () => {
     "dist/rendering.js", "dist/assets.js", "dist/lighting.js",
     "dist/animation.js", "dist/pathtracing.js", "dist/bvh.js",
     "dist/geometry.js", "dist/navigation.js", "dist/audio.js", "dist/project.js",
+    "dist/reconstruction.js",
   ];
-  const heavy = /["'](?:three(?:\/[A-Za-z0-9._/-]+)?|three-gpu-pathtracer|three-mesh-bvh|xatlas-web|manifold-3d|@recast-navigation\/[A-Za-z0-9._/-]+|recast-navigation|meshoptimizer|draco3d|ktx-parse|bitecs)["']/;
+  const heavy = /["'](?:three(?:\/[A-Za-z0-9._/-]+)?|three-gpu-pathtracer|three-mesh-bvh|xatlas-web|manifold-3d|@recast-navigation\/[A-Za-z0-9._/-]+|recast-navigation|meshoptimizer|draco3d|ktx-parse|bitecs|denoiser|@pmndrs\/upscaler)["']/;
   const staticImport = /\b(?:import|export)\b[^\n]*?\bfrom\s*["'][^"']+["']/g;
   for (const file of optional) {
     const full = join(root, file);

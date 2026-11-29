@@ -48,6 +48,13 @@ export interface PathTracerTelemetry {
   resetCalls: number;
   cameraUpdates: number;
   disposeCalls: number;
+  /** Hooks forwarded to the upstream path tracer by reconstruction. */
+  denoiserAttachments: number;
+  upscalerAttachments: number;
+  /** Domain-level resets explicitly reported by the host (camera cut, seek, ...). */
+  reconstructionResets: number;
+  denoiseRequests: number;
+  upscaleRequests: number;
 }
 
 export interface PathTracer {
@@ -60,6 +67,18 @@ export interface PathTracer {
   updateCamera(): void;
   /** Discard the accumulated image and start over. */
   reset(): void;
+  /**
+   * Attach an optional reconstruction denoiser pass (e.g. from
+   * `physx-web/reconstruction`). Forwarding never creates a device or renderer;
+   * the pass is attached to the single upstream WebGPUPathTracer instance.
+   */
+  setDenoiser(denoiser: any): void;
+  /** Attach an optional reconstruction upscaler pass. */
+  setUpscaler(upscaler: any): void;
+  /** Current render target size and accumulated sample count, when available. */
+  getRenderInfo(): { width: number; height: number; samples: number };
+  /** Report a domain-level reconstruction history reset (camera cut, seek, edit). */
+  noteReconstructionReset(reason: string): void;
   dispose(): void;
   getStatus(): PathTracingStatus;
   /** Counts work done by this wrapper. No GPU readback is performed here. */
@@ -246,7 +265,41 @@ export async function createPathTracer(
   let disposed = false;
   const telemetry: PathTracerTelemetry = {
     renderCalls: 0, qualityChanges: 0, resetCalls: 0, cameraUpdates: 0, disposeCalls: 0,
+    denoiserAttachments: 0, upscalerAttachments: 0, reconstructionResets: 0,
+    denoiseRequests: 0, upscaleRequests: 0,
   };
+  /** Latest render size / accumulated sample count reported by the upstream tracer. */
+  let renderInfo = { width: 0, height: 0, samples: 0 };
+  const readRenderInfo = () => {
+    const w = Number(instance?.renderTarget?.width ?? instance?.width ?? 0);
+    const h = Number(instance?.renderTarget?.height ?? instance?.height ?? 0);
+    const s = Number(instance?.sampleCount ?? instance?._sampleCount ?? 0);
+    renderInfo = {
+      width: Number.isFinite(w) ? w : 0,
+      height: Number.isFinite(h) ? h : 0,
+      samples: Number.isFinite(s) ? s : 0,
+    };
+    return renderInfo;
+  };
+  /** Mirror the upstream hook semantics without ever touching the shared device. */
+  function attachPass(kind: "denoiser" | "upscaler", pass: any): void {
+    if (disposed) return;
+    if (kind === "denoiser") {
+      // WebGPUPathTracer.setDenoiser() calls reset(), rebinds the 'progress'
+      // listener, inits the pass on the shared renderer and restarts accumulation.
+      try {
+        if (typeof instance?.setDenoiser === "function") instance.setDenoiser(pass);
+        else if (pass && typeof pass.init === "function") pass.init(shared);
+      } catch { /* best effort; never fabricate a result */ }
+      telemetry.denoiserAttachments += 1;
+    } else {
+      try {
+        if (typeof instance?.setUpscaler === "function") instance.setUpscaler(pass);
+        else if (pass && typeof pass.init === "function") void pass.init(shared);
+      } catch { /* best effort */ }
+      telemetry.upscalerAttachments += 1;
+    }
+  }
 
   function applyQuality(next: PathTracingQuality): void {
     const profile = QUALITY_PROFILES[next];
@@ -274,6 +327,7 @@ export async function createPathTracer(
       telemetry.renderCalls += 1;
       const fn = instance?.renderSample ?? instance?.render;
       if (typeof fn === "function") fn.call(instance);
+      readRenderInfo();
     },
     updateCamera(): void {
       if (disposed) return;
@@ -286,6 +340,26 @@ export async function createPathTracer(
       telemetry.resetCalls += 1;
       const fn = instance?.reset;
       if (typeof fn === "function") fn.call(instance);
+    },
+    setDenoiser(denoiser: any): void {
+      if (disposed) return;
+      attachPass("denoiser", denoiser);
+      telemetry.denoiseRequests += 1;
+    },
+    setUpscaler(upscaler: any): void {
+      if (disposed) return;
+      attachPass("upscaler", upscaler);
+      telemetry.upscaleRequests += 1;
+    },
+    getRenderInfo(): { width: number; height: number; samples: number } {
+      if (disposed) return { width: 0, height: 0, samples: 0 };
+      return { ...readRenderInfo() };
+    },
+    noteReconstructionReset(reason: string): void {
+      if (disposed) return;
+      telemetry.reconstructionResets += 1;
+      // Report at status level only; never fabricate a VERIFIED status.
+      void reason;
     },
     dispose(): void {
       if (disposed) return;

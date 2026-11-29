@@ -79,6 +79,14 @@ const required = [
   "dist/editor.js", "dist/editor.d.ts",
   "dist/chemistry.js", "dist/chemistry.d.ts",
   "dist/capabilities.js", "dist/capabilities.d.ts",
+  // M31.3 reconstruction amendment: the optional browser WebGPU
+  // denoise/upscale entry and its same-origin OIDN weights.
+  "dist/reconstruction.js", "dist/reconstruction.d.ts",
+  "dist/vendor/reconstruction/NOTICE.md",
+  "dist/vendor/reconstruction/tzas/rt_hdr_calb_cnrm_small.tza",
+  "dist/vendor/reconstruction/tzas/rt_hdr_small.tza",
+  "dist/vendor/reconstruction/tzas/rt_hdr_calb_cnrm.tza",
+  "dist/vendor/reconstruction/tzas/rt_ldr_small.tza",
   "dist/vendor/wasm/physx-web.js", "dist/vendor/wasm/physx-web.wasm",
   "dist/decoders/draco/draco_wasm_wrapper.js", "dist/decoders/draco/draco_decoder.wasm",
   "dist/decoders/basis/basis_transcoder.js", "dist/decoders/basis/basis_transcoder.wasm",

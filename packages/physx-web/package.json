@@ -56,6 +56,10 @@
       "types": "./dist/pathtracing.d.ts",
       "default": "./dist/pathtracing.js"
     },
+    "./reconstruction": {
+      "types": "./dist/reconstruction.d.ts",
+      "default": "./dist/reconstruction.js"
+    },
     "./bvh": {
       "types": "./dist/bvh.d.ts",
       "default": "./dist/bvh.js"
@@ -99,8 +103,10 @@
     "typescript": "5.6.3"
   },
   "optionalDependencies": {
+    "@pmndrs/upscaler": "0.5.0",
     "@recast-navigation/core": "0.44.0",
     "@recast-navigation/generators": "0.44.0",
+    "denoiser": "2.1.0",
     "draco3d": "1.5.9",
     "ktx-parse": "2.0.0",
     "manifold-3d": "3.5.5",

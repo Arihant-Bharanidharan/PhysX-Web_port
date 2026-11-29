@@ -302,11 +302,12 @@ async function sweepGate(tag, startedAt) {
 const NEW_SRC = [
   "rendering.ts", "assets.ts", "lighting.ts", "animation.ts", "pathtracing.ts",
   "bvh.ts", "geometry.ts", "navigation.ts", "audio.ts", "project.ts",
+  "reconstruction.ts",
 ].map((f) => `packages/physx-web/src/${f}`);
 
 function auditGate() {
   const problems = [];
-  const forbidden = /\bfrom\s+["'](three|three-gpu-pathtracer|three-mesh-bvh|manifold-3d|recast-navigation|@recast-navigation|xatlas-web|draco3d|meshoptimizer|bitecs|ktx-parse)(\/|["'])/;
+  const forbidden = /\bfrom\s+["'](three|three-gpu-pathtracer|three-mesh-bvh|manifold-3d|recast-navigation|@recast-navigation|xatlas-web|draco3d|meshoptimizer|bitecs|ktx-parse|denoiser|@pmndrs\/upscaler)(\/|["'])/;
   const srcDir = path.join(PKG, "src");
   for (const file of fs.readdirSync(srcDir).filter((f) => f.endsWith(".ts"))) {
     const lines = fs.readFileSync(path.join(srcDir, file), "utf8").split(/\r?\n/);
@@ -447,6 +448,12 @@ const ALL_GATES = [
     [...NEW_SRC, "packages/physx-web/src/editor.ts", "packages/physx-web/dist",
       "examples/m31-2-auxiliary-lab", "scripts/m31_2_auxiliary_engine_driver.mjs",
       "scripts/m31_browser_gate.mjs", "scripts/lib_gate_runner.mjs", "packages/physx-web/package.json"],
+    (r) => /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), true),
+  nodeGate("m31-3-driver", "M31.3 real-browser reconstruction driver",
+    [path.join(REPO, "scripts", "m31_reconstruction_driver.mjs")], REPO,
+    [...NEW_SRC, "packages/physx-web/dist", "examples/m31-3-reconstruction-lab",
+      "scripts/m31_reconstruction_driver.mjs", "scripts/m31_browser_gate.mjs",
+      "scripts/lib_gate_runner.mjs", "packages/physx-web/package.json"],
     (r) => /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), true),
   {
     id: "pack", label: "Canonical npm tarball", tag: "m31-tgt-pack", gpu: false,
