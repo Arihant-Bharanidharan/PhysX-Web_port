@@ -212,6 +212,16 @@ try {
   assert.deepEqual(calls.ratioCalls, [2], "setPixelRatio forwarded to renderer");
   assert.equal(calls.renderCalls.length, 1, "render forwarded once");
 
+  // A real RenderPipeline attached by lighting.applyPostProcessing must drive
+  // render(); the raw renderer.render() must NOT be called in that case.
+  let pipelineRenderCalls = 0;
+  handle.renderer.__physxRenderPipeline = { render() { pipelineRenderCalls += 1; } };
+  handle.render();
+  assert.equal(pipelineRenderCalls, 1, "attached RenderPipeline.render() was called");
+  assert.equal(calls.renderCalls.length, 1, "raw renderer.render() bypassed while pipeline attached");
+  assert.equal(handle.getTransferTelemetry().renderCalls, 2, "pipeline render still counted in telemetry");
+  delete handle.renderer.__physxRenderPipeline;
+
   await assert.rejects(
     () => rendering.createThreeRenderer({ canvas: {}, load }),
     (error) => error.code === "SECOND_RENDERER_REJECTED",

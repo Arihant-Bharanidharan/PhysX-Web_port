@@ -46,6 +46,20 @@ const vendorSource = join(root, "src", "vendor");
 if (!existsSync(vendorSource)) fail("src/vendor is missing");
 cpSync(vendorSource, join(dist, "vendor"), { recursive: true });
 
+// Ship the compression decoders that three.js itself distributes so loaders
+// never fall back to a mandatory CDN. `assets.ts` derives their served URLs
+// from `import.meta.url` (dist/decoders/...), which keeps built files free of
+// absolute paths and server routes.
+const decoderSource = join(root, "node_modules", "three", "examples", "jsm", "libs");
+const decoderPairs = [
+  [join(decoderSource, "draco", "gltf"), join(dist, "decoders", "draco")],
+  [join(decoderSource, "basis"), join(dist, "decoders", "basis")],
+];
+for (const [from, to] of decoderPairs) {
+  if (!existsSync(from)) fail(`three.js decoder directory is missing: ${from}`);
+  cpSync(from, to, { recursive: true });
+}
+
 // Assert each declared export resolves to a real built file.
 const targets = new Set();
 for (const value of Object.values(pkg.exports)) {
@@ -66,6 +80,8 @@ const required = [
   "dist/chemistry.js", "dist/chemistry.d.ts",
   "dist/capabilities.js", "dist/capabilities.d.ts",
   "dist/vendor/wasm/physx-web.js", "dist/vendor/wasm/physx-web.wasm",
+  "dist/decoders/draco/draco_wasm_wrapper.js", "dist/decoders/draco/draco_decoder.wasm",
+  "dist/decoders/basis/basis_transcoder.js", "dist/decoders/basis/basis_transcoder.wasm",
   "dist/vendor/platform/web/pxw_chemistry.js",
   "dist/vendor/scripts/chem_advanced_bridge.mjs",
   "dist/vendor/tools/chemistry/chem_advanced.py",

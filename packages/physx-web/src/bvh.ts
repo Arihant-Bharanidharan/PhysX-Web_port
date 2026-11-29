@@ -236,8 +236,38 @@ export async function buildVisualBVH(
       const positionCount = geometry?.attributes?.position?.count;
       const triangles = indexCount != null ? Number(indexCount) / 3
         : positionCount != null ? Number(positionCount) / 3 : null;
-      const nodes = bvh?.nodeCount != null ? Number(bvh.nodeCount) : null;
-      const depth = bvh?.depth != null ? Number(bvh.depth) : null;
+
+      // Use only SUPPORTED upstream inspection APIs. three-mesh-bvh exposes
+      // getBVHExtremes(bvh): ExtremeInfo[] with per-root nodeCount / depth;
+      // never invent node counts from private buffers or assumptions.
+      let nodes: number | null = null;
+      let depth: number | null = null;
+      const extremesFn = (mod as { getBVHExtremes?: (target: any) => any }).getBVHExtremes;
+      if (typeof extremesFn === "function") {
+        try {
+          const extremes = extremesFn(bvh);
+          if (Array.isArray(extremes) && extremes.length > 0) {
+            let total = 0;
+            let maxDepth = 0;
+            for (const info of extremes) {
+              total += Number(info?.nodeCount ?? 0);
+              const d = Number(info?.depth?.max ?? -1);
+              if (Number.isFinite(d) && d > maxDepth) maxDepth = d;
+            }
+            nodes = total;
+            depth = maxDepth;
+          }
+        } catch {
+          nodes = null;
+          depth = null;
+        }
+      } else if (bvh?.nodeCount != null || bvh?.depth != null) {
+        // Injected/stub implementations may expose their own counts directly.
+        // For real three-mesh-bvh 0.10.0 those instance fields do NOT exist, so
+        // this branch is never taken in production and no value is fabricated.
+        nodes = bvh?.nodeCount != null ? Number(bvh.nodeCount) : null;
+        depth = bvh?.depth != null ? Number(bvh.depth) : null;
+      }
       return { triangles, nodes, depth, generatedBy: "three-mesh-bvh", advisoryOnly: true };
     },
 

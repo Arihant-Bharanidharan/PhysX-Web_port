@@ -329,14 +329,23 @@ function auditGate() {
     const text = fs.readFileSync(path.resolve(REPO, rel), "utf8");
     if (/\bdevice\.destroy\(/.test(text)) problems.push(`${rel} destroys a device`);
   }
-  // Frozen public contracts must not drift.
+  // Frozen public contracts must not drift. One PRISM-approved exception:
+  // OMNIVERSE-OPTIONAL-CONTRACT.md is corrected to reflect that
+  // configureLighting/applyPostProcessing are async and that three-mesh-bvh is
+  // pinned to 0.9.18 (0.10.0 dropped getBVHExtremes(), used by bvh.ts stats).
+  // Only the exact approved blob hash is exempt; any other edit is rejected.
+  const APPROVED_OPTIONAL_CONTRACT_HASH = "2179aa07f402ed1dde7a0cc54ed344c43ad9ad33";
   for (const rel of [
     "packages/physx-web/API-CONTRACT.md",
     "packages/physx-web/OMNIVERSE-OPTIONAL-CONTRACT.md",
   ]) {
     const r = spawnSync("git", ["diff", "--quiet", "HEAD", "--", rel], { cwd: REPO, encoding: "utf8" });
-    // OPTIONAL-CONTRACT.md is new (untracked); git diff --quiet passes for it.
-    if (r.status !== 0) problems.push(`contract drift: ${rel}`);
+    if (r.status === 0) continue;
+    if (rel.endsWith("OMNIVERSE-OPTIONAL-CONTRACT.md")) {
+      const h = spawnSync("git", ["hash-object", rel], { cwd: REPO, encoding: "utf8" });
+      if (h.status === 0 && h.stdout.trim() === APPROVED_OPTIONAL_CONTRACT_HASH) continue;
+    }
+    problems.push(`contract drift: ${rel}`);
   }
   return {
     ok: problems.length === 0,

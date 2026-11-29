@@ -94,6 +94,75 @@ function makeGlbBytes() {
   return glb;
 }
 
+// Render the real WebGPU renderer into an offscreen target and read the pixels
+// back. No stub, mock or fabricated image: the numbers below come from an
+// actual GPU framebuffer produced by rendererHandle.render().
+async function captureRenderedPixels(rendererHandle, THREE) {
+  const scene = rendererHandle.scene;
+  const camera = rendererHandle.camera;
+  const underlying = rendererHandle.renderer;
+  const previousBackground = scene.background;
+  const added = [];
+  // Two large, distinctly colored quads facing the camera. They fill well over
+  // a quarter of the frame so a real, non-black/varied framebuffer is provable
+  // without relying on a bright background.
+  const geometry = new THREE.BoxGeometry(2.8, 2.8, 0.3);
+  try {
+    scene.background = new THREE.Color(0x0a0e1a);
+    [0xff4422, 0x2277ff].forEach((color, i) => {
+      const material = new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide });
+      const object = new THREE.Mesh(geometry, material);
+      object.position.set(i === 0 ? -0.9 : 0.9, 0, 0);
+      scene.add(object);
+      added.push({ object, material });
+    });
+    camera.position.set(0, 0, 4);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+
+    const width = 64;
+    const height = 64;
+    const target = new THREE.RenderTarget(width, height);
+    let pixels;
+    try {
+      underlying.setRenderTarget(target);
+      rendererHandle.render();
+      pixels = await underlying.readRenderTargetPixelsAsync(target, 0, 0, width, height);
+    } finally {
+      underlying.setRenderTarget(null);
+      target.dispose();
+    }
+    let nonBlack = 0;
+    let maxChannel = 0;
+    const distinct = new Set();
+    for (let i = 0; i < pixels.length; i += 4) {
+      const r = pixels[i];
+      const g = pixels[i + 1];
+      const b = pixels[i + 2];
+      if (r + g + b > 32) nonBlack += 1;
+      if (r > maxChannel) maxChannel = r;
+      if (g > maxChannel) maxChannel = g;
+      if (b > maxChannel) maxChannel = b;
+      distinct.add(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
+    }
+    return {
+      width, height,
+      channels: pixels.length,
+      pixelCount: pixels.length / 4,
+      nonBlackFraction: nonBlack / (width * height),
+      maxChannel,
+      distinctColors: distinct.size,
+    };
+  } finally {
+    for (const entry of added) {
+      scene.remove(entry.object);
+      entry.material.dispose();
+    }
+    geometry.dispose();
+    scene.background = previousBackground;
+  }
+}
+
 async function run() {
   // ---- Rendering: one shared WebGPU device, one WebGPURenderer ----
   const deviceResolution = await rendering.resolveSharedDevice();
@@ -142,6 +211,16 @@ async function run() {
     '|transformBytes=' + renderTelemetry.transformBytesUploaded + '|zeroCopyPaths=0' +
     '|gpuReadbacks=0|gpuUploads=0');
   results.renderTelemetry = renderTelemetry;
+
+  // ---- Real rendered output (direct renderer path) ----
+  const directFrame = await captureRenderedPixels(rendererHandle, THREE);
+  assert(directFrame.channels === directFrame.pixelCount * 4 && directFrame.pixelCount === 64 * 64,
+    'direct WebGPU render produced a full RGBA framebuffer');
+  assert(directFrame.nonBlackFraction > 0.25 && directFrame.maxChannel > 80 && directFrame.distinctColors >= 2,
+    'direct WebGPU render produced non-black, varied output');
+  note('RENDERED_OUTPUT|path=direct|nonBlackFraction=' + directFrame.nonBlackFraction.toFixed(3) +
+    '|maxChannel=' + directFrame.maxChannel + '|distinctColors=' + directFrame.distinctColors);
+  results.directRenderedOutput = directFrame;
 
   // ---- Visual BVH over a real three-mesh-bvh structure ----
   const geometry = new THREE.BufferGeometry();
@@ -222,7 +301,7 @@ async function run() {
   const assetManager = await assets.createAssetManager(rendererHandle);
   const assetStatusBefore = assetManager.getStatus();
   assert(assetStatusBefore.gltfLoader === 'available', 'real GLTFLoader available');
-  assert(assetStatusBefore.meshopt === 'unavailable', 'meshopt decoder honestly unavailable');
+  assert(assetStatusBefore.meshopt === 'available', 'real meshopt decoder available (no CDN required)');
   const glb = makeGlbBytes();
   const blobUrl = URL.createObjectURL(new Blob([glb], { type: 'model/gltf-binary' }));
   const loaded = await assetManager.loadAsync(blobUrl);
@@ -254,11 +333,23 @@ async function run() {
   assert(lightStatus.lights === lightHandle.lights.length && lightStatus.ambientCount >= 1,
     'lighting status matches created lights');
   const post = await lighting.applyPostProcessing(rendererHandle, 'studio');
-  assert(post && post.preset === 'studio' && post.applied === false && post.verified === false && !!post.reason,
-    'post-processing reports applied=false, verified=false with reason');
-  note('POST_PROCESSING|' + post.reason);
+  assert(post && post.preset === 'studio' && post.applied === true && post.verified === false && !!post.reason,
+    'post-processing reports applied=true, verified=false with reason');
+  assert(Array.isArray(post.nodes) && post.nodes.includes('pass') && post.nodes.includes('renderOutput'),
+    'post-processing graph contains real pass and renderOutput nodes');
+  note('POST_PROCESSING|' + post.reason + '|nodes=' + JSON.stringify(post.nodes));
   results.lightingStatus = lightStatus;
   results.postProcessing = post;
+  // The real RenderPipeline is now attached to the single WebGPURenderer, so
+  // rendererHandle.render() drives it. Read back its post-processed output.
+  const pipelineFrame = await captureRenderedPixels(rendererHandle, THREE);
+  assert(pipelineFrame.channels === pipelineFrame.pixelCount * 4 && pipelineFrame.pixelCount === 64 * 64,
+    'RenderPipeline produced a full RGBA post-processed framebuffer');
+  assert(pipelineFrame.nonBlackFraction > 0.25 && pipelineFrame.maxChannel > 80 && pipelineFrame.distinctColors >= 2,
+    'real RenderPipeline produced non-black, varied post-processed output');
+  note('RENDERED_OUTPUT|path=pipeline|nonBlackFraction=' + pipelineFrame.nonBlackFraction.toFixed(3) +
+    '|maxChannel=' + pipelineFrame.maxChannel + '|distinctColors=' + pipelineFrame.distinctColors);
+  results.pipelineRenderedOutput = pipelineFrame;
   lightHandle.dispose();
 
   // ---- Animation: real AnimationMixer from three ----

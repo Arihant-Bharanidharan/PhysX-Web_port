@@ -411,7 +411,12 @@ export async function createThreeRenderer(options: RendererOptions): Promise<Ren
 
     render(): void {
       assertActive();
-      if (typeof renderer.render === "function") renderer.render(scene, camera);
+      // When lighting.applyPostProcessing has attached a real RenderPipeline,
+      // the application MUST drive that pipeline instead of renderer.render()
+      // (three's documented requirement). Otherwise fall back to a plain render.
+      const pipeline = (renderer as { __physxRenderPipeline?: { render?: () => void } }).__physxRenderPipeline;
+      if (pipeline && typeof pipeline.render === "function") pipeline.render();
+      else if (typeof renderer.render === "function") renderer.render(scene, camera);
       telemetry.renderCalls += 1;
     },
 

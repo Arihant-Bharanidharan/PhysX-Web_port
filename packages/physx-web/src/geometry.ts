@@ -5,10 +5,14 @@
  * file evaluates no vendor code. All structural types below are declared
  * locally: this lane does not import from another optional lane.
  *
- * `createCollider()` returns a plain triangle-mesh *descriptor*. The current
- * SDK exposes no mesh-cooking/collider construction entry point, so this module
- * never pretends to have cooked a PhysX shape: the host must feed the descriptor
- * to an existing PhysX mesh-cooking API. No physics is reimplemented here.
+ * `createCollider()` now cooks a REAL collision shape: it feeds the boolean
+ * mesh into an injected `TriangleMeshCooker` (satisfied by the real
+ * `WasmSession.addTriangleMesh()`, which binds the upstream
+ * `pxwCreateTriangleMesh` C ABI). The returned `CookedCollider` carries the
+ * actual `BodyHandle` of a static, double-sided PhysX triangle-mesh actor that
+ * is already in the scene and participates in raycasts and simulation.
+ * Dynamic triangle meshes remain unsupported by the backend; no physics is
+ * reimplemented in JavaScript.
  */
 
 import { loadModule } from "./loader.js";
@@ -41,14 +45,32 @@ export interface GeometryResult extends GeometryValidation {
   readonly surfaceArea: number;
 }
 
-/** Data-only descriptor for an existing PhysX mesh-cooking API. */
-export interface ColliderDescriptor {
-  readonly kind: "triangle-mesh-descriptor";
-  readonly vertices: Float32Array;
-  readonly indices: Uint32Array;
+/** Public shape of a body handle, declared locally so this optional lane does
+ *  not statically import the core. Structurally compatible with the real
+ *  `BodyHandle` returned by `WasmSession.addTriangleMesh()`. */
+export interface BodyHandleLike {
+  readonly id: number;
+  readonly generation: number;
+  readonly kind: string;
+}
+
+/** Structural cooker. The real `WasmSession.addTriangleMesh()` satisfies this;
+ *  no physics is reimplemented here. */
+export interface TriangleMeshCooker {
+  addTriangleMesh(desc: { readonly vertices: ArrayLike<number>; readonly indices: ArrayLike<number> }):
+    Promise<BodyHandleLike> | BodyHandleLike;
+}
+
+/** A real, cooked PhysX collision shape (not merely a descriptor). */
+export interface CookedCollider {
+  readonly kind: "cooked-triangle-mesh";
+  readonly body: BodyHandleLike;
+  readonly backend: string;
   readonly vertexCount: number;
   readonly triangleCount: number;
-  readonly target: "existing-physx-cooking-api";
+  /** The backend creates a STATIC double-sided actor; dynamic triangle meshes
+   *  are not supported (bindings/c/pxw_api.cpp, pxwCreateTriangleMesh). */
+  readonly staticOnly: true;
 }
 
 export interface GeometryEngine {
@@ -58,7 +80,7 @@ export interface GeometryEngine {
   volume(mesh: MeshInput): Promise<number>;
   surfaceArea(mesh: MeshInput): Promise<number>;
   validate(mesh: MeshInput): Promise<GeometryValidation>;
-  createCollider(desc: MeshInput): ColliderDescriptor;
+  createCollider(mesh: MeshInput, cooker: TriangleMeshCooker): Promise<CookedCollider>;
 }
 
 /** Typed failure for an absent/rejected optional geometry kernel. */
@@ -216,25 +238,36 @@ export function createGeometryEngine(deps: GeometryDeps = {}): Promise<GeometryE
         instance.delete();
       }
     },
-    createCollider: (desc) => {
-      if (desc.vertices.length % 3 !== 0 || desc.indices.length % 3 !== 0) {
+    createCollider: async (mesh, cooker) => {
+      if (!cooker || typeof cooker.addTriangleMesh !== "function") {
+        throw new GeometryUnavailableError("physx-cooking", "createCollider requires a TriangleMeshCooker (e.g. a real WasmSession)");
+      }
+      if (mesh.vertices.length % 3 !== 0 || mesh.indices.length % 3 !== 0) {
         throw new Error("createCollider expects flat xyz vertices and triangle indices");
       }
-      const vertexCount = desc.vertices.length / 3;
-      const triangleCount = desc.indices.length / 3;
-      for (let i = 0; i < desc.indices.length; i++) {
-        const index = desc.indices[i];
+      const vertexCount = mesh.vertices.length / 3;
+      const triangleCount = mesh.indices.length / 3;
+      for (let i = 0; i < mesh.indices.length; i++) {
+        const index = mesh.indices[i];
         if (!Number.isInteger(index) || index < 0 || index >= vertexCount) {
           throw new Error(`createCollider index ${i} is out of range`);
         }
       }
+      // Feed real triangle-soup data to the real PhysX cooking ABI.
+      const body = await cooker.addTriangleMesh({
+        vertices: Float32Array.from(mesh.vertices),
+        indices: Uint32Array.from(mesh.indices),
+      });
+      if (!body || typeof body.id !== "number") {
+        throw new GeometryUnavailableError("physx-cooking", "cooker did not return a real body handle");
+      }
       return {
-        kind: "triangle-mesh-descriptor",
-        vertices: Float32Array.from(desc.vertices),
-        indices: Uint32Array.from(desc.indices),
+        kind: "cooked-triangle-mesh",
+        body,
+        backend: "physx-cpu-wasm",
         vertexCount,
         triangleCount,
-        target: "existing-physx-cooking-api",
+        staticOnly: true as const,
       };
     },
   };

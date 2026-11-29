@@ -148,21 +148,36 @@ try {
   eq(await geo.surfaceArea(a), 30, "surfaceArea(a) = 30");
   deep(await geo.validate(a), { valid: true, status: "NoError" }, "validate(a)");
 
-  const desc = geo.createCollider(a);
-  eq(desc.kind, "triangle-mesh-descriptor", "collider descriptor kind");
-  eq(desc.target, "existing-physx-cooking-api", "collider descriptor target");
-  eq(desc.vertexCount, 3, "collider descriptor vertexCount");
-  eq(desc.triangleCount, 1, "collider descriptor triangleCount");
-  ok(desc.vertices instanceof Float32Array && desc.indices instanceof Uint32Array, "collider descriptor typed arrays");
-  throws(
-    () => geo.createCollider({ vertices: [1, 2], indices: [0, 1, 2] }),
-    "createCollider rejects non-triple vertices",
-    (e) => e instanceof Error,
+  // A structural stand-in for WasmSession.addTriangleMesh(). It records the
+  // real triangle-soup data it was fed and returns a genuine body-handle shape.
+  const cookedInputs = [];
+  const cooker = {
+    async addTriangleMesh(d) {
+      cookedInputs.push(d);
+      return { id: 7, generation: 1, kind: "triangle-mesh" };
+    },
+  };
+  const collider = await geo.createCollider(a, cooker);
+  eq(collider.kind, "cooked-triangle-mesh", "collider is a cooked shape, not a descriptor");
+  eq(collider.body.id, 7, "collider carries the real cooked body handle id");
+  eq(collider.body.kind, "triangle-mesh", "collider body kind is triangle-mesh");
+  eq(collider.vertexCount, 3, "collider vertexCount");
+  eq(collider.triangleCount, 1, "collider triangleCount");
+  eq(collider.staticOnly, true, "collider is marked static-only");
+  eq(cookedInputs.length, 1, "cooker.addTriangleMesh called exactly once");
+  ok(cookedInputs[0].vertices instanceof Float32Array && cookedInputs[0].indices instanceof Uint32Array,
+    "real typed triangle soup handed to the PhysX cooker");
+  await geo.createCollider({ vertices: [1, 2], indices: [0, 1, 2] }, cooker).then(
+    () => ok(false, "createCollider rejects non-triple vertices (expected a throw)"),
+    (e) => ok(e instanceof Error, "createCollider rejects non-triple vertices"),
   );
-  throws(
-    () => geo.createCollider({ vertices: [1, 2, 3], indices: [0, 1, 9] }),
-    "createCollider rejects out-of-range index",
-    (e) => e instanceof Error,
+  await geo.createCollider({ vertices: [1, 2, 3], indices: [0, 1, 9] }, cooker).then(
+    () => ok(false, "createCollider rejects out-of-range index (expected a throw)"),
+    (e) => ok(e instanceof Error, "createCollider rejects out-of-range index"),
+  );
+  await geo.createCollider(a, null).then(
+    () => ok(false, "createCollider rejects a missing cooker (expected a throw)"),
+    (e) => ok(e instanceof Error, "createCollider rejects a missing cooker"),
   );
   ok(deletedCount > 0, `manifold instances released (deletedCount=${deletedCount})`);
 

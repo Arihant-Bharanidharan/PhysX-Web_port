@@ -12,6 +12,7 @@ import { loadModule, VENDOR } from "./loader.js";
 import type { WasmGlueModule } from "./loader.js";
 import type {
   BackendReport,
+  TriangleMeshDesc,
   BodyDesc,
   BodyHandle,
   BodyMode,
@@ -85,6 +86,7 @@ export class WasmSession implements PhysicsSession {
   private readonly createSphere: NativeFn;
   private readonly createCapsule: NativeFn;
   private readonly createPlane: NativeFn;
+  private readonly createTriangleMesh: NativeFn;
   private readonly createGroundPlane: NativeFn;
   private readonly stepWorld: NativeFn;
   private readonly destroyBody: NativeFn;
@@ -104,6 +106,7 @@ export class WasmSession implements PhysicsSession {
     this.createSphere = bind(module, "pxwCreateSphere", ["number", "number", "number", "number", "number", "number", "number"]);
     this.createCapsule = bind(module, "pxwCreateCapsule", ["number", "number", "number", "number", "number", "number", "number", "number"]);
     this.createPlane = bind(module, "pxwCreatePlane", ["number", "number", "number", "number", "number", "number", "number"]);
+    this.createTriangleMesh = bind(module, "pxwCreateTriangleMesh", ["number", "number", "number", "number", "number"]);
     this.createGroundPlane = bind(module, "pxwCreateGroundPlane", ["number"]);
     this.stepWorld = bind(module, "pxwStep", ["number", "number"]);
     this.destroyBody = bind(module, "pxwDestroyBody", ["number", "number"]);
@@ -215,6 +218,50 @@ export class WasmSession implements PhysicsSession {
     const body = this.createPlane(this.world, position[0], position[1], position[2], 0, 1, 0);
     if (!body) throw new CapabilityError("wasm.addGroundPlane", "pxwCreatePlane returned a null body handle");
     return this.handles.create(body, "plane");
+  }
+
+  /** Cook a real, STATIC, double-sided PhysX triangle mesh through the
+   *  upstream `pxwCreateTriangleMesh` C ABI. The returned handle is a real
+   *  collision actor already added to the scene, so it is hit by `raycast()`
+   *  and participates in simulation. Dynamic triangle meshes are NOT exposed
+   *  by the backend (see bindings/c/pxw_api.cpp). */
+  async addTriangleMesh(desc: TriangleMeshDesc): Promise<BodyHandle> {
+    this.assertAlive();
+    const vertices = desc.vertices;
+    const indices = desc.indices;
+    const vertexCount = Math.floor(vertices.length / 3);
+    const triangleCount = Math.floor(indices.length / 3);
+
+    // Mirror the C ABI guards so we fail closed before allocating heap space.
+    if (vertexCount < 3 || vertexCount > 100000 || triangleCount < 1 || triangleCount > 100000) {
+      throw new CapabilityError("wasm.addTriangleMesh", "vertex/triangle count outside supported 3..100000 range");
+    }
+    for (let i = 0; i < vertexCount * 3; i += 1) {
+      if (!Number.isFinite(vertices[i])) {
+        throw new CapabilityError("wasm.addTriangleMesh", "vertex coordinates must be finite");
+      }
+    }
+    for (let i = 0; i < triangleCount * 3; i += 1) {
+      const index = indices[i];
+      if (!Number.isInteger(index) || index < 0 || index >= vertexCount) {
+        throw new CapabilityError("wasm.addTriangleMesh", "triangle index out of range");
+      }
+    }
+
+    const vertexBytes = vertices.length * 4;
+    const pointer = this.scratch(vertexBytes + indices.length * 4);
+    const indexPointer = pointer + vertexBytes;
+    try {
+      const floats = this.heapF32();
+      const words = this.heapU32();
+      for (let i = 0; i < vertices.length; i += 1) floats[pointer / 4 + i] = vertices[i];
+      for (let i = 0; i < indices.length; i += 1) words[indexPointer / 4 + i] = indices[i] >>> 0;
+      const body = this.createTriangleMesh(this.world, pointer, vertexCount, indexPointer, triangleCount);
+      if (!body) throw new CapabilityError("wasm.addTriangleMesh", "pxwCreateTriangleMesh returned a null body handle");
+      return this.handles.create(body, "triangle-mesh");
+    } finally {
+      this.releaseScratch(pointer);
+    }
   }
 
   async removeBody(handle: BodyHandle): Promise<void> {

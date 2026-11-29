@@ -20,7 +20,11 @@ export const LIGHTING_PRESET_NAMES: readonly LightingPreset[] = ["studio", "suns
 
 export const LIGHTING_MODULE_SPECIFIERS = {
   three: "three",
+  webgpu: "three/webgpu",
   tsl: "three/tsl",
+  bloom: "three/addons/tsl/display/BloomNode.js",
+  ao: "three/addons/tsl/display/SSAONode.js",
+  fxaa: "three/addons/tsl/display/FXAANode.js",
   rgbeLoader: "three/examples/jsm/loaders/RGBELoader.js",
 } as const;
 
@@ -290,8 +294,21 @@ export async function configureLighting(
   };
 }
 
-/** Declare a TSL post preset. Without a qualified WebGPU browser gate this
- *  returns `verified: false`; it never fabricates a rendered image. */
+/** Build a REAL Three.js `RenderPipeline` from TSL nodes and attach it to the
+ *  single underlying WebGPURenderer. There is no `renderer.setPostProcessing`
+ *  API in Three.js; the official mechanism is a `RenderPipeline` whose
+ *  `outputNode` is a TSL graph, driven by `pipeline.render()` (see rendering.ts).
+ *
+ *  Effects are composed only from modules that actually resolve:
+ *    - `pass(scene, camera)` — one scene pass; with MRT when SSAO is present;
+ *    - SSAO `ao(depth, normal, camera)` using the upstream prepass pattern;
+ *    - addon `bloom` when the preset requests it (> 0);
+ *    - `renderOutput` for tone mapping + output colour space;
+ *    - addon `fxaa` *after* the output transform (it needs sRGB input).
+ *
+ *  The pipeline sets `outputColorTransform = false` because tone mapping is
+ *  applied explicitly inside the graph. Without a qualified WebGPU browser
+ *  gate this returns `verified: false`; no rendered image is fabricated. */
 export async function applyPostProcessing(
   renderer: unknown,
   preset: string,
@@ -301,30 +318,140 @@ export async function applyPostProcessing(
   const spec = LIGHTING_PRESETS[name];
   const load: ModuleLoader = deps.load ?? loadModule;
 
-  let tsl: Record<string, unknown>;
+  // RendererHandle is only a façade; the pipeline belongs to the one underlying
+  // WebGPURenderer. No second renderer, scene or GPUDevice is created here. The
+  // scene/camera live on the handle (the raw WebGPURenderer has neither); an
+  // underlying-only shape is accepted as a fallback for injected stubs.
+  const handle = renderer as { scene?: unknown; camera?: unknown; renderer?: unknown } | null;
+  const underlying = ((handle?.renderer ?? renderer) as Record<string, any> | null);
+  const scene = (handle?.scene ?? underlying?.scene) as any;
+  const camera = (handle?.camera ?? underlying?.camera) as any;
+  if (!underlying || typeof underlying !== "object") {
+    throw new OptionalModuleUnavailableError(
+      "three/webgpu", "no underlying WebGPURenderer instance is available; no pipeline was fabricated.",
+    );
+  }
+  if (!scene || !camera) {
+    throw new OptionalModuleUnavailableError(
+      "three/webgpu", "renderer exposes no scene/camera; no pass was fabricated.",
+    );
+  }
+
+  let webgpu: Record<string, any>;
   try {
-    tsl = threeNamespace<Record<string, unknown>>(await load<unknown>(LIGHTING_MODULE_SPECIFIERS.tsl));
+    webgpu = threeNamespace<Record<string, any>>(await load<unknown>(LIGHTING_MODULE_SPECIFIERS.webgpu));
+  } catch (error) {
+    throw new OptionalModuleUnavailableError("three/webgpu", errorMessage(error));
+  }
+  const RenderPipelineCtor = webgpu.RenderPipeline;
+  if (typeof RenderPipelineCtor !== "function") {
+    throw new OptionalModuleUnavailableError("three/webgpu", "RenderPipeline is not exported");
+  }
+
+  let tsl: Record<string, any>;
+  try {
+    tsl = threeNamespace<Record<string, any>>(await load<unknown>(LIGHTING_MODULE_SPECIFIERS.tsl));
   } catch (error) {
     throw new OptionalModuleUnavailableError("three/tsl", errorMessage(error));
   }
+  if (typeof tsl.pass !== "function") {
+    throw new OptionalModuleUnavailableError("three/tsl", "pass() is not exported");
+  }
 
-  const nodes = ["pass", "toneMapping", "bloom", "vignette"].filter((node) => typeof tsl[node] === "function");
-  const hook = (renderer as { setPostProcessing?: (node: unknown) => void } | null)?.setPostProcessing;
-  const descriptor = {
+  const nodes: string[] = [];
+  const chain = (value: any, other: any, method: "add" | "mul"): any => {
+    if (value == null) return other;
+    if (other == null) return value;
+    if (typeof value?.[method] === "function") return value[method](other);
+    if (typeof tsl[method] === "function") return tsl[method](value, other);
+    return value;
+  };
+  const namedExport = (module: unknown, key: string): any => {
+    if (!module || typeof module !== "object") return null;
+    const ns = module as Record<string, any>;
+    return ns[key] ?? ns.default?.[key] ?? null;
+  };
+
+  // One scene pass is the only place the scene is rendered.
+  const scenePass = tsl.pass(scene, camera);
+  nodes.push("pass");
+
+  let color: any = scenePass;
+  if (typeof scenePass?.getTextureNode === "function") {
+    // Ambient occlusion follows the official prepass pattern: MRT colour +
+    // view normals, then SSAO's ao(depth, normal, camera). A missing addon
+    // degrades gracefully rather than being fabricated.
+    let aoFn: any = null;
+    try {
+      // Upstream three@0.187.0 exports this addon as `ssao` (older builds used
+      // `ao`). Accept both; never fabricate an AO node when neither exists.
+      const aoModule = await load<unknown>(LIGHTING_MODULE_SPECIFIERS.ao);
+      aoFn = namedExport(aoModule, "ao") ?? namedExport(aoModule, "ssao");
+    } catch { /* optional addon */ }
+    if (typeof aoFn === "function" && typeof tsl.mrt === "function" &&
+        "output" in tsl && "normalView" in tsl) {
+      try {
+        scenePass.setMRT?.(tsl.mrt({ output: tsl.output, normal: tsl.normalView }));
+        const baseColor = scenePass.getTextureNode("output");
+        const depthNode = scenePass.getTextureNode("depth");
+        const normalNode = scenePass.getTextureNode("normal");
+        color = chain(baseColor, aoFn(depthNode, normalNode, camera), "mul");
+        nodes.push("mrt", "ao");
+      } catch { /* keep the un-occluded colour */ }
+    }
+    if (!nodes.includes("mrt")) {
+      const baseColor = scenePass.getTextureNode();
+      if (baseColor != null) color = baseColor;
+    }
+  }
+
+  // Bloom runs on the (possibly AO-composited) linear colour when requested.
+  if (spec.post.bloom > 0) {
+    let bloomFn: any = null;
+    try {
+      bloomFn = namedExport(await load<unknown>(LIGHTING_MODULE_SPECIFIERS.bloom), "bloom");
+    } catch { /* optional addon */ }
+    if (typeof bloomFn === "function") {
+      try {
+        color = chain(color, bloomFn(color, spec.post.bloom, 0.4, 0.85), "add");
+        nodes.push("bloom");
+      } catch { /* optional addon */ }
+    }
+  }
+
+  // Tone mapping + output colour space use the official renderOutput node.
+  const toneMapping = spec.post.toneMapping === "aces"
+    ? (webgpu.ACESFilmicToneMapping ?? 4)
+    : (webgpu.NoToneMapping ?? 0);
+  let outputNode: any = color;
+  if (typeof tsl.renderOutput === "function") {
+    outputNode = tsl.renderOutput(color, toneMapping, webgpu.SRGBColorSpace ?? "srgb");
+    nodes.push("renderOutput");
+  }
+  underlying.toneMapping = toneMapping;
+
+  // FXAA needs sRGB input, so it runs after the output transform. The pipeline
+  // must not apply a second transform (outputColorTransform = false below).
+  let fxaaFn: any = null;
+  try {
+    fxaaFn = namedExport(await load<unknown>(LIGHTING_MODULE_SPECIFIERS.fxaa), "fxaa");
+  } catch { /* optional addon */ }
+  if (typeof fxaaFn === "function") {
+    try {
+      outputNode = fxaaFn(outputNode);
+      nodes.push("fxaa");
+    } catch { /* optional addon */ }
+  }
+
+  const pipeline = new (RenderPipelineCtor as new (r: any, o: any) => any)(underlying, outputNode);
+  pipeline.outputColorTransform = false;
+  underlying.__physxRenderPipeline = pipeline;
+
+  return {
     preset: name,
-    bloom: spec.post.bloom,
-    toneMapping: spec.post.toneMapping,
-    vignette: spec.post.vignette,
+    applied: true,
+    verified: false,
+    reason: "Real RenderPipeline/TSL graph built on the single WebGPURenderer; visual result is NOT verified in Node.",
     nodes,
   };
-  let applied = false;
-  let reason: string;
-  if (typeof hook === "function") {
-    hook.call(renderer, descriptor);
-    applied = true;
-    reason = "TSL descriptor passed to renderer.setPostProcessing; visual result not verified in Node.";
-  } else {
-    reason = "renderer has no setPostProcessing hook; nothing was applied.";
-  }
-  return { preset: name, applied, verified: false, reason, nodes };
 }

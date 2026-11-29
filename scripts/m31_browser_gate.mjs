@@ -68,8 +68,15 @@ async function startChrome(session, chromePath, pageUrl) {
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
     if (fs.existsSync(portFile)) {
-      const port = Number.parseInt(fs.readFileSync(portFile, "utf8").split(/\r?\n/)[0], 10);
-      if (Number.isInteger(port) && port > 0) return { child, port };
+      // Chrome writes DevToolsActivePort incrementally. On Windows the file can
+      // be locked (EBUSY) or momentarily empty while it is being written, so
+      // tolerate both and let the polling loop retry.
+      try {
+        const port = Number.parseInt(fs.readFileSync(portFile, "utf8").split(/\r?\n/)[0], 10);
+        if (Number.isInteger(port) && port > 0) return { child, port };
+      } catch (error) {
+        if (error?.code !== "EBUSY" && error?.code !== "ENOENT") throw error;
+      }
     }
     await new Promise((r) => setTimeout(r, 250));
   }
@@ -135,6 +142,7 @@ export async function runBrowserGate({
   failMarker,
   timeoutMs = 300000,
   query = "m31_headless=1",
+  blockExternal = true,
 } = {}) {
   if (!exampleRelPath || !passMarker || !failMarker) {
     throw new Error("runBrowserGate requires exampleRelPath, passMarker and failMarker");
@@ -182,6 +190,25 @@ export async function runBrowserGate({
     await cdp.send("Page.enable");
     await cdp.send("Log.enable");
     await cdp.send("Network.enable");
+    // Prove the package needs no mandatory CDN: fail every page request that
+    // is not same-origin (plus inline data:/blob: URLs). If any decoder or
+    // module resolves only through the network, the page cannot pass.
+    if (blockExternal) {
+      await cdp.send("Fetch.enable", {
+        patterns: [{ urlPattern: "*", requestStage: "Request" }],
+      });
+      cdp.addListener((message) => {
+        if (message.method !== "Fetch.requestPaused") return;
+        const url = message.params?.request?.url ?? "";
+        const requestId = message.params?.requestId;
+        const local = url.startsWith(server.url) || url.startsWith("data:") ||
+          url.startsWith("blob:") || url.startsWith("about:");
+        const method = local ? "Fetch.continueRequest" : "Fetch.failRequest";
+        cdp.send(method, local ? { requestId } : { requestId, errorReason: "Failed" })
+          .catch(() => {});
+        if (!local) consoleLines.push(`[external-blocked] ${url}`);
+      });
+    }
     await cdp.send("Page.navigate", { url: pageUrl });
 
     const started = Date.now();

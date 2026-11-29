@@ -73,6 +73,14 @@ export interface BackendReport {
   capabilities?: BackendCapabilitiesLike;
 }
 
+/** Flat triangle-soup data accepted by the real PhysX mesh-cooking C ABI.
+ *  Cooking produces a STATIC, double-sided triangle-mesh actor; dynamic
+ *  triangle meshes are not supported by the backend. */
+export interface TriangleMeshDesc {
+  readonly vertices: ArrayLike<number>;
+  readonly indices: ArrayLike<number>;
+}
+
 export interface BodyDesc {
   position?: Vec3;
   rotation?: Quat;

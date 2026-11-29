@@ -77,11 +77,60 @@ function makeRenderer() {
       if (i >= 0) this.children.splice(i, 1);
     },
   };
+  const camera = { isCamera: true, position: { set() {} }, updateMatrixWorld() {} };
+  // Mirror the real RendererHandle: the pipeline lives on the single underlying
+  // WebGPURenderer, while scene/camera live on the façade.
+  const underlying = { scene, camera, shadowMap: { enabled: false }, toneMapping: null };
   return {
     scene,
-    shadowMap: { enabled: false },
-    setPostProcessing(descriptor) { this.postDescriptor = descriptor; },
+    camera,
+    renderer: underlying,
+    underlying,
+    shadowMap: underlying.shadowMap,
   };
+}
+
+/** Real-shaped module stubs for the RenderPipeline/TSL post graph. */
+function makePostModules({ addons = true, renderPipeline = true, tsl = true } = {}) {
+  const events = { pipelines: [] };
+  class RenderPipelineStub {
+    constructor(renderer, outputNode) {
+      this.renderer = renderer;
+      this.outputNode = outputNode;
+      this.outputColorTransform = true;
+      events.pipelines.push(this);
+    }
+    render() {}
+  }
+  const node = () => ({
+    add() { return this; },
+    mul() { return this; },
+    getTextureNode() { return node(); },
+    setMRT() {},
+  });
+  const map = {
+    "three/webgpu": {
+      RenderPipeline: renderPipeline ? RenderPipelineStub : undefined,
+      ACESFilmicToneMapping: 4,
+      NoToneMapping: 0,
+      SRGBColorSpace: "srgb",
+    },
+    "three/tsl": tsl ? {
+      pass: () => node(),
+      mrt: () => ({}),
+      renderOutput: (color, toneMapping, colorSpace) => ({ color, toneMapping, colorSpace }),
+      output: { isNode: true },
+      normalView: { isNode: true },
+      add: (a, b) => ({ op: "add", a, b }),
+      mul: (a, b) => ({ op: "mul", a, b }),
+    } : {},
+  };
+  if (addons) {
+    map["three/addons/tsl/display/SSAONode.js"] = { ssao: () => ({ isNode: true }) };
+    map["three/addons/tsl/display/BloomNode.js"] = { bloom: () => ({ isNode: true }) };
+    map["three/addons/tsl/display/FXAANode.js"] = { fxaa: () => ({ isNode: true }) };
+  }
+  return { ...makeLoader(map), events };
 }
 
 /** A three namespace whose lights are real named classes (status counts by
@@ -128,7 +177,7 @@ function makeAssetModules({ reject = [], exporterResult = null } = {}) {
     "three/examples/jsm/loaders/GLTFLoader.js": { GLTFLoader },
     "three/examples/jsm/loaders/DRACOLoader.js": { DRACOLoader },
     "three/examples/jsm/loaders/KTX2Loader.js": { KTX2Loader },
-    "three/examples/jsm/libs/meshoptimizer.module.js": { MeshoptDecoder: { decode: true } },
+    "three/examples/jsm/libs/meshopt_decoder.module.js": { MeshoptDecoder: { decode: true } },
     "three/examples/jsm/exporters/GLTFExporter.js": { GLTFExporter },
     "three/examples/jsm/loaders/RGBELoader.js": { RGBELoader },
   };
@@ -336,28 +385,73 @@ test("lighting: environment is provided / unavailable, never invented", async ()
   assert.match(withUrl.getStatus().environmentReason, /stubbed module unavailable/);
 });
 
-test("lighting: post preset is declarative, verified:false, typed failures", async () => {
-  const stub = makeLoader({ "three/tsl": { pass() {}, toneMapping() {}, bloom() {}, vignette() {} } });
+test("lighting: post preset builds a real RenderPipeline/TSL graph, verified:false", async () => {
+  const stub = makePostModules();
   const renderer = makeRenderer();
   const status = await lighting.applyPostProcessing(renderer, "night", { load: stub.load });
-  assert.deepEqual(status.nodes, ["pass", "toneMapping", "bloom", "vignette"]);
+  assert.deepEqual(status.nodes, ["pass", "mrt", "ao", "bloom", "renderOutput", "fxaa"]);
   assert.equal(status.applied, true);
   assert.equal(status.verified, false);
   assert.equal(status.preset, "night");
-  assert.equal(renderer.postDescriptor.bloom, 0.75);
-  assert.equal(renderer.postDescriptor.toneMapping, "aces");
+  assert.match(status.reason, /RenderPipeline/);
+  const pipeline = renderer.underlying.__physxRenderPipeline;
+  assert.ok(pipeline, "no RenderPipeline was attached to the underlying renderer");
+  assert.strictEqual(pipeline.renderer, renderer.underlying, "pipeline uses the single underlying renderer");
+  assert.equal(pipeline.outputColorTransform, false, "no second output colour transform");
+  assert.equal(renderer.underlying.toneMapping, 4, "ACES tone mapping forwarded");
+  assert.equal(stub.events.pipelines.length, 1, "exactly one pipeline constructed");
+  assert.deepEqual(status.nodes.filter((n) => ["pass", "mrt", "ao", "bloom", "renderOutput", "fxaa"].includes(n)), status.nodes,
+    "every reported node is a real upstream node name");
+});
 
-  const noHook = await lighting.applyPostProcessing({}, "neutral", { load: makeLoader({ "three/tsl": {} }).load });
-  assert.equal(noHook.applied, false);
-  assert.equal(noHook.verified, false);
+test("lighting: post degrades gracefully when optional addons are unavailable", async () => {
+  const stub = makePostModules({ addons: false });
+  const renderer = makeRenderer();
+  const status = await lighting.applyPostProcessing(renderer, "neutral", { load: stub.load });
+  assert.deepEqual(status.nodes, ["pass", "renderOutput"]);
+  assert.equal(status.applied, true);
+  assert.equal(status.verified, false);
+  assert.equal(renderer.underlying.toneMapping, 0, "NoToneMapping forwarded for neutral");
+  assert.ok(renderer.underlying.__physxRenderPipeline, "pipeline still attached without addons");
+});
+
+test("lighting: post failures are typed and never fabricate a pipeline", async () => {
+  const stub = makePostModules();
+  const renderer = makeRenderer();
   await assert.rejects(
     () => lighting.applyPostProcessing(renderer, "bogus", { load: stub.load }),
     (e) => e.code === "UNKNOWN_LIGHTING_PRESET" && e.preset === "bogus",
   );
+  const post = makePostModules();
   await assert.rejects(
-    () => lighting.applyPostProcessing(renderer, "studio", { load: makeLoader({}, ["three/tsl"]).load }),
+    () => lighting.applyPostProcessing(renderer, "studio", {
+      load: async (spec) => {
+        if (spec === "three/tsl") throw new Error("stub: no tsl");
+        return post.load(spec);
+      },
+    }),
     (e) => e.code === "OPTIONAL_MODULE_UNAVAILABLE" && e.module === "three/tsl",
   );
+  await assert.rejects(
+    () => lighting.applyPostProcessing(renderer, "studio", {
+      load: makeLoader({ "three/tsl": { pass() {} } }, ["three/webgpu"]).load,
+    }),
+    (e) => e.code === "OPTIONAL_MODULE_UNAVAILABLE" && e.module === "three/webgpu",
+  );
+  await assert.rejects(
+    () => lighting.applyPostProcessing(renderer, "studio", { load: makePostModules({ renderPipeline: false }).load }),
+    (e) => e.code === "OPTIONAL_MODULE_UNAVAILABLE" && e.module === "three/webgpu" && /RenderPipeline/.test(e.reason),
+  );
+  await assert.rejects(
+    () => lighting.applyPostProcessing(renderer, "studio", { load: makePostModules({ tsl: false }).load }),
+    (e) => e.code === "OPTIONAL_MODULE_UNAVAILABLE" && e.module === "three/tsl" && /pass\(\)/.test(e.reason),
+  );
+  // No scene/camera is a hard failure: no pass or pipeline is fabricated.
+  await assert.rejects(
+    () => lighting.applyPostProcessing({}, "neutral", { load: stub.load }),
+    (e) => e.code === "OPTIONAL_MODULE_UNAVAILABLE" && e.module === "three/webgpu" && /scene\/camera/.test(e.reason),
+  );
+  assert.equal(renderer.underlying.__physxRenderPipeline, undefined, "failed calls left no pipeline behind");
   await assert.rejects(
     () => lighting.configureLighting({}, "studio", { load: makeLoader({ three: makeThreeLights().namespace }).load }),
     (e) => e instanceof TypeError,

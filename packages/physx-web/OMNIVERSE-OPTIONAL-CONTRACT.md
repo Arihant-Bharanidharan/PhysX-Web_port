@@ -33,7 +33,7 @@ M31 contract in `API-CONTRACT.md`. All paths are relative to `packages/physx-web
 |---|---|---|---|
 | three | 0.187.0 | MIT | WebGPURenderer + TSL |
 | three-gpu-pathtracer | 0.0.28 | MIT | peer three >=0.187.0, three-mesh-bvh >=0.9.17, xatlas-web ^0.1.0 |
-| three-mesh-bvh | 0.10.0 | MIT | peer three >=0.159.0 |
+| three-mesh-bvh | 0.9.18 | MIT | peer three >=0.159.0; 0.10.0 removed `getBVHExtremes()` used by `bvh.ts` stats |
 | xatlas-web | 0.1.0 | MIT | pathtracer peer |
 | manifold-3d | 3.5.5 | Apache-2.0 | WASM solid geometry |
 | recast-navigation (+ @recast-navigation/core, @recast-navigation/generators) | 0.44.0 | MIT | navmesh + crowd |
@@ -87,8 +87,8 @@ export function createOrthographicCamera(...): any;
 // physx-web/assets / ./lighting / ./animation (Lane B)
 export function createAssetManager(renderer: RendererHandle): Promise<AssetManager>;   // load(url, opts), dispose, cache, refcount, progress, cancel
 export function exportGLB(scene: any): Promise<Uint8Array>;
-export function configureLighting(renderer: RendererHandle, preset: string): void;
-export function applyPostProcessing(renderer: RendererHandle, preset: string): void;
+export async function configureLighting(renderer: RendererHandle, preset: string): Promise<void>;
+export async function applyPostProcessing(renderer: RendererHandle, preset: string): Promise<void>;
 export function createAnimationController(renderer: RendererHandle): AnimationController; // mixer/clips/seek/ownership/bake
 
 // physx-web/pathtracing / ./bvh (Lane C)

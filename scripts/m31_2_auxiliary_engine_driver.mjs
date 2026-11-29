@@ -78,12 +78,17 @@ if (payload) {
     r.geometry.union.triangleCount > 0 && r.geometry.subtract.volume > 0 && r.geometry.intersect.volume > 0,
   'union/subtract/intersect produced real non-empty results');
   check(r.geometry && r.geometry.collider &&
-    r.geometry.collider.kind === 'triangle-mesh-descriptor' &&
-    r.geometry.collider.target === 'existing-physx-cooking-api' &&
-    r.geometry.collider.vertexCount === 4 && r.geometry.collider.triangleCount === 4,
-  'collider is an honest triangle-mesh descriptor with correct counts');
-  check(r.geometry && r.geometry.invalidIndexRejected === true && r.geometry.cookedPhysxShape === false,
-    'geometry fails closed on bad indices and claims no cooked PhysX shape');
+    r.geometry.collider.kind === 'cooked-triangle-mesh' &&
+    r.geometry.collider.body && r.geometry.collider.body.kind === 'triangle-mesh' &&
+    Number.isInteger(r.geometry.collider.body.id) &&
+    r.geometry.collider.staticOnly === true &&
+    r.geometry.collider.triangleCount > 0,
+  'createCollider cooked a real static PhysX triangle-mesh with a stable body handle');
+  check(r.geometry && r.geometry.raycast && r.geometry.raycast.hit === true &&
+    r.geometry.raycast.body === r.geometry.collider.body.id,
+  'raycast hit the live cooked boolean mesh and reported its body id');
+  check(r.geometry && r.geometry.invalidIndexRejected === true && r.geometry.cookedPhysxShape === true,
+    'geometry fails closed on bad indices and reports a genuine cooked PhysX shape');
 
   // Navigation — real Recast init/build/path/crowd/serialize.
   check(r.navigation && r.navigation.kernel === 'recast-navigation 0.44.0 (WASM)' &&

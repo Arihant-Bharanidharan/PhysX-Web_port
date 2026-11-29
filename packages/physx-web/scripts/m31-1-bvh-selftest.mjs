@@ -73,9 +73,10 @@ await check("status: all imports resolved => EXPERIMENTAL, never VERIFIED", asyn
   assert(status.status === "EXPERIMENTAL", `status=${status.status}`);
   assert(status.status !== "VERIFIED", "an import probe returned VERIFIED");
   assert(status.blockers.length === 0, `blockers=${JSON.stringify(status.blockers)}`);
-  for (const spec of ["three-gpu-pathtracer", "xatlas-web", "three-mesh-bvh"]) {
+  for (const spec of pt.PATH_TRACING_MODULES) {
     assert(seen.includes(spec), `did not probe ${spec}`);
   }
+  assert(seen.includes("three-gpu-pathtracer/webgpu"), "did not probe the one real WebGPU path tracer");
   assert(status.reasons.some((r) => r.includes("import resolved")), "missing import-only reason");
   assert(status.reasons.some((r) => /VERIFIED|CDP|qualified/.test(r)), "missing qualification reason");
   return `status=${status.status}, probed=${seen.length} modules, reasons=${status.reasons.length}`;
@@ -100,20 +101,34 @@ await check("status: default load (no graphics deps installed) never VERIFIED", 
 });
 
 // ---- createPathTracer -----------------------------------------------------
-await check("createPathTracer: delegates work, stays EXPERIMENTAL", async () => {
+await check("createPathTracer: real WebGPUPathTracer wrapper, stays EXPERIMENTAL", async () => {
   const calls = [];
-  class StubPathTracingRenderer {
-    constructor(args) {
-      calls.push(["constructor", args.renderer === RENDERER]);
-      this.renderCount = 0;
+  let instance = null;
+  const RENDERER = {
+    name: "laneA-renderer",
+    scene: { id: "scene" },
+    camera: { id: "camera" },
+    importPath: "three/webgpu",
+  };
+  class StubWebGPUPathTracer {
+    constructor(renderer) {
+      instance = this;
+      calls.push(["constructor", renderer === RENDERER]);
+      this.maxSamples = 0;
+      this.maxBounces = 0;
       this.disposeCount = 0;
     }
-    setQuality(profile) { calls.push(["setQuality", profile.samples]); }
-    render() { calls.push(["render"]); this.renderCount += 1; }
+    setScene(scene, camera) {
+      calls.push(["setScene", scene === RENDERER.scene && camera === RENDERER.camera]);
+    }
+    renderSample() { calls.push(["renderSample"]); }
+    updateCamera() { calls.push(["updateCamera"]); }
+    reset() { calls.push(["reset"]); }
     dispose() { calls.push(["dispose"]); this.disposeCount += 1; }
   }
-  const RENDERER = { name: "laneA-renderer" };
-  const load = async (spec) => (spec === "three-gpu-pathtracer" ? { PathTracingRenderer: StubPathTracingRenderer } : {});
+  const load = async (spec) => (spec === pt.PATH_TRACING_MODULE
+    ? { WebGPUPathTracer: StubWebGPUPathTracer }
+    : {});
   const statuses = [];
   const tracer = await pt.createPathTracer(
     RENDERER,
@@ -121,23 +136,33 @@ await check("createPathTracer: delegates work, stays EXPERIMENTAL", async () => 
     { load },
   );
   assert(tracer !== null, "createPathTracer returned null despite stubs");
+  assert(tracer.module === "three-gpu-pathtracer/webgpu", `module=${tracer.module}`);
   assert(tracer.getStatus().status === "EXPERIMENTAL", `status=${tracer.getStatus().status}`);
   assert(tracer.getStatus().status !== "VERIFIED", "getStatus returned VERIFIED");
+  assert(instance.maxSamples === 32 && instance.maxBounces === 4,
+    `high budgets=${instance.maxSamples}/${instance.maxBounces}`);
+  assert(calls.some((c) => c[0] === "constructor" && c[1] === true), "renderer was not passed through");
+  assert(calls.some((c) => c[0] === "setScene" && c[1] === true), "scene/camera not forwarded");
+
   tracer.setQuality("ultra");
+  assert(instance.maxSamples === 64 && instance.maxBounces === 6,
+    `ultra budgets=${instance.maxSamples}/${instance.maxBounces}`);
+  tracer.updateCamera();
   tracer.render();
   tracer.render();
+  tracer.reset();
   tracer.dispose();
   tracer.dispose();
 
   const telemetry = tracer.getTransferTelemetry();
   assert(telemetry.renderCalls === 2, `renderCalls=${telemetry.renderCalls}`);
   assert(telemetry.qualityChanges === 2, `qualityChanges=${telemetry.qualityChanges}`);
+  assert(telemetry.cameraUpdates === 1, `cameraUpdates=${telemetry.cameraUpdates}`);
+  assert(telemetry.resetCalls === 3, `resetCalls=${telemetry.resetCalls}`);
   assert(telemetry.disposeCalls === 1, `disposeCalls=${telemetry.disposeCalls}`);
   assert(tracer.getZeroCopyPaths().length === 0, "zero-copy paths must be empty by default");
-  assert(calls.some((c) => c[0] === "constructor" && c[1] === true), "renderer was not passed through");
-  assert(calls.some((c) => c[0] === "setQuality" && c[1] === 32), "high profile not applied (32 samples)");
-  assert(calls.some((c) => c[0] === "setQuality" && c[1] === 64), "ultra profile not applied (64 samples)");
-  assert(calls.filter((c) => c[0] === "render").length === 2, "underlying render not called twice");
+  assert(calls.filter((c) => c[0] === "renderSample").length === 2, "underlying renderSample not called twice");
+  assert(calls.filter((c) => c[0] === "updateCamera").length === 1, "underlying updateCamera not called once");
   assert(calls.filter((c) => c[0] === "dispose").length === 1, "underlying dispose not idempotent");
   assert(statuses.length === 1 && statuses[0].status === "EXPERIMENTAL", `onStatus=${JSON.stringify(statuses)}`);
   return `renderCalls=${telemetry.renderCalls}, disposeCalls=${telemetry.disposeCalls}, status=EXPERIMENTAL`;
@@ -225,6 +250,32 @@ await check("buildVisualBVH: raycast/refit/serialize/deserialize order + numeric
   try { visual.deserialize({ format: "bogus", version: 9 }); } catch { rejectedEnvelope = true; }
   assert(rejectedEnvelope, "invalid envelope was accepted");
   return `hits=${hits.length} distance=${hits[0].distance} callOrder=${log.join(">")}`;
+});
+
+await check("getStats: aggregates real getBVHExtremes(), never invents counts", async () => {
+  const extremes = [
+    { nodeCount: 3, depth: { max: 2 } },
+    { nodeCount: 4, depth: { max: 5 } },
+  ];
+  class StubBVH {
+    constructor(geometry) { this.geometry = geometry; }
+    raycast() { return []; }
+    refit() {}
+    serialize() { return {}; }
+    static deserialize(_payload, target) { return target; }
+  }
+  const load = async (spec) => {
+    if (spec === "three-mesh-bvh") return { MeshBVH: StubBVH, getBVHExtremes: () => extremes };
+    return {};
+  };
+  const mesh = { geometry: { index: { count: 9 }, attributes: { position: { count: 3 } } } };
+  const visual = await bvhmod.buildVisualBVH(mesh, { load });
+  const stats = visual.getStats();
+  assert(stats.triangles === 3, `triangles=${stats.triangles}`);
+  assert(stats.nodes === 7, `nodes=${stats.nodes}`);
+  assert(stats.depth === 5, `depth=${stats.depth}`);
+  assert(stats.generatedBy === "three-mesh-bvh" && stats.advisoryOnly === true, "missing advisory markers");
+  return `triangles=${stats.triangles} nodes=${stats.nodes} depth=${stats.depth}`;
 });
 
 await check("buildVisualBVH: missing dependency throws typed error", async () => {

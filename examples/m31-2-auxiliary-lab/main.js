@@ -3,6 +3,7 @@
 // Every assertion runs against real platform/vendor modules in a real browser:
 // Manifold WASM, Recast WASM, Web Audio, IndexedDB/Web Crypto, and a real
 // PhysX backend session through the editor adapter. No mocks, no JS physics fallback.
+import { createPhysics } from 'physx-web';
 import * as geometry from 'physx-web/geometry';
 import * as navigation from 'physx-web/navigation';
 import * as audio from 'physx-web/audio';
@@ -104,21 +105,39 @@ async function checkGeometry() {
   assert(subtract.volume > 0 && subtract.volume < volumeA, 'geometry.subtract removes the overlap');
   assert(intersect.volume > 0 && intersect.volume < volumeA, 'geometry.intersect returns the real overlap');
 
-  const descriptor = engine.createCollider(a);
-  assert(descriptor.kind === 'triangle-mesh-descriptor' && descriptor.target === 'existing-physx-cooking-api',
-    'createCollider is an honest descriptor for the existing cooking API');
-  assert(descriptor.vertexCount === 4 && descriptor.triangleCount === 4,
-    'createCollider reports correct vertex/triangle counts');
-  assert(descriptor.vertices instanceof Float32Array && descriptor.indices instanceof Uint32Array,
-    'createCollider returns typed arrays');
-
-  let invalidIndexRejected = false;
+  // Cook the REAL Manifold boolean result into a genuine PhysX collision shape
+  // through a real scalar-WASM session, then raycast it to prove the actor is
+  // live in the simulation (not a descriptor). Static-only is preserved.
+  const session = await createPhysics({ backend: 'wasm' });
+  let collider, rayHit, invalidIndexRejected = false;
   try {
-    engine.createCollider({ vertices: [0, 0, 0, 1, 0, 0, 0, 1, 0], indices: [0, 1, 99] });
-  } catch (error) {
-    invalidIndexRejected = /out of range/.test(errText(error));
+    collider = await engine.createCollider(union, session);
+    assert(collider.kind === 'cooked-triangle-mesh', 'createCollider cooks a real triangle-mesh shape');
+    assert(collider.body.kind === 'triangle-mesh' && Number.isInteger(collider.body.id),
+      'cooked collider carries a real triangle-mesh body handle');
+    assert(collider.staticOnly === true, 'triangle-mesh collider is honestly marked static-only');
+
+    // Cast through the centre of the boolean mesh's XY footprint. The real
+    // double-sided static actor must register a hit with its own body id.
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (let i = 0; i < union.vertices.length; i += 3) {
+      minX = Math.min(minX, union.vertices[i]); maxX = Math.max(maxX, union.vertices[i]);
+      minZ = Math.min(minZ, union.vertices[i + 2]); maxZ = Math.max(maxZ, union.vertices[i + 2]);
+    }
+    const cx = (minX + maxX) / 2, cz = (minZ + maxZ) / 2;
+    rayHit = await session.raycast([cx, 10, cz], [cx, -10, cz]);
+    assert(rayHit && rayHit.hit === true, 'raycast hits the real cooked boolean triangle mesh');
+    assert(rayHit.body === collider.body.id, 'raycast hit reports the cooked collider body id');
+
+    try {
+      await engine.createCollider({ vertices: [0, 0, 0, 1, 0, 0, 0, 1, 0], indices: [0, 1, 99] }, session);
+    } catch (error) {
+      invalidIndexRejected = /out of range/.test(errText(error));
+    }
+    assert(invalidIndexRejected, 'createCollider rejects out-of-range indices');
+  } finally {
+    await session.dispose();
   }
-  assert(invalidIndexRejected, 'createCollider rejects out-of-range indices');
 
   results.geometry = {
     kernel: 'manifold-3d (WASM)',
@@ -130,13 +149,15 @@ async function checkGeometry() {
     subtract: { volume: subtract.volume },
     intersect: { volume: intersect.volume },
     collider: {
-      kind: descriptor.kind,
-      target: descriptor.target,
-      vertexCount: descriptor.vertexCount,
-      triangleCount: descriptor.triangleCount,
+      kind: collider.kind,
+      body: { id: collider.body.id, generation: collider.body.generation, kind: collider.body.kind },
+      vertexCount: collider.vertexCount,
+      triangleCount: collider.triangleCount,
+      staticOnly: collider.staticOnly,
     },
+    raycast: rayHit ? { hit: rayHit.hit, body: rayHit.body, distance: rayHit.distance } : null,
     invalidIndexRejected,
-    cookedPhysxShape: false,
+    cookedPhysxShape: true,
   };
 }
 

@@ -4,14 +4,22 @@
  * three-gpu-pathtracer, xatlas-web or three-mesh-bvh; every third-party module is
  * fetched on demand through `loadModule` (or an injected `load` for tests).
  *
+ * There is exactly ONE path-tracing implementation used here: the upstream
+ * `WebGPUPathTracer` exported by `three-gpu-pathtracer/webgpu`. It is wrapped
+ * around the SINGLE WebGPURenderer owned by M27 render-interop (the one behind
+ * the Lane-A RendererHandle). No second renderer, scene, resource manager or
+ * GPUDevice is created. Rendering is driven by `renderSample()` once per frame,
+ * accumulating into the canvas until `maxSamples` is reached; camera motion is
+ * signalled with `updateCamera()` and accumulation is restarted with `reset()`.
+ *
  * HONESTY CONTRACT (frozen M31.1 contract §6, capsule invariant):
  *   - Import success is NOT capability success. An import probe can only say a
  *     module resolved; it can never qualify WebGPU path tracing. Consequently
- *     `getPathTracingStatus()` NEVER returns "VERIFIED". Only a real-browser CDP
- *     gate that executes and measures a path-traced frame could do that, and this
- *     module does not run such a gate.
+ *     `getPathTracingStatus()` NEVER reports a completed render — only a real
+ *     browser gate that executes and measures a path-traced frame can do that.
+ *     This module never emits a fabricated PASS.
  *   - Missing / incompatible dependencies return an explicit status or null,
- *     never a fabricated renderer or a fake PASS.
+ *     never a fabricated renderer or a fake image.
  *   - One shared GPUDevice is owned by M27 render-interop; this module never
  *     creates a device, scene, renderer or resource manager of its own. The
  *     `renderer` passed to `createPathTracer` is the Lane-A RendererHandle.
@@ -37,13 +45,21 @@ export type PathTracingQuality = "low" | "medium" | "high" | "ultra";
 export interface PathTracerTelemetry {
   renderCalls: number;
   qualityChanges: number;
+  resetCalls: number;
+  cameraUpdates: number;
   disposeCalls: number;
 }
 
 export interface PathTracer {
-  readonly module: "three-gpu-pathtracer";
+  readonly module: "three-gpu-pathtracer/webgpu";
+  /** Set finite sample/bounce budgets and restart accumulation. */
   setQuality(quality: PathTracingQuality): void;
+  /** Accumulate one progressive sample and present it to the shared canvas. */
   render(): void;
+  /** Re-read the camera transform/projection after the camera moved. */
+  updateCamera(): void;
+  /** Discard the accumulated image and start over. */
+  reset(): void;
   dispose(): void;
   getStatus(): PathTracingStatus;
   /** Counts work done by this wrapper. No GPU readback is performed here. */
@@ -67,8 +83,11 @@ export class OptionalModuleUnavailableError extends Error {
   }
 }
 
+/** The single upstream implementation used by this wrapper. */
+export const PATH_TRACING_MODULE = "three-gpu-pathtracer/webgpu" as const;
+
 /** Modules whose resolution is probed. Resolution != qualification. */
-export const PATH_TRACING_MODULES = ["three-gpu-pathtracer", "xatlas-web", "three-mesh-bvh"] as const;
+export const PATH_TRACING_MODULES = [PATH_TRACING_MODULE, "xatlas-web", "three-mesh-bvh"] as const;
 
 const QUALITY_PROFILES: Readonly<Record<PathTracingQuality, { samples: number; bounces: number }>> = {
   low: { samples: 8, bounces: 2 },
@@ -102,8 +121,8 @@ function withStatus(status: PathTracingStatus, opts: PathTracerOptions): PathTra
  *    is import-presence only, never proof of a working WebGPU path tracer.
  *  - Any module that fails to resolve becomes a blocker and the status is
  *    "BLOCKED".
- *  - The status is "EXPERIMENTAL" at best. "VERIFIED" is deliberately
- *    unreachable from this function: there is no executed/measured frame here.
+ *  - The status is "EXPERIMENTAL" at best. A successful render is only ever
+ *    observable through a real browser gate, never through this probe.
  */
 export async function getPathTracingStatus(deps: ModuleDeps = {}): Promise<PathTracingStatus> {
   const load = deps.load ?? loadModule;
@@ -120,10 +139,10 @@ export async function getPathTracingStatus(deps: ModuleDeps = {}): Promise<PathT
   }
 
   reasons.push(
-    "three-gpu-pathtracer WebGPU support and stability with three@0.187.0 are not qualified in this environment; " +
-    "a real-browser CDP gate that executes and measures a path-traced frame is required before VERIFIED.",
+    "WebGPUPathTracer from three-gpu-pathtracer/webgpu is wired to the single shared WebGPURenderer, " +
+    "but only a real-browser CDP gate that executes and measures a path-traced frame can qualify it.",
   );
-  reasons.push("An import probe alone can never produce VERIFIED; this function has no rendering or measurement path.");
+  reasons.push("An import probe alone can never qualify a rendered frame; this function has no measurement path.");
 
   const status: PathTracingStatusValue = blockers.length > 0 ? "BLOCKED" : "EXPERIMENTAL";
   return { status, blockers, reasons };
@@ -136,17 +155,15 @@ export interface PathTracerOptions {
   onStatus?: (status: PathTracingStatus) => void;
 }
 
-function constructorOptions(opts: PathTracerOptions): Record<string, unknown> {
-  const copy: Record<string, unknown> = { ...opts };
-  delete copy.onStatus;
-  delete copy.quality;
-  return copy;
+/** Unwrap the Lane-A RendererHandle to the single underlying WebGPURenderer. */
+function underlyingRenderer(renderer: any): any {
+  return renderer?.renderer ?? renderer;
 }
 
-/** Create an experimental path-tracer wrapper around the Lane-A renderer.
+/** Create an experimental WebGPU path-tracer wrapper around the Lane-A renderer.
  *
  *  Returns `null` (never a fake renderer) when the path-tracing deps are
- *  unavailable or the loaded module does not expose a usable renderer class.
+ *  unavailable or the loaded module does not expose `WebGPUPathTracer`.
  *  The explicit reason is delivered via `opts.onStatus` and via
  *  `getLastCreatePathTracerStatus()`.
  *
@@ -168,79 +185,84 @@ export async function createPathTracer(
   const load = deps.load ?? loadModule;
   let mod: any;
   try {
-    mod = await load<any>("three-gpu-pathtracer");
+    mod = await load<any>(PATH_TRACING_MODULE);
   } catch (error) {
     const status: PathTracingStatus = {
       status: "BLOCKED",
-      blockers: [`three-gpu-pathtracer: ${describeError(error)}`],
-      reasons: ["Failed to load path-tracer renderer at construction time; no renderer was fabricated."],
+      blockers: [`${PATH_TRACING_MODULE}: ${describeError(error)}`],
+      reasons: ["Failed to load WebGPUPathTracer at construction time; no renderer was fabricated."],
     };
     withStatus(status, opts);
     return null;
   }
 
   const RendererCtor: unknown =
-    mod?.PathTracingRenderer ??
-    mod?.WebGLPathTracer ??
-    mod?.default?.PathTracingRenderer ??
-    mod?.default?.WebGLPathTracer;
+    mod?.WebGPUPathTracer ??
+    mod?.default?.WebGPUPathTracer;
   if (typeof RendererCtor !== "function") {
     const status: PathTracingStatus = {
       status: "BLOCKED",
-      blockers: ["three-gpu-pathtracer: no PathTracingRenderer/WebGLPathTracer constructor export"],
-      reasons: ["Loaded module did not expose a usable renderer class; no renderer was fabricated."],
+      blockers: [`${PATH_TRACING_MODULE}: no WebGPUPathTracer constructor export`],
+      reasons: ["Loaded module did not expose WebGPUPathTracer; no renderer was fabricated."],
     };
     withStatus(status, opts);
     return null;
   }
 
+  const shared = underlyingRenderer(renderer);
   let instance: any;
   try {
-    instance = new (RendererCtor as new (args: Record<string, unknown>) => any)({
-      renderer,
-      ...constructorOptions(opts),
-    });
+    instance = new (RendererCtor as new (r: any) => any)(shared);
   } catch (error) {
     const status: PathTracingStatus = {
       status: "BLOCKED",
-      blockers: [`three-gpu-pathtracer constructor: ${describeError(error)}`],
-      reasons: ["Path-tracer renderer construction threw; no renderer was fabricated."],
+      blockers: [`WebGPUPathTracer constructor: ${describeError(error)}`],
+      reasons: ["WebGPUPathTracer construction threw; no renderer was fabricated."],
     };
     withStatus(status, opts);
     return null;
   }
 
+  // Capture the scene/camera from the single RendererHandle and give them to
+  // the one path tracer. Only a real RendererHandle supplies both.
+  const scene = renderer?.scene;
+  const camera = renderer?.camera;
+  if (scene && camera && typeof instance?.setScene === "function") {
+    try { instance.setScene(scene, camera); } catch { /* best effort */ }
+  }
+
+  // Record backend identity from the owner; never spin up a second device/renderer.
+  const backend = renderer?.importPath ?? renderer?.backend ?? "unknown";
   const experimental: PathTracingStatus = {
     status: "EXPERIMENTAL",
     blockers: [],
     reasons: [
-      "PathTracer constructed from three-gpu-pathtracer; browser WebGPU qualification and stability with three@0.187.0 were NOT executed here.",
-      "Construction / import never yields VERIFIED; a real-browser CDP gate with measured frames is required.",
+      "WebGPUPathTracer constructed on the single shared WebGPURenderer (backend: " + String(backend) + ").",
+      "Construction / import is not a measured frame; only a real-browser gate with a readback can qualify output.",
     ],
   };
   withStatus(experimental, opts);
 
   let disposed = false;
-  const telemetry: PathTracerTelemetry = { renderCalls: 0, qualityChanges: 0, disposeCalls: 0 };
-  let quality: PathTracingQuality | null = null;
+  const telemetry: PathTracerTelemetry = {
+    renderCalls: 0, qualityChanges: 0, resetCalls: 0, cameraUpdates: 0, disposeCalls: 0,
+  };
 
   function applyQuality(next: PathTracingQuality): void {
-    quality = next;
-    telemetry.qualityChanges += 1;
-    // Advisory: apply to the real object when it exposes a matching hook; a
-    // missing hook does not turn this into a verified capability.
-    try {
-      if (typeof instance?.setQuality === "function") instance.setQuality(QUALITY_PROFILES[next]);
-      else if (typeof instance?.setDefine === "function") {
-        instance.setDefine?.("samples", QUALITY_PROFILES[next].samples);
-      }
-    } catch {
-      /* advisory only; recorded as a quality change regardless */
+    const profile = QUALITY_PROFILES[next];
+    // Advisory: set the real finite budgets on the upstream object. The setters
+    // on WebGPUPathTracer reset accumulation for bounces; we reset explicitly so
+    // both budgets take effect together. A missing hook never fabricates output.
+    try { instance.maxSamples = profile.samples; } catch { /* optional in stubs */ }
+    try { instance.maxBounces = profile.bounces; } catch { /* optional in stubs */ }
+    if (typeof instance?.reset === "function") {
+      try { instance.reset(); telemetry.resetCalls += 1; } catch { /* best effort */ }
     }
+    telemetry.qualityChanges += 1;
   }
 
   const tracer: PathTracer = {
-    module: "three-gpu-pathtracer",
+    module: "three-gpu-pathtracer/webgpu",
     setQuality(next: PathTracingQuality): void {
       if (!Object.prototype.hasOwnProperty.call(QUALITY_PROFILES, next)) {
         throw new Error(`Unknown path-tracing quality: ${String(next)}`);
@@ -250,7 +272,19 @@ export async function createPathTracer(
     render(): void {
       if (disposed) return;
       telemetry.renderCalls += 1;
-      const fn = instance?.render;
+      const fn = instance?.renderSample ?? instance?.render;
+      if (typeof fn === "function") fn.call(instance);
+    },
+    updateCamera(): void {
+      if (disposed) return;
+      telemetry.cameraUpdates += 1;
+      const fn = instance?.updateCamera;
+      if (typeof fn === "function") fn.call(instance);
+    },
+    reset(): void {
+      if (disposed) return;
+      telemetry.resetCalls += 1;
+      const fn = instance?.reset;
       if (typeof fn === "function") fn.call(instance);
     },
     dispose(): void {
@@ -275,8 +309,5 @@ export async function createPathTracer(
   };
 
   if (opts.quality !== undefined) applyQuality(opts.quality);
-  // `quality` is tracked locally for diagnostics; no fabricated capability is
-  // derived from it. Silence the unused-local warning in strict builds.
-  void quality;
   return tracer;
 }

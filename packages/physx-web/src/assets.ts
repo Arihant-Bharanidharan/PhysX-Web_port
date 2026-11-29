@@ -23,16 +23,18 @@ export const ASSET_MODULE_SPECIFIERS = {
   gltfLoader: "three/examples/jsm/loaders/GLTFLoader.js",
   dracoLoader: "three/examples/jsm/loaders/DRACOLoader.js",
   ktx2Loader: "three/examples/jsm/loaders/KTX2Loader.js",
-  meshoptDecoder: "three/examples/jsm/libs/meshoptimizer.module.js",
+  meshoptDecoder: "three/examples/jsm/libs/meshopt_decoder.module.js",
   gltfExporter: "three/examples/jsm/exporters/GLTFExporter.js",
   rgbeLoader: "three/examples/jsm/loaders/RGBELoader.js",
 } as const;
 
-/** Decoder asset directories shipped by Three.js. The host must resolve these
- *  to served URLs; no CDN is mandatory and no absolute dev path is embedded. */
+/** Decoder asset directories shipped locally in `dist/decoders/`. The URLs are
+ *  derived from `import.meta.url` so no CDN is mandatory and no absolute dev
+ *  path is embedded; `build.mjs` copies the vendored Draco/Basis files into
+ *  that directory with a layout matching each loader's expectations. */
 export const ASSET_DECODER_PATHS = {
-  draco: "three/examples/jsm/libs/draco/",
-  basis: "three/examples/jsm/libs/basis/",
+  draco: new URL("./decoders/draco/", import.meta.url).href,
+  basis: new URL("./decoders/basis/", import.meta.url).href,
 } as const;
 
 export interface AssetManagerOptions {
@@ -44,7 +46,8 @@ export interface AssetManagerOptions {
   meshoptDecoderSpecifier?: string | null;
   /** Override individual loader/exporter specifiers. */
   loaderSpecifiers?: Partial<typeof ASSET_MODULE_SPECIFIERS>;
-  /** Call KTX2Loader.detectSupport(renderer) (WebGL only; default false). */
+  /** Call KTX2Loader.detectSupport(renderer); default true, set false to skip.
+   *  WebGPURenderer is supported by upstream detectSupport(). */
   ktx2DetectSupport?: boolean;
 }
 
@@ -167,6 +170,10 @@ export async function createAssetManager(
   renderer: unknown,
   deps: AssetDeps = {},
 ): Promise<AssetManager> {
+  // RendererHandle is only a façade; KTX2Loader.detectSupport() needs the real
+  // WebGPURenderer (isWebGPURenderer / hasFeature). Accept both shapes, matching
+  // lighting.ts, so callers may pass the handle or the underlying renderer.
+  const underlyingRenderer = ((renderer as { renderer?: unknown } | null)?.renderer ?? renderer);
   const loadDep: ModuleLoader = deps.load ?? loadModule;
   const options: AssetManagerOptions = deps.options ?? {};
   const specs = { ...ASSET_MODULE_SPECIFIERS, ...(options.loaderSpecifiers ?? {}) };
@@ -224,8 +231,8 @@ export async function createAssetManager(
   if (ktx2Ctor && basisPath !== null && typeof gltf.setKTX2Loader === "function") {
     const ktx2 = new ktx2Ctor();
     if (typeof ktx2.setTranscoderPath === "function") ktx2.setTranscoderPath(basisPath);
-    if (options.ktx2DetectSupport === true && typeof ktx2.detectSupport === "function") {
-      ktx2.detectSupport(renderer);
+    if (options.ktx2DetectSupport !== false && typeof ktx2.detectSupport === "function") {
+      ktx2.detectSupport(underlyingRenderer);
     }
     gltf.setKTX2Loader(ktx2);
   } else if (availability.ktx2 === "available") {

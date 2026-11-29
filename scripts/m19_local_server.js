@@ -17,7 +17,7 @@ const portArg = process.argv[3];
 const rawPort = portArg !== undefined && portArg !== "" ? portArg : process.env.PHYSX_GATE_PORT;
 const requestedPort = rawPort !== undefined && rawPort !== "" ? Number(rawPort) : 8088;
 const maxPort = Math.min(requestedPort + 20, 65535);
-const mime = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json", ".css": "text/css" };
+const mime = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm", ".json": "application/json", ".css": "text/css" };
 
 if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
   throw new Error(`invalid port: ${rawPort}`);

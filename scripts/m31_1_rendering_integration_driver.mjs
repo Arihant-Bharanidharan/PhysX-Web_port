@@ -73,20 +73,33 @@ if (payload) {
   check(results.renderTelemetry && results.renderTelemetry.transformUploads === 1 &&
     results.renderTelemetry.transformBytesUploaded === 64,
     'renderer transform telemetry is exactly one 64-byte logical upload');
+  check(results.directRenderedOutput && results.directRenderedOutput.pixelCount === 64 * 64 &&
+    results.directRenderedOutput.nonBlackFraction > 0.25 && results.directRenderedOutput.maxChannel > 80 &&
+    results.directRenderedOutput.distinctColors >= 2,
+    'direct WebGPU render read back real non-black, varied pixels');
+  check(results.pipelineRenderedOutput && results.pipelineRenderedOutput.pixelCount === 64 * 64 &&
+    results.pipelineRenderedOutput.nonBlackFraction > 0.25 && results.pipelineRenderedOutput.maxChannel > 80 &&
+    results.pipelineRenderedOutput.distinctColors >= 2,
+    'real RenderPipeline read back real non-black, varied post-processed pixels');
   check(results.bvhStats && results.bvhStats.generatedBy === 'three-mesh-bvh' && results.bvhStats.advisoryOnly === true,
     'BVH stats come from three-mesh-bvh and are advisory-only');
-  check(results.assetStatus && results.assetStatus.loads === 1 && results.assetStatus.gltfLoader === 'available',
-    'one real GLB load through the available GLTFLoader');
+  check(results.assetStatus && results.assetStatus.loads === 1 && results.assetStatus.gltfLoader === 'available' &&
+    results.assetStatus.meshopt === 'available',
+    'one real GLB load through the available GLTFLoader with meshopt available');
   check(results.assetBytes && results.assetBytes.input === 484 && results.assetBytes.bin === 36 &&
     results.assetBytes.exported > 0,
     'deterministic 484-byte GLB (36-byte BIN chunk) exported to non-empty bytes');
   check(results.lightingStatus && results.lightingStatus.lights > 0, 'real lighting objects were created');
-  check(results.postProcessing && results.postProcessing.applied === false && results.postProcessing.verified === false,
-    'post-processing is neither applied nor verified');
+  check(results.postProcessing && results.postProcessing.applied === true && results.postProcessing.verified === false &&
+    Array.isArray(results.postProcessing.nodes) && results.postProcessing.nodes.includes('pass') &&
+    results.postProcessing.nodes.includes('renderOutput'),
+    'post-processing was applied with real pass/renderOutput nodes but stays unverified');
   check(results.animationStatus && results.animationStatus.mixerAvailable === true &&
     results.animationStatus.clipCount === 1, 'real AnimationMixer registered one clip');
   check(results.animationBakedSamples > 1, 'real clip bake produced multiple samples');
   const lines = payload.checks.map((line) => String(line)).join('\n');
+  check(lines.includes('RENDERED_OUTPUT|path=direct|'), 'direct rendered-output readback line present in fixture log');
+  check(lines.includes('RENDERED_OUTPUT|path=pipeline|'), 'pipeline rendered-output readback line present in fixture log');
   check(lines.includes('ASSERT_OK|zero-copy path list explicitly empty'), 'no zero-copy claim in rendering');
   check(lines.includes('ASSERT_OK|asset transfer accounting'),
     'explicit asset GPU readback/upload accounting present');
