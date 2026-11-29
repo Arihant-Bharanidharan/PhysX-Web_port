@@ -365,3 +365,176 @@ class EditorAdapterImpl implements EditorAdapter {
 export async function createEditor(options: PhysicsOptions = {}): Promise<EditorAdapter> {
   return new EditorAdapterImpl(await createPhysics(options));
 }
+
+/* ---- Additive M31.2 composition helpers ---------------------------------
+ * These are advisory annotations keyed by the M31 stable-handle registry. The
+ * registry, not this metadata, decides whether an entity exists; every access
+ * re-validates the handle generation against `adapter.serialize()`.
+ */
+
+/** Local structural tuple views (kept local so existing imports stay verbatim). */
+type EntityVec3 = readonly number[];
+type EntityQuat = readonly number[];
+
+export interface EntityAudioMetadata {
+  soundId?: string;
+  event?: string;
+  volume?: number;
+  position?: EntityVec3;
+}
+
+export interface EntityNavMetadata {
+  agentId?: string;
+  area?: string;
+  walkable?: boolean;
+}
+
+export interface EntityVisualMetadata {
+  meshId?: string;
+  material?: string;
+  visible?: boolean;
+  tint?: EntityVec3;
+}
+
+/** Advisory composition metadata for one existing registry entity. */
+export interface EntityMetadata {
+  audio?: EntityAudioMetadata;
+  nav?: EntityNavMetadata;
+  visual?: EntityVisualMetadata;
+}
+
+export interface ComposedEntity {
+  readonly handle: BodyHandle;
+  readonly generation: number;
+  readonly position: EntityVec3 | undefined;
+  readonly rotation: EntityQuat | undefined;
+  readonly metadata: Readonly<EntityMetadata>;
+}
+
+export interface EntityComposerStatus {
+  readonly authoritative: "editor-registry";
+  readonly generation: number;
+  readonly entityCount: number;
+  readonly annotatedCount: number;
+}
+
+export interface EntityComposer {
+  setMetadata(handle: BodyHandle, metadata: EntityMetadata): ComposedEntity;
+  updateMetadata(handle: BodyHandle, patch: Partial<EntityMetadata>): ComposedEntity;
+  getMetadata(handle: BodyHandle): Readonly<EntityMetadata>;
+  clearMetadata(handle: BodyHandle): boolean;
+  get(handle: BodyHandle): ComposedEntity;
+  list(): readonly ComposedEntity[];
+  getStatus(): EntityComposerStatus;
+}
+
+interface EntityMetadataEntry { generation: number; metadata: EntityMetadata }
+
+function cloneEntityMetadata(metadata: EntityMetadata): EntityMetadata {
+  const out: EntityMetadata = {};
+  if (metadata.audio) {
+    out.audio = { ...metadata.audio };
+    if (metadata.audio.position) out.audio.position = [...metadata.audio.position];
+  }
+  if (metadata.nav) out.nav = { ...metadata.nav };
+  if (metadata.visual) {
+    out.visual = { ...metadata.visual };
+    if (metadata.visual.tint) out.visual.tint = [...metadata.visual.tint];
+  }
+  return out;
+}
+
+interface SerializedBody { handle: BodyHandle; desc: BodyDesc }
+
+class EntityComposerImpl implements EntityComposer {
+  private readonly entries = new Map<number, EntityMetadataEntry>();
+
+  constructor(private readonly adapter: EditorAdapter) {}
+
+  private bodies(): SerializedBody[] {
+    const scene = this.adapter.serialize().scene as { bodies?: SerializedBody[] };
+    return Array.isArray(scene?.bodies) ? scene.bodies : [];
+  }
+
+  private requireBody(handle: BodyHandle): SerializedBody {
+    if (!handle || !Number.isInteger(handle.id)) throw new TypeError("expected a valid BodyHandle");
+    const found = this.bodies().find((body) => body.handle.id === handle.id);
+    const live = found?.handle;
+    if (!found || !live || live.generation !== handle.generation || live.kind !== handle.kind) {
+      throw new StaleHandleError(handle.id, handle.generation, live?.generation ?? -1, handle.kind || "body");
+    }
+    return found;
+  }
+
+  private compose(body: SerializedBody): ComposedEntity {
+    const entry = this.entries.get(body.handle.id);
+    const metadata = entry && entry.generation === body.handle.generation ? cloneEntityMetadata(entry.metadata) : {};
+    return Object.freeze({
+      handle: body.handle,
+      generation: body.handle.generation,
+      position: body.desc.position ? [...body.desc.position] : undefined,
+      rotation: body.desc.rotation ? [...body.desc.rotation] : undefined,
+      metadata: Object.freeze(metadata),
+    });
+  }
+
+  setMetadata(handle: BodyHandle, metadata: EntityMetadata): ComposedEntity {
+    const body = this.requireBody(handle);
+    if (!metadata || typeof metadata !== "object") throw new TypeError("metadata must be an object");
+    const cloned = cloneEntityMetadata(metadata);
+    this.entries.set(body.handle.id, { generation: body.handle.generation, metadata: cloned });
+    return this.compose(body);
+  }
+
+  updateMetadata(handle: BodyHandle, patch: Partial<EntityMetadata>): ComposedEntity {
+    const body = this.requireBody(handle);
+    if (!patch || typeof patch !== "object") throw new TypeError("patch must be an object");
+    const current = this.entries.get(body.handle.id);
+    const base = current && current.generation === body.handle.generation ? current.metadata : {};
+    const merged: EntityMetadata = {
+      audio: patch.audio ? { ...base.audio, ...patch.audio } : base.audio,
+      nav: patch.nav ? { ...base.nav, ...patch.nav } : base.nav,
+      visual: patch.visual ? { ...base.visual, ...patch.visual } : base.visual,
+    };
+    this.entries.set(body.handle.id, { generation: body.handle.generation, metadata: merged });
+    return this.compose(body);
+  }
+
+  getMetadata(handle: BodyHandle): Readonly<EntityMetadata> {
+    return Object.freeze(cloneEntityMetadata(this.get(handle).metadata));
+  }
+
+  clearMetadata(handle: BodyHandle): boolean {
+    const body = this.requireBody(handle);
+    return this.entries.delete(body.handle.id);
+  }
+
+  get(handle: BodyHandle): ComposedEntity {
+    return this.compose(this.requireBody(handle));
+  }
+
+  list(): readonly ComposedEntity[] {
+    return this.bodies().map((body) => this.compose(body)).sort((a, b) => a.handle.id - b.handle.id);
+  }
+
+  getStatus(): EntityComposerStatus {
+    const bodies = this.bodies();
+    let annotated = 0;
+    for (const body of bodies) {
+      const entry = this.entries.get(body.handle.id);
+      if (entry && entry.generation === body.handle.generation) annotated += 1;
+    }
+    return {
+      authoritative: "editor-registry",
+      generation: this.adapter.generation,
+      entityCount: bodies.length,
+      annotatedCount: annotated,
+    };
+  }
+}
+
+/** Create an advisory metadata composer over an existing editor adapter. */
+export function createEntityComposer(adapter: EditorAdapter): EntityComposer {
+  if (!adapter || typeof adapter.serialize !== "function") throw new TypeError("createEntityComposer requires an EditorAdapter");
+  return new EntityComposerImpl(adapter);
+}

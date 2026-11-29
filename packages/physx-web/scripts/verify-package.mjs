@@ -34,6 +34,10 @@ check("manifest identity", () => {
   assert(pkg.sideEffects === false, "sideEffects must be false for tree-shaking");
   const keys = [".", "./advanced", "./editor", "./chemistry", "./capabilities", "./package.json"];
   for (const key of keys) assert(key in pkg.exports, `missing export ${key}`);
+  // M31.1 / M31.2 additive optional entry points (frozen M31 keys above unchanged).
+  const optionalKeys = ["./rendering", "./assets", "./lighting", "./animation",
+    "./pathtracing", "./bvh", "./geometry", "./navigation", "./audio", "./project"];
+  for (const key of optionalKeys) assert(key in pkg.exports, `missing optional export ${key}`);
   for (const dir of ["dist/", "docs/"]) assert(pkg.files.includes(dir), `files missing ${dir}`);
   return `name=${pkg.name} version=${pkg.version} exports=${Object.keys(pkg.exports).length}`;
 });
@@ -130,6 +134,11 @@ const BROWSER_FILES = [
   "dist/vendor/platform/web/pxw_chemistry_advanced.js",
   "dist/vendor/platform/web/pxw_chemistry_contract.js",
   "dist/vendor/platform/web/pxw_chemistry_backend.js",
+  // M31.1 / M31.2 optional entries — browser-safe, headless-core-free.
+  "dist/rendering.js", "dist/assets.js", "dist/lighting.js",
+  "dist/animation.js", "dist/pathtracing.js", "dist/bvh.js",
+  "dist/geometry.js", "dist/navigation.js", "dist/audio.js",
+  "dist/project.js",
 ];
 
 check("browser entries have no Node builtins or absolute paths", () => {
@@ -167,6 +176,26 @@ check("public entries have no private vendor static imports", () => {
     assert(!staticImport.test(text), `static vendor import in ${file}`);
   }
   return `${files.length} entries use lazy loadModule only`;
+});
+
+check("optional entries never statically import third-party engines", () => {
+  const optional = [
+    "dist/rendering.js", "dist/assets.js", "dist/lighting.js",
+    "dist/animation.js", "dist/pathtracing.js", "dist/bvh.js",
+    "dist/geometry.js", "dist/navigation.js", "dist/audio.js", "dist/project.js",
+  ];
+  const heavy = /["'](?:three(?:\/[A-Za-z0-9._/-]+)?|three-gpu-pathtracer|three-mesh-bvh|xatlas-web|manifold-3d|@recast-navigation\/[A-Za-z0-9._/-]+|recast-navigation|meshoptimizer|draco3d|ktx-parse|bitecs)["']/;
+  const staticImport = /\b(?:import|export)\b[^\n]*?\bfrom\s*["'][^"']+["']/g;
+  for (const file of optional) {
+    const full = join(root, file);
+    assert(existsSync(full), `missing optional entry ${file} (run npm run build)`);
+    const text = stripComments(readFileSync(full, "utf8"));
+    let m;
+    while ((m = staticImport.exec(text))) {
+      assert(!heavy.test(m[0]), `static third-party import in ${file}: ${m[0].trim()}`);
+    }
+  }
+  return `${optional.length} optional entries are lazy`;
 });
 
 // ---- runtime capability inventory -----------------------------------------

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PhysX-Web M31.2 auxiliary engine lab</title>
+  <style>
+    html, body { margin: 0; background: #0b0e14; color: #cbd5e1; font: 13px ui-monospace, SFMono-Regular, Consolas, monospace; }
+    main { padding: 16px; }
+    pre { white-space: pre-wrap; word-break: break-word; }
+    #fatal { color: #fca5a5; }
+  </style>
+  <!-- recast-navigation ships ESM only as .mjs; the shared gate server (m19_local_server.js)
+       serves .mjs as application/octet-stream, which Chrome rejects for module scripts.
+       vendor/recast-{core,generators}.js are byte-identical copies of the upstream
+       dist .mjs files, served with the correct text/javascript MIME so the REAL
+       Recast WASM modules execute. No physics behaviour is substituted. -->
+  <script type="importmap">
+  {
+    "imports": {
+      "physx-web/geometry": "/packages/physx-web/dist/geometry.js",
+      "physx-web/navigation": "/packages/physx-web/dist/navigation.js",
+      "physx-web/audio": "/packages/physx-web/dist/audio.js",
+      "physx-web/project": "/packages/physx-web/dist/project.js",
+      "physx-web/editor": "/packages/physx-web/dist/editor.js",
+      "manifold-3d": "/packages/physx-web/node_modules/manifold-3d/manifold.js",
+      "@recast-navigation/core": "/examples/m31-2-auxiliary-lab/vendor/recast-core.js",
+      "@recast-navigation/generators": "/examples/m31-2-auxiliary-lab/vendor/recast-generators.js",
+      "@recast-navigation/wasm": "/packages/physx-web/node_modules/@recast-navigation/wasm/dist/recast-navigation.wasm-compat.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <main>
+    <h1>M31.2 auxiliary engine lab</h1>
+    <pre id="output"></pre>
+    <pre id="fatal"></pre>
+  </main>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

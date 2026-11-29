@@ -36,6 +36,46 @@
       "types": "./dist/capabilities.d.ts",
       "default": "./dist/capabilities.js"
     },
+    "./rendering": {
+      "types": "./dist/rendering.d.ts",
+      "default": "./dist/rendering.js"
+    },
+    "./assets": {
+      "types": "./dist/assets.d.ts",
+      "default": "./dist/assets.js"
+    },
+    "./lighting": {
+      "types": "./dist/lighting.d.ts",
+      "default": "./dist/lighting.js"
+    },
+    "./animation": {
+      "types": "./dist/animation.d.ts",
+      "default": "./dist/animation.js"
+    },
+    "./pathtracing": {
+      "types": "./dist/pathtracing.d.ts",
+      "default": "./dist/pathtracing.js"
+    },
+    "./bvh": {
+      "types": "./dist/bvh.d.ts",
+      "default": "./dist/bvh.js"
+    },
+    "./geometry": {
+      "types": "./dist/geometry.d.ts",
+      "default": "./dist/geometry.js"
+    },
+    "./navigation": {
+      "types": "./dist/navigation.d.ts",
+      "default": "./dist/navigation.js"
+    },
+    "./audio": {
+      "types": "./dist/audio.d.ts",
+      "default": "./dist/audio.js"
+    },
+    "./project": {
+      "types": "./dist/project.d.ts",
+      "default": "./dist/project.js"
+    },
     "./package.json": "./package.json"
   },
   "types": "./dist/index.d.ts",
@@ -57,5 +97,18 @@
   },
   "devDependencies": {
     "typescript": "5.6.3"
+  },
+  "optionalDependencies": {
+    "@recast-navigation/core": "0.44.0",
+    "@recast-navigation/generators": "0.44.0",
+    "draco3d": "1.5.9",
+    "ktx-parse": "2.0.0",
+    "manifold-3d": "3.5.5",
+    "meshoptimizer": "1.3.0",
+    "recast-navigation": "0.44.0",
+    "three": "0.187.0",
+    "three-gpu-pathtracer": "0.0.28",
+    "three-mesh-bvh": "0.10.0",
+    "xatlas-web": "0.1.0"
   }
 }

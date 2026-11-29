@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>M31.1 Rendering Integration Lab</title>
+  <script type="importmap">
+  {
+    "imports": {
+      "physx-web/rendering": "/packages/physx-web/dist/rendering.js",
+      "physx-web/bvh": "/packages/physx-web/dist/bvh.js",
+      "physx-web/pathtracing": "/packages/physx-web/dist/pathtracing.js",
+      "physx-web/assets": "/packages/physx-web/dist/assets.js",
+      "physx-web/lighting": "/packages/physx-web/dist/lighting.js",
+      "physx-web/animation": "/packages/physx-web/dist/animation.js",
+      "three": "/packages/physx-web/node_modules/three/build/three.module.js",
+      "three/webgpu": "/packages/physx-web/node_modules/three/build/three.webgpu.js",
+      "three/tsl": "/packages/physx-web/node_modules/three/build/three.tsl.js",
+      "three/": "/packages/physx-web/node_modules/three/",
+      "three-mesh-bvh": "/packages/physx-web/node_modules/three-mesh-bvh/build/index.module.js",
+      "three-gpu-pathtracer": "/packages/physx-web/node_modules/three-gpu-pathtracer/src/index.js",
+      "xatlas-web": "/packages/physx-web/node_modules/xatlas-web/dist/xatlas-web.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <h1>M31.1 Rendering Integration Lab</h1>
+  <pre id="fatal"></pre>
+  <pre id="output">running</pre>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
