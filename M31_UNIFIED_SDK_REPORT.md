@@ -5,8 +5,13 @@ verification executed and recorded below. No push, no npm publish, no M32/M33.
 
 Package: `physx-web@0.31.0` (ESM only, `"type": "module"`).
 Canonical artifact: `build/npm/physx-web-0.31.0.tgz`
-SHA-256 `7736C1E3B0337B5762BB3757CBB030AEE199ADF2C4BE7772672ACB58D320D30C`,
-1,582,637 bytes.
+SHA-256 `0D2ADC1881D28A3481DBC940D4B85CF9E4B2F4F42DD90B80683F9BC46A37D532`,
+1,583,135 bytes. This is the authoritative tarball produced from the clean
+detached committed-source worktree at `c580d28` (see Appendix §9). The earlier
+`7736C1E3B0337B5762BB3757CBB030AEE199ADF2C4BE7772672ACB58D320D30C` /
+1,582,637-byte artifact was a pre-commit build whose only difference is CRLF
+normalization (`core.autocrlf=true`); the clean committed-source tarball is the
+one that ships.
 
 ---
 
@@ -203,5 +208,80 @@ renderer interop, and absence of any JS physics fallback or silent downgrade.
 
 ---
 
-*Report completed locally. Clean detached committed-source verification results
-are appended in the follow-up commit below.*
+---
+
+## 9. Appendix — clean detached committed-source verification
+
+To rule out any dependence on uncommitted working-tree state, all packaging and
+verification were repeated from a **clean detached worktree checked out at the
+final commit** `c580d28e53b7f2369c2a9ae6f4a3cc8eec39fb7d`.
+
+Worktree: `D:\TEMP\opencode\m31-clean` — `git status --porcelain` empty (clean),
+`git rev-parse HEAD` = `c580d28e53b7f2369c2a9ae6f4a3cc8eec39fb7d`.
+
+### 9.1 Source-side checks (clean worktree)
+- `tsc -p packages/physx-web/tsconfig.json --noEmit` → `WORKTREE_TSC_EXIT=0`.
+- `npm run build` → exit `0`; 11 export targets + verbatim vendor tree.
+- `npm run verify` → **PASS, 12/12**.
+- `npm run pack` → exit `0`.
+
+### 9.2 Authoritative tarball (clean worktree)
+`D:\TEMP\opencode\m31-clean\build\npm\physx-web-0.31.0.tgz`:
+SHA-256 `0D2ADC1881D28A3481DBC940D4B85CF9E4B2F4F42DD90B80683F9BC46A37D532`,
+1,583,135 bytes. This file was copied over `build/npm/physx-web-0.31.0.tgz` in
+the main tree so the on-disk canonical artifact matches the report.
+
+### 9.3 Clean consumer (fresh install from the authoritative tarball)
+Consumer: `D:\TEMP\opencode\m31-clean-consumer` (new directory; installed from the
+tarball, not the source tree). Logs: `install.log`, `verify.log`, `functional.log`,
+`tsc.log`.
+
+- `npm install physx-web-0.31.0.tgz` → `INSTALL_EXIT=0` (0 vulnerabilities; the
+  only stderr is npm's expected TLS-certificate-verification warning).
+- `verify.mjs` → **PASS, 12/12** (`verify.log`).
+- `functional.mjs` → **PASS, 28/28** (`functional.log`).
+- strict TypeScript consumer: `tsc -p tsconfig.json --noEmit` →
+  `CONSUMER_TSC_EXIT=0` (`tsc.log`), using the committed `typescript` toolchain.
+
+### 9.4 Clean browser recheck (installed package, public SDK only)
+Served the clean consumer directory over `http://127.0.0.1:8101/` and loaded
+`lab/browser/main.js`, which imports only public `physx-web` specifiers.
+
+- Discovery: `webgpu`, `cpu-wasm`, `native-cuda`; unavailable backends reported
+  with the injected-host reason ("no silent downgrade").
+- Capability inventory populated with production `file:line` citations plus
+  gate markers/limitations (e.g. `wasm.scene-queries` → `bindings/c/pxw_api.h:284-290`,
+  gate `M19_WASM_SHAPE_SNAPSHOT_PASS`; `webgpu.scene-queries` is M23-verified).
+- WASM path: plane/box/sphere/capsule seeded, `step()` advanced, `raycast()` hit
+  body id `2` at `[0, 4.5, 0]`, checkpoint create/restore, `serialize()` = 224
+  bytes.
+- Explicit WebGPU request with `navigator.gpu` unavailable failed closed:
+  `BackendUnavailableError: Backend "webgpu" is unavailable: navigator.gpu is
+  unavailable in this browser.. No silent downgrade was performed.` During this
+  probe `navigator.gpu` was temporarily cleared; the original browser state was
+  restored by a reload afterwards.
+- Editor timeline: WASM `seek(0)` → `"seek(0) completed"`, `replay(0, 2)` →
+  `"replay(0, 2) completed"`, status `"replay(0, 2): ok"`. WebGPU editor showed
+  the expected `StaleHandleError` rejection, undo/redo, generation change, and
+  snapshot/load/serialize round-trip.
+- **WebGPU lab `raycast()` observation classified:** after the WebGPU scene seed
+  was denied by design (`CapabilityError: physics.addBox ... use addSphere or
+  addGroundPlane`), a subsequent `raycast()` reported
+  `CapabilityError: Capability "physics.raycast" is not available: M23
+  physx-web-m23-broadphase: no buffer bound for binding 0`. This is a
+  **fail-closed result following a failed seed** (no bound acceleration
+  structure existed), **not** a contradiction of the M23-verified
+  `webgpu.scene-queries` capability; the real WebGPU happy path in §5 remains
+  the authoritative evidence.
+- Final capture: **0 console errors**; **26/26 network requests HTTP 200**, all
+  `state: completed`, every asset resolved under
+  `node_modules/physx-web/dist/` (index, advanced, editor, capabilities,
+  version, discovery, errors, native-session, WASM glue + binary, vendored
+  modules) via **relative URLs** — no absolute paths and no mandatory backend
+  server. Background server stopped (`STOPPED`); nothing left on port 8101.
+
+All clean committed-source verification was executed and recorded; no push, no
+npm publish, no M32/M33 work. Three pre-existing `physx/` patches remain
+modified and intentionally unstaged; none are part of this report-only commit.
+
+*Report completed locally. Final commit: report update only.*
