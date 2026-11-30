@@ -34,6 +34,8 @@ import * as pathtracing from "./pathtracing.js";
 import * as pathtracingPipeline from "./pathtracing-pipeline.js";
 import * as effects from "./effects.js";
 import * as reconstruction from "./reconstruction.js";
+import * as cinematic from "./cinematic.js";
+import * as oidn from "./oidn-denoiser.js";
 import * as geometry from "./geometry.js";
 import * as bvh from "./bvh.js";
 import * as navigation from "./navigation.js";
@@ -73,6 +75,7 @@ const rawModules = Object.freeze({
   xatlas: (): Promise<AnyRecord> => loadModule<AnyRecord>("xatlas-web"),
   upscaler: (): Promise<AnyRecord> => loadModule<AnyRecord>("@pmndrs/upscaler"),
   denoiser: (): Promise<AnyRecord> => loadModule<AnyRecord>("denoiser"),
+  oidnRuntime: (): Promise<AnyRecord> => loadModule<AnyRecord>("oidn-webgpu/dist/oidn.js"),
   manifold: (): Promise<AnyRecord> => loadModule<AnyRecord>("manifold-3d"),
   meshoptimizer: (): Promise<AnyRecord> => loadModule<AnyRecord>("meshoptimizer"),
   draco: (): Promise<AnyRecord> => loadModule<AnyRecord>("draco3d"),
@@ -276,9 +279,62 @@ export const PhysX = Object.freeze({
     presetNames: graphicsPresets.GRAPHICS_PRESET_NAMES,
     supportedPresetKeys: graphicsPresets.GRAPHICS_SETTING_KEYS,
     unsupportedFeatures: graphicsPresets.UNSUPPORTED_FEATURES,
+    /** Effects resolved through real pinned upstream implementations. Each
+     *  entry names its exact export and Genesis route; `verified` flips only
+     *  when a real browser frame drives that route (see api-inventory). */
+    resolvedFeatures: graphicsPresets.RESOLVED_GRAPHICS_FEATURES,
+    /** Public path-tracing route. The same production wrapper as
+     *  `PhysX.pathtracing`, exposed under graphics for the unified graphics
+     *  surface; still EXPERIMENTAL until a frame qualifies THIS route. */
+    pathtracing: Object.freeze({
+      create: pathtracing.createPathTracer,
+      status: pathtracing.getPathTracingStatus,
+      lastStatus: pathtracing.getLastCreatePathTracerStatus,
+      module: pathtracing.PATH_TRACING_MODULE,
+      createPipeline: pathtracingPipeline.createPathTracingPipeline,
+    }),
     /** Cinematic still/accumulation path-tracing settings. Visual only: this
      *  constant never names a physics or chemistry parameter. */
     cinematicPathTracing: graphicsPresets.CINEMATIC_PATH_TRACING,
+  }),
+
+  /** Real upstream cinematic lighting / atmosphere / post FX. Every `pass()`
+   *  loads one pinned upstream export and forwards genuine caller inputs;
+   *  missing modules or missing real inputs fail closed. Exposure is not proof
+   *  of a rendered frame — individual ops stay EXPERIMENTAL until a browser
+   *  gate qualifies them. */
+  cinematic: Object.freeze({
+    pass: cinematic.createCinematicPass,
+    capabilities: cinematic.getCinematicCapabilities,
+    features: cinematic.CINEMATIC_FEATURES,
+    descriptors: cinematic.CINEMATIC_DESCRIPTORS,
+    cascadedShadows: cinematic.createCascadedShadows,
+    cascadedShadowNode: cinematic.createCascadedShadowNode,
+    reflectionProbe: cinematic.createReflectionProbe,
+    applyLightmap: cinematic.applyLightmap,
+    proceduralSky: cinematic.createProceduralSky,
+    errors: Object.freeze({
+      CinematicModuleError: cinematic.CinematicModuleError,
+      MissingCinematicInputError: cinematic.MissingCinematicInputError,
+    }),
+  }),
+
+  /** Real upstream `OIDNDenoiser` (three-gpu-pathtracer/webgpu) driven by the
+   *  bundled oidn-webgpu@0.6.1 runtime and vendored `.tza` weights. The working
+   *  `DenoiserPass` from `PhysX.reconstruction` is preserved unchanged. */
+  oidn: Object.freeze({
+    createDenoiser: oidn.createOidnDenoiser,
+    capabilities: oidn.getOidnCapabilities,
+    weightUrl: oidn.oidnWeightUrl,
+    weightUrls: oidn.allOidnWeightUrls,
+    weights: oidn.OIDN_WEIGHTS,
+    weightNames: oidn.OIDN_WEIGHT_NAMES,
+    module: oidn.OIDN_MODULE_SPECIFIERS,
+    raw: (): Promise<AnyRecord> => rawModules.oidnRuntime(),
+    errors: Object.freeze({
+      OidnUnavailableError: oidn.OidnUnavailableError,
+      OidnInitError: oidn.OidnInitError,
+    }),
   }),
 
   materials: Object.freeze({

@@ -82,6 +82,10 @@ const required = [
   // M31.3 reconstruction amendment: the optional browser WebGPU
   // denoise/upscale entry and its same-origin OIDN weights.
   "dist/reconstruction.js", "dist/reconstruction.d.ts",
+  // Blacklist-resolution mission: real upstream cinematic TSL/CSM passes and
+  // the real OIDNDenoiser route (the working DenoiserPass is preserved).
+  "dist/cinematic.js", "dist/cinematic.d.ts",
+  "dist/oidn-denoiser.js", "dist/oidn-denoiser.d.ts",
   // OPERATION PRISM ULTRA: optional PBR materials + hardware-aware graphics presets.
   "dist/materials.js", "dist/materials.d.ts",
   "dist/graphics-presets.js", "dist/graphics-presets.d.ts",

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PhysX-Web — public Genesis path-tracing route probe</title>
+  <script type="importmap">
+  {
+    "imports": {
+      "physx-web": "/packages/physx-web/dist/index.js",
+      "physx-web/pathtracing": "/packages/physx-web/dist/pathtracing.js",
+      "three": "/packages/physx-web/node_modules/three/build/three.module.js",
+      "three/webgpu": "/packages/physx-web/node_modules/three/build/three.webgpu.js",
+      "three/tsl": "/packages/physx-web/node_modules/three/build/three.tsl.js",
+      "three/": "/packages/physx-web/node_modules/three/",
+      "three-mesh-bvh": "/packages/physx-web/node_modules/three-mesh-bvh/src/index.js",
+      "three-mesh-bvh/webgpu": "/packages/physx-web/node_modules/three-mesh-bvh/src/webgpu/index.js",
+      "three-gpu-pathtracer/webgpu": "/packages/physx-web/node_modules/three-gpu-pathtracer/src/webgpu/index.js",
+      "xatlas-web": "/packages/physx-web/node_modules/xatlas-web/dist/xatlas-web.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <h1>PhysX-Web — public Genesis path-tracing route probe</h1>
+  <p>One shared WebGPURenderer driven through <code>PhysX.graphics.pathtracing</code>, tiny 64x64 scene, a few samples, real GPU sample-count readback and framebuffer export. No mock, no prerecorded image.</p>
+  <pre id="fatal"></pre>
+  <pre id="output">running</pre>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

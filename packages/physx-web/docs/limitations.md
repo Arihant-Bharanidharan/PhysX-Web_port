@@ -55,6 +55,55 @@ listed here as supported should be treated as unverified.
   point into `dist/`, so runtime behavior must be confirmed against a real
   published build.
 
+## Graphics (OPERATION GRAPHICS CLOSURE)
+
+The former non-V2 graphics blacklist was resolved with **existing pinned upstream
+implementations only** — no new engine, no JS physics fallback, no re-invented
+algorithm. The machine-readable registries are `RESOLVED_GRAPHICS_FEATURES` and
+`UNSUPPORTED_FEATURES` from `physx-web/graphics-presets`, surfaced as
+`PhysX.graphics.resolvedFeatures` / `PhysX.graphics.unsupportedFeatures`.
+
+**Resolved (provenance, not a rendered-frame claim).** Each maps to a real pinned
+upstream export and a Genesis route; `verified` stays `false` until a real browser
+frame drives that specific route:
+
+| Effect | Pinned upstream | Genesis route |
+|---|---|---|
+| `depth-of-field` | `three/addons/tsl/display/DepthOfFieldNode.js#dof` | `PhysX.cinematic.pass('depth-of-field')` |
+| `motion-blur` | `three/addons/tsl/display/MotionBlur.js#motionBlur` | `PhysX.cinematic.pass('motion-blur')` |
+| `cascaded-shadows` | `three/addons/csm/CSM.js#CSM + CSMShadowNode` | `PhysX.cinematic.cascadedShadows()` |
+| `contact-shadows` | `three/addons/tsl/display/GTAONode.js#ao` | `PhysX.cinematic.pass('ao')` |
+| `screen-space-global-illumination` | `three/addons/tsl/display/SSGINode.js#ssgi` | `PhysX.cinematic.pass('ssgi')` |
+| `subsurface-scattering` | `three/addons/tsl/display/SSSNode.js#sss` | `PhysX.cinematic.pass('sss')` |
+
+`PhysX.cinematic`, `PhysX.oidn` (real `OIDNDenoiser` via bundled
+`oidn-webgpu@0.6.1` + vendored `.tza` weights), and
+`PhysX.pathtracing.createPipeline` remain `EXPERIMENTAL` until their own browser
+gates pass. The working `DenoiserPass` under `PhysX.reconstruction` is preserved.
+
+**The only five items that remain unsupported**, each with an exact blocker and
+never silently enabled:
+
+- **`volumetric-clouds`** — no compatible established upstream ray-marched
+  volumetric-cloud implementation is pinned; upstream `Sky.js` clouds are a
+  procedural sky approximation, not participating media, and are not claimed as
+  such.
+- **`full-atmospheric-transport`** — only the analytic `Sky.js` model is
+  integrated (decorative); no full spectral atmospheric-transport simulation
+  exists in the pinned three.js tree.
+- **`hardware-ray-tracing`** — V2 exclusion (mission scope): no native DXR /
+  Vulkan RT / OptiX backend is permitted, and no WebGPU hardware-RT API exists
+  to bind.
+- **`native-dlss-ray-reconstruction`** — V2 exclusion: NVIDIA DLSS / DLSS Ray
+  Reconstruction are native-driver features with no open WebGPU upstream.
+- **`amd-ray-regeneration`** — V2 exclusion: AMD Ray Regeneration is a
+  native-driver feature with no open WebGPU upstream.
+
+Scope boundaries: M32 performance/hardware tuning and M33 cross-platform
+qualification plus full legacy regression have not started. Graphics presets
+never mutate physics or chemistry; every preset is `simulationUntouched: true`
+with an empty `physicsParameterKeys`.
+
 ## Evidence honesty
 
 - Gate names cited throughout these docs (for example `M27_RENDER_INTEROP_PASS`,

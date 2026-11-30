@@ -16,7 +16,8 @@ import {
 } from "../packages/physx-web/dist/materials.js";
 import {
   GRAPHICS_PRESET_NAMES, GRAPHICS_PRESETS, GRAPHICS_SETTING_KEYS,
-  UNSUPPORTED_FEATURES, detectGraphicsHardware, autoGraphicsPreset,
+  UNSUPPORTED_FEATURES, RESOLVED_GRAPHICS_FEATURES,
+  detectGraphicsHardware, autoGraphicsPreset,
   resolveGraphicsPreset,
 } from "../packages/physx-web/dist/graphics-presets.js";
 
@@ -286,12 +287,12 @@ async function run() {
   try { resolveGraphicsPreset("nope", highHw); } catch (e) { badPreset = e; }
   check(badPreset instanceof RangeError, "unknown graphics preset fails closed with RangeError");
 
-  // ---- Honest unsupported-feature list ----
+  // ---- Honest unsupported-feature list: only EXACT blockers remain ----
   const names = UNSUPPORTED_FEATURES.map((f) => f.name);
-  check(["hardware-ray-tracing", "native-dlss-ray-reconstruction",
-    "amd-ray-regeneration", "subsurface-scattering", "screen-space-global-illumination"]
-    .every((n) => names.includes(n)),
-    "unimplemented effects are listed explicitly, not silently enabled");
+  const blockers = ["hardware-ray-tracing", "native-dlss-ray-reconstruction",
+    "amd-ray-regeneration", "volumetric-clouds", "full-atmospheric-transport"];
+  check(blockers.every((n) => names.includes(n)) && names.length === blockers.length,
+    "the blacklist contains ONLY the five exact blockers, nothing else");
   check(UNSUPPORTED_FEATURES.find((f) => f.name === "hardware-ray-tracing")?.futureBackend === "hardware-rt" &&
     UNSUPPORTED_FEATURES.find((f) => f.name === "native-dlss-ray-reconstruction")?.futureBackend === "nvidia" &&
     UNSUPPORTED_FEATURES.find((f) => f.name === "amd-ray-regeneration")?.futureBackend === "amd",
@@ -299,9 +300,25 @@ async function run() {
   check(UNSUPPORTED_FEATURES.every((f) => typeof f.reason === "string" && f.reason.length > 10),
     "every unsupported feature carries an honest reason");
 
+  // ---- Resolved effects: pinned upstream provenance, NOT a rendered-frame claim ----
+  const resolvedNames = RESOLVED_GRAPHICS_FEATURES.map((f) => f.name);
+  const resolvedExpected = ["depth-of-field", "motion-blur", "cascaded-shadows",
+    "contact-shadows", "screen-space-global-illumination", "subsurface-scattering"];
+  check(resolvedExpected.every((n) => resolvedNames.includes(n)) &&
+    resolvedNames.length === resolvedExpected.length,
+    "six formerly-blacklisted effects are resolved through pinned upstream implementations");
+  check(resolvedExpected.every((n) => !names.includes(n)),
+    "resolved effects are removed from the unsupported blacklist");
+  check(RESOLVED_GRAPHICS_FEATURES.every((f) =>
+    typeof f.upstream === "string" && /^(three\/addons\/|three\/)/.test(f.upstream) &&
+    typeof f.api === "string" && f.api.startsWith("PhysX.cinematic.") &&
+    f.verified === false),
+    "each resolved effect names its exact upstream export, its Genesis route, and is not falsely marked verified");
+
   results.hardware = { high: highHw, low: lowHw, none: noDevice };
   results.resolvedExample = resolved;
   results.unsupportedFeatureNames = names;
+  results.resolvedFeatureNames = resolvedNames;
 }
 
 let fatal = null;

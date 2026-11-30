@@ -9,12 +9,17 @@
  * Only exact terminal gate markers (kind: "gate") or an executed Node/browser
  * selftest (kind: "selftest") count. `marker` is null for everything else.
  *
- * Bounded real path-traced frames DID execute under the
- * `PHYSX_PATH_TRACING_REAL_FRAME_PASS` gate, but that gate drove the DIRECT
- * upstream `WebGPUPathTracer` (64x64, 6 samples, ~24.7 s on this host), NOT the
- * public wrapper. No path tracing entry is promoted to "VERIFIED CALLABLE":
- * `pathtracing.create` / `pathtracing.status` stay EXPERIMENTAL because their
- * own route has not been qualified by a frame. See the limitations below.
+ * Two DISTINCT real-frame gates exist and are never conflated:
+ *   1. `PHYSX_PATH_TRACING_REAL_FRAME_PASS` drove the DIRECT upstream
+ *      `WebGPUPathTracer` (64x64, 6 samples, ~24.7 s on this host) without the
+ *      facade. It stays intact but does NOT promote any public entry.
+ *   2. `PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS` drove the SAME production wrapper
+ *      through `PhysX.graphics.pathtracing` / `PhysX.pathtracing` in a real
+ *      browser (64x64, 6 accumulated render() calls, GPU sample-count readback
+ *      min=4, renderTimeMs~11169, presented PNG framebuffer). Only the public
+ *      wrapper entries qualified by THAT route are promoted to "VERIFIED
+ *      CALLABLE" below. The OIDN, cinematic and `createPipeline` routes still
+ *      await their own browser frames and stay EXPERIMENTAL. See limitations.
  */
 
 import { VERSION } from "./version.js";
@@ -257,6 +262,50 @@ export const API_INVENTORY_ENTRIES: readonly ApiInventoryEntry[] = Object.freeze
     status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
     verification: gate("PHYSX_M31_4_ULTRA_SHOWCASE_PASS", "src/graphics-presets.ts#resolveGraphicsPreset"),
     limitation: "Applied visual settings and an explicit unavailable list; no visual-quality claim about physics." },
+  { id: "graphics.resolvedFeatures", path: "PhysX.graphics.resolvedFeatures", namespace: "graphics",
+    status: "EXPERIMENTAL", exposure: "PUBLIC FACADE",
+    verification: none("src/graphics-presets.ts#RESOLVED_GRAPHICS_FEATURES"),
+    limitation: "Provenance registry naming the exact pinned upstream export for each resolved blacklist effect. A pinned descriptor is not a rendered frame; each `verified` flag flips only when a real browser gate drives its route." },
+  { id: "graphics.pathtracing", path: "PhysX.graphics.pathtracing", namespace: "graphics",
+    status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
+    verification: gate("PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS", "src/sdk.ts#PhysX.graphics.pathtracing"),
+    limitation: "Same production wrapper as PhysX.pathtracing, surfaced on the unified graphics namespace. A real rendered frame executed through THIS route under PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS (64x64, 6 accumulated samples, GPU sample-count readback min=4, real render time, presented PNG framebuffer). No real-time claim; unrelated to physics accuracy." },
+
+  // ------------------------------------------------------------- CINEMATIC --
+  { id: "cinematic.pass", path: "PhysX.cinematic.pass", namespace: "cinematic",
+    status: "EXPERIMENTAL", exposure: "PUBLIC FACADE",
+    verification: none("src/cinematic.ts#createCinematicPass"),
+    limitation: "Loads one pinned upstream TSL display export per call (DOF/motion blur/bloom/LUT/SSGI/SSR/SSS/AO/godrays/AA/grade/sky/decal). Missing modules or missing REAL inputs fail closed. Exposure is never proof of a rendered effect." },
+  { id: "cinematic.capabilities", path: "PhysX.cinematic.capabilities", namespace: "cinematic",
+    status: "EXPERIMENTAL", exposure: "PUBLIC FACADE",
+    verification: none("src/cinematic.ts#getCinematicCapabilities"),
+    limitation: "Reports which pinned upstream exports resolved; resolution is not a rendered frame." },
+  { id: "cinematic.cascadedShadows", path: "PhysX.cinematic.cascadedShadows", namespace: "cinematic",
+    status: "EXPERIMENTAL", exposure: "PUBLIC FACADE",
+    verification: none("src/cinematic.ts#createCascadedShadows"),
+    limitation: "Real upstream CSM + CSMShadowNode from three/addons/csm. WebGPURenderer maps PCFSoftShadowMap to PCFShadowMap; soft-contact quality is a GPU approximation, never a measured soft shadow." },
+  { id: "cinematic.reflectionProbe", path: "PhysX.cinematic.reflectionProbe", namespace: "cinematic",
+    status: "EXPERIMENTAL", exposure: "PUBLIC FACADE",
+    verification: none("src/cinematic.ts#createReflectionProbe"),
+    limitation: "Real upstream PMREMGenerator / CubeCamera probe bake; needs a renderer + scene + real camera position. Exposure is not proof of a baked probe." },
+  { id: "cinematic.applyLightmap", path: "PhysX.cinematic.applyLightmap", namespace: "cinematic",
+    status: "EXPERIMENTAL", exposure: "PUBLIC FACADE",
+    verification: none("src/cinematic.ts#applyLightmap"),
+    limitation: "Attaches a caller-supplied real lightmap texture to a real mesh; no light transport is simulated here." },
+
+  // ------------------------------------------------------------------ OIDN --
+  { id: "oidn.createDenoiser", path: "PhysX.oidn.createDenoiser", namespace: "oidn",
+    status: "EXPERIMENTAL", exposure: "PUBLIC FACADE",
+    verification: none("src/oidn-denoiser.ts#createOidnDenoiser"),
+    limitation: "Real upstream OIDNDenoiser (three-gpu-pathtracer/webgpu) with the bundled oidn-webgpu@0.6.1 runtime and vendored .tza weights. Supports real albedo+normal HDR aux guides and color-only mode; missing runtime/weights fail closed. The working DenoiserPass under PhysX.reconstruction is preserved, not replaced. Awaits a real browser frame before promotion." },
+  { id: "oidn.capabilities", path: "PhysX.oidn.capabilities", namespace: "oidn",
+    status: "EXPERIMENTAL", exposure: "PUBLIC FACADE",
+    verification: none("src/oidn-denoiser.ts#getOidnCapabilities"),
+    limitation: "Reports module/weight availability explicitly; successful import is not denoising evidence." },
+  { id: "oidn.raw", path: "PhysX.oidn.raw", namespace: "oidn",
+    status: "AVAILABLE THROUGH RAW UPSTREAM API", exposure: "RAW LOADER",
+    verification: none("src/sdk.ts#rawModules.oidnRuntime"),
+    limitation: "Lazy loader for the bundled oidn-webgpu/dist/oidn.js runtime (Node ESM + browser safe); caller owns the returned module." },
 
   // -------------------------------------------------------------- MATERIALS --
   { id: "materials.create", path: "PhysX.materials.create", namespace: "materials",
@@ -326,13 +375,13 @@ export const API_INVENTORY_ENTRIES: readonly ApiInventoryEntry[] = Object.freeze
 
   // ------------------------------------------------------------ PATHTRACING --
   { id: "pathtracing.create", path: "PhysX.pathtracing.create", namespace: "pathtracing",
-    status: "EXPERIMENTAL", exposure: "PUBLIC FACADE",
-    verification: none("src/pathtracing.ts#createPathTracer"),
-    limitation: "Bounded real frames executed under PHYSX_PATH_TRACING_REAL_FRAME_PASS via the DIRECT upstream WebGPUPathTracer (64x64, 6 samples, renderSampleCalls=6, GPU sample-count readback min=4, renderTimeMs~24655); that gate does NOT qualify this wrapper route, so it stays EXPERIMENTAL. Import/constructor success never qualifies. OIDNDenoiser needs the missing oidn-webgpu package." },
+    status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
+    verification: gate("PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS", "src/pathtracing.ts#createPathTracer"),
+    limitation: "A real rendered frame executed through THIS wrapper under PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS (64x64, 6 accumulated render() calls, GPU sample-count readback min=4, renderTimeMs~11169, presented PNG framebuffer). The earlier PHYSX_PATH_TRACING_REAL_FRAME_PASS drove upstream directly and does not qualify this route. Import/constructor success never qualifies. The real OIDNDenoiser route is bound under PhysX.oidn with bundled oidn-webgpu@0.6.1 and vendored .tza weights but awaits its own browser frame before promotion." },
   { id: "pathtracing.status", path: "PhysX.pathtracing.status", namespace: "pathtracing",
-    status: "EXPERIMENTAL", exposure: "PUBLIC FACADE",
-    verification: none("src/pathtracing.ts#getPathTracingStatus"),
-    limitation: "Reports the honest EXPERIMENTAL/BLOCKED status; the bounded real-frame gate qualified upstream WebGPUPathTracer directly, not this route, so this never self-upgrades." },
+    status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
+    verification: gate("PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS", "src/pathtracing.ts#getPathTracingStatus"),
+    limitation: "The public route that this status describes was qualified by a real frame under PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS; the runtime probe itself still reports the honest EXPERIMENTAL/BLOCKED status and never self-upgrades. Verification is recorded in this inventory, not fabricated at runtime." },
   { id: "pathtracing.createPipeline", path: "PhysX.pathtracing.createPipeline", namespace: "pathtracing",
     status: "EXPERIMENTAL", exposure: "PUBLIC FACADE",
     verification: none("src/pathtracing-pipeline.ts#createPathTracingPipeline"),

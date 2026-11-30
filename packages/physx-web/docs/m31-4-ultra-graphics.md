@@ -85,12 +85,25 @@ Expensive OIDN denoise is **opt-in for `cinematic` only**, never an interactive
 default. Interactive tiers keep reconstruction spatial upscaling; `ultra` and
 `cinematic` stay native resolution.
 
-Explicitly **unsupported / future** (listed with reasons, never silently
-enabled): depth-of-field, motion-blur, volumetric clouds, cascaded shadows,
-contact shadows, screen-space global illumination, subsurface scattering,
-atmospheric scattering, hardware ray tracing, native DLSS ray reconstruction,
-AMD ray regeneration. Native NVIDIA/AMD providers and hardware RT remain future
-backends — fail-closed descriptors only in this increment.
+Blacklist resolution (see `OPERATION GRAPHICS CLOSURE` below): six formerly
+blacklisted effects are now **resolved through pinned, real upstream
+implementations** and exposed via `PhysX.cinematic` — depth-of-field,
+motion-blur, cascaded shadows, contact shadows (AO), screen-space global
+illumination, and subsurface scattering. Each entry in
+`RESOLVED_GRAPHICS_FEATURES` names its exact pinned upstream export and Genesis
+route; its `verified` flag stays `false` until a real browser frame drives that
+route. They are provenance, not a rendered-frame claim.
+
+Only five items remain **explicitly unsupported**, each with an exact blocker in
+`UNSUPPORTED_FEATURES` (never silently enabled):
+
+| Blocker | Exact reason |
+|---|---|
+| `volumetric-clouds` | No compatible established upstream volumetric-cloud implementation is pinned. Upstream `Sky.js` clouds are a procedural sky approximation, not ray-marched volumetric clouds. |
+| `full-atmospheric-transport` | Only the analytic `Sky.js` model is integrated (decorative); no full spectral atmospheric-transport simulation exists in the pinned three.js tree. |
+| `hardware-ray-tracing` | V2 exclusion (mission scope): no native DXR / Vulkan RT / OptiX backend is permitted and no WebGPU hardware RT API exists to bind. |
+| `native-dlss-ray-reconstruction` | V2 exclusion: NVIDIA DLSS / DLSS Ray Reconstruction are native-driver features with no open WebGPU upstream implementation. |
+| `amd-ray-regeneration` | V2 exclusion: AMD Ray Regeneration is a native-driver feature with no open WebGPU upstream implementation. |
 
 ## Verification actually executed
 
@@ -168,15 +181,64 @@ The showcase is `examples/m31-4-ultra-showcase/`. It writes a marker as the
 first line of `<pre id="output">` (`PHYSX_M31_4_ULTRA_SHOWCASE_PASS`) followed by
 one JSON payload with `results`, `checks`, and `fatal`.
 
+## OPERATION GRAPHICS CLOSURE — blacklist resolution (this increment)
+
+This increment resolves the documented non-V2 graphics blacklist using existing
+upstream implementations only. No new physics engine was introduced, no JS
+physics fallback was added, and no algorithm was re-invented.
+
+**Verified through a real browser frame**
+
+- `PhysX.graphics.pathtracing` and `PhysX.pathtracing.create` /
+  `PhysX.pathtracing.status` are `VERIFIED CALLABLE` in the API inventory. The
+  new gate `scripts/m31_pathtracing_public_gate.mjs`
+  (`PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS`) drove the **same production wrapper**
+  through the unified Genesis facade in headless Chrome: 64×64, 6 accumulated
+  `render()` calls, GPU sample-count readback `min=4`, `renderTimeMs≈11169`, and a
+  presented PNG framebuffer. The earlier `PHYSX_PATH_TRACING_REAL_FRAME_PASS`
+  gate drove upstream directly and remains intact but does **not** promote these
+  public entries. Import/constructor success alone never qualifies a route.
+
+**Exposed as EXPERIMENTAL (real upstream routes, awaiting their own browser frames)**
+
+- `PhysX.cinematic` — lazy TSL display passes (DOF, motion blur, bloom, LUT,
+  SSGI, SSR, SSS, AO, godrays, AA, grading), real upstream `CSM` +
+  `CSMShadowNode` cascaded shadows, `PMREMGenerator`/`CubeCamera` reflection
+  probes and caller-supplied lightmaps. Missing modules or missing real inputs
+  fail closed.
+- `PhysX.oidn` — real upstream `OIDNDenoiser` (`three-gpu-pathtracer/webgpu`)
+  with the bundled `oidn-webgpu@0.6.1` runtime and four vendored `.tza` weights.
+  Supports genuine albedo+normal HDR auxiliary guides and color-only mode. The
+  working `DenoiserPass` under `PhysX.reconstruction` is preserved, not replaced.
+- `PhysX.pathtracing.createPipeline` — composes the wrapper with the verified
+  `DenoiserPass`; `denoiseCadence: 0` by default, no real-time claim.
+
+The public-route gate is registered as `m31-pathtracing-public-driver` in
+`scripts/verify_m31_targeted.mjs` and runs sequentially as the single
+GPU-heavy process at `BelowNormal` priority with a small 64×64 fixture.
+
+Targeted commands executed and results:
+
+| Command | Result |
+|---|---|
+| `node scripts/verify_genesis_api.mjs` | PASS — 12/12 checks; 94 entries @ 0.31.0; 48 grounded gate markers |
+| `node scripts/verify_blacklist_graphics.mjs` | PASS — `PHYSX_BLACKLIST_GRAPHICS_PASS`, `failedAsserts: 0` |
+| `node scripts/m31_pathtracing_public_gate.mjs` | PASS — `PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS`, `failedAsserts: 0` |
+| `node scripts/verify_m31_targeted.mjs --only=audit,strict-tsc,build,blacklist-graphics-node,m31-pathtracing-public-driver` | PASS — `TARGETED_EXIT=0`, `failed: []`; legacy suite not enabled |
+
 ## Limitations
 
-- Status is `EXPERIMENTAL`, not `VERIFIED`. No full legacy regression suite was
-  run; 13 legacy gates remain reserved for M33 / V1.0 release qualification.
-- No compute path tracing, native DLSS RR, AMD Ray Regeneration, hardware RT,
-  SSS, GI, motion-blur, DOF, or volumetric effects are implemented here.
-- The showcase uses a small 64×64 fixture on an MX450-class GPU; these numbers
-  are not representative of high-resolution/RTX-class performance. No
-  GPU-heavy process was run concurrently; heavy benchmarks are deferred to
-  RTX 5090.
-- Native NVIDIA/AMD providers are fail-closed descriptors only. Unrelated dirty
-  files under `physx/` were preserved and are outside this increment.
+- Graphics presets remain `EXPERIMENTAL` (configuration, not a rendered-frame
+  claim). The verified claim is scoped to the public path-tracing wrapper route.
+- `PhysX.cinematic`, `PhysX.oidn` and `PhysX.pathtracing.createPipeline` are
+  `EXPERIMENTAL`: real upstream hooks are wired, but no functional browser frame
+  has qualified those specific routes yet.
+- Only the five exact blockers in the table above remain unsupported; the six
+  resolved effects are provenance entries, not verified rendered frames.
+- No full legacy regression suite was run; its 14 gates remain reserved for
+  M33 / V1.0 release qualification. M32 performance/hardware tuning and M33
+  cross-platform qualification have not started.
+- Fixtures are small (64×64) on an MX450-class GPU; these numbers are not
+  representative of high-resolution/RTX-class performance. No GPU-heavy process
+  ran concurrently. Unrelated dirty files under `physx/` were preserved and are
+  outside this increment.

@@ -88,7 +88,9 @@ These statuses are deliberate and must not be promoted without new evidence:
 
 | Surface | Status | Why |
 |---|---|---|
-| `pathtracing.create`, `pathtracing.status`, `pathtracing.createPipeline` | `EXPERIMENTAL` | The bounded `PHYSX_PATH_TRACING_REAL_FRAME_PASS` gate executed real frames through the DIRECT upstream `WebGPUPathTracer` (64×64, 6 samples, ~24.7 s on this host, GPU sample-count readback `min=4`), NOT through this wrapper route. Import/constructor success never qualifies. `OIDNDenoiser` is blocked by the missing `oidn-webgpu` package. The pipeline composes the wrapper with the verified OIDN `DenoiserPass` but never denoises per interactive sample (`denoiseCadence: 0` by default); no real-time claim is made. |
+| `pathtracing.create`, `pathtracing.status`, `graphics.pathtracing` | `VERIFIED CALLABLE` (gate) | A **separate** real-frame gate, `PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS`, drove the SAME production wrapper through `PhysX.graphics.pathtracing` / `PhysX.pathtracing` (64×64, 6 accumulated `render()` calls, GPU sample-count readback `min=4`, `renderTimeMs≈11169`, presented PNG framebuffer). The earlier `PHYSX_PATH_TRACING_REAL_FRAME_PASS` drove upstream directly and does **not** promote these entries. The runtime status probe still reports `EXPERIMENTAL` and never self-upgrades; verification is recorded in this inventory. |
+| `pathtracing.createPipeline` | `EXPERIMENTAL` | Composes the wrapper with the verified OIDN `DenoiserPass` but never denoises per interactive sample (`denoiseCadence: 0` by default); no real-time claim is made and no browser frame has qualified this composed route. |
+| `oidn.createDenoiser`, `oidn.capabilities`, `cinematic.*` | `EXPERIMENTAL` | Real upstream hooks are now wired: `OIDNDenoiser` via bundled `oidn-webgpu@0.6.1` + vendored `.tza` weights, and pinned TSL/CSM/PMREM cinematic passes. The former `oidn-webgpu` blocker is resolved. Missing modules or real inputs fail closed. Exposure is not a rendered frame, so no gate marker or `VERIFIED` status is attached until their own browser gates pass. |
 | `joints.status`, `vehicles.status` | `MISSING BINDING` | Upstream constructors exist, but no typed browser-safe binding is exposed. Use RAW upstream access. |
 | `destruction.status`, `effects.hardwareRayTracing` | `BACKEND UNSUPPORTED` | Blast is native-only; no RTX/DXR backend is implemented or measured. |
 | `effects.volumetricFog`, `effects.atmosphericScattering`, `effects.decals`, `effects.createSky`, `effects.createFog`, `effects.createVolumetricFog`, `effects.createDecal`, `effects.capabilities` | `EXPERIMENTAL` | Real lazy upstream-backed factories now exist (analytic `SkyMesh`, TSL fog / height-fog / godrays, projected `DecalGeometry`). They are **decorative approximations**, not participating-media ray marching or full spectral atmospheric transport; missing upstream modules return `null`, never a fabricated mesh. Exposure is not proof of a rendered effect, so no gate marker or `VERIFIED` status is attached. |
@@ -104,7 +106,7 @@ claims.
 
 ### OPERATION PRISM: path tracing, neural denoise, effects
 
-Three additive subpath exports are available; all are lazy and never evaluated on
+Additive subpath exports are available; all are lazy and never evaluated on
 import of `physx-web`:
 
 ```ts
@@ -112,6 +114,9 @@ import { createPathTracer } from "physx-web/pathtracing";
 import { createPathTracingPipeline } from "physx-web/pathtracing-pipeline";
 import { createSky, createFog, createVolumetricFog, createDecal,
          getEffectsCapabilities } from "physx-web/effects";
+import { createCinematicPass, createCascadedShadows, createReflectionProbe,
+         applyLightmap, getCinematicCapabilities } from "physx-web/cinematic";
+import { createOidnDenoiser, getOidnCapabilities } from "physx-web/oidn-denoiser";
 ```
 
 - `createPathTracer(renderer, opts)` wraps the one shared-device upstream
@@ -154,7 +159,9 @@ PhysX.simple.dispose(world);
 // ADVANCED: read the honest contract before depending on a surface.
 const inventory = getApiInventory();
 const status = inventory.entries.find((e) => e.id === "pathtracing.create");
-// status.status === "EXPERIMENTAL" — do not build production UI around a frame claim.
+// status.status === "VERIFIED CALLABLE", backed by the real-frame gate
+// PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS — see the verification section below.
+// Cinematic / OIDN / createPipeline entries remain EXPERIMENTAL.
 
 // RAW: lazy upstream access, caller owns the returned object, no native pointer.
 const three = await PhysX.raw.modules.three();
@@ -166,14 +173,28 @@ const three = await PhysX.raw.modules.three();
   (13 structural checks over `dist/`).
 - Genesis exposure gate: `node scripts/verify_genesis_api.mjs` from the repo root
   (12 checks; structural — it never executes physics, rendering, or a tracer).
-- Bounded real path-tracing gate: `node scripts/m31_pathtracing_gate.mjs` from the
-  repo root (`PHYSX_PATH_TRACING_REAL_FRAME_PASS`). A real headless-Chrome WebGPU
-  session drove the DIRECT upstream `WebGPUPathTracer` on one 64×64 canvas for 6
-  `renderSample()` calls, with a genuine GPU sample-count readback (`min=4`,
-  `max=4`, `avg=4`) and `renderTimeMs≈24655` (~24.7 s — far from real time).
-  `gpuFrameTimeMs`, `gpuMemoryBytes` and `denoiseReconstructionMs` stay `null`.
-  This gate qualifies the upstream tracer only: `pathtracing.create` /
-  `pathtracing.status` remain `EXPERIMENTAL` and are never promoted by it.
+- Blacklist-resolution gate: `node scripts/verify_blacklist_graphics.mjs`
+  (`PHYSX_BLACKLIST_GRAPHICS_PASS`). Asserts the six resolved effects name pinned
+  upstream modules and that `UNSUPPORTED_FEATURES` contains exactly the five
+  blockers (no silently enabled feature).
+- Two DISTINCT real path-tracing gates exist and are never conflated:
+  - `node scripts/m31_pathtracing_gate.mjs` (`PHYSX_PATH_TRACING_REAL_FRAME_PASS`)
+    drove the DIRECT upstream `WebGPUPathTracer` on one 64×64 canvas for 6
+    `renderSample()` calls, with a genuine GPU sample-count readback (`min=4`,
+    `max=4`, `avg=4`) and `renderTimeMs≈24655` (~24.7 s — far from real time).
+    `gpuFrameTimeMs`, `gpuMemoryBytes` and `denoiseReconstructionMs` stay `null`.
+    This gate qualifies the upstream tracer only and promotes no public entry.
+  - `node scripts/m31_pathtracing_public_gate.mjs`
+    (`PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS`) drove the SAME production wrapper
+    through `PhysX.graphics.pathtracing` / `PhysX.pathtracing.create` in headless
+    Chrome: 64×64, 6 accumulated `render()` calls + `requestAnimationFrame`,
+    GPU sample-count readback `min=4`, `renderTimeMs≈11169`, and a presented PNG
+    framebuffer. This is the gate that promotes exactly `pathtracing.create`,
+    `pathtracing.status` and `graphics.pathtracing` to `VERIFIED CALLABLE`.
+- Both GPU gates run sequentially as the single GPU-heavy process at
+  `BelowNormal` priority with small 64×64 fixtures; neither was run concurrently.
 - Browser gates remain the authority for functional claims. Gate markers cited
   in the inventory point at those existing drivers; they are not re-run by the
-  structural verifiers and are never upgraded on import success.
+  structural verifiers and are never upgraded on import success. `oidn.*`,
+  `cinematic.*` and `pathtracing.createPipeline` stay `EXPERIMENTAL` until their
+  own real browser frames pass.

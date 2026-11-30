@@ -303,7 +303,7 @@ const NEW_SRC = [
   "rendering.ts", "assets.ts", "lighting.ts", "animation.ts", "pathtracing.ts",
   "bvh.ts", "geometry.ts", "navigation.ts", "audio.ts", "project.ts",
   "reconstruction.ts", "materials.ts", "graphics-presets.ts",
-  "pathtracing-pipeline.ts", "effects.ts",
+  "pathtracing-pipeline.ts", "effects.ts", "cinematic.ts", "oidn-denoiser.ts",
 ].map((f) => `packages/physx-web/src/${f}`);
 
 function auditGate() {
@@ -408,7 +408,7 @@ const ALL_GATES = [
     [TSC, "--noEmit", "--strict", "-p", "tsconfig.json"], PKG,
     [...NEW_SRC, "packages/physx-web/src/editor.ts", "packages/physx-web/tsconfig.json",
       "packages/physx-web/package.json", "packages/physx-web/dist"]),
-  npmGate("build", "Deterministic SDK build (31 targets)", ["run", "build"], PKG,
+  npmGate("build", "Deterministic SDK build (49 targets)", ["run", "build"], PKG,
     [...NEW_SRC, "packages/physx-web/src/editor.ts", "packages/physx-web/build.mjs",
       "packages/physx-web/tsconfig.json", "packages/physx-web/package.json"],
     (r) => /targets|built|wrote/i.test(r.stdout) || r.code === 0),
@@ -461,6 +461,22 @@ const ALL_GATES = [
     [...NEW_SRC, "scripts/verify_ultra_graphics.mjs", "packages/physx-web/package.json"],
     (r) => r.stdout.startsWith("PHYSX_ULTRA_GRAPHICS_PASS") &&
       /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), false),
+  nodeGate("blacklist-graphics-node", "Blacklist-resolution Node-only gate (cinematic + OIDN)",
+    [path.join(REPO, "scripts", "verify_blacklist_graphics.mjs")], REPO,
+    [...NEW_SRC, "scripts/verify_blacklist_graphics.mjs", "packages/physx-web/package.json"],
+    (r) => r.stdout.startsWith("PHYSX_BLACKLIST_GRAPHICS_PASS") &&
+      /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), false),
+  // Public path-tracing route: a SEPARATE real-browser gate that drives the
+  // production wrapper through PhysX.graphics.pathtracing / PhysX.pathtracing.
+  // It is distinct from the committed DIRECT upstream gate and is the ONLY
+  // evidence that promotes the public wrapper entries to VERIFIED CALLABLE.
+  nodeGate("m31-pathtracing-public-driver", "Public path-tracing real-browser route driver",
+    [path.join(REPO, "scripts", "m31_pathtracing_public_gate.mjs")], REPO,
+    [...NEW_SRC, "packages/physx-web/dist", "examples/m31-pathtracing-public",
+      "scripts/m31_pathtracing_public_gate.mjs", "scripts/m31_browser_gate.mjs",
+      "scripts/lib_gate_runner.mjs", "packages/physx-web/package.json"],
+    (r) => r.stdout.includes("PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS") &&
+      /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), true),
   nodeGate("m31-4-ultra-showcase-driver", "M31.4 PRISM ULTRA real-browser showcase driver",
     [path.join(REPO, "scripts", "m31_4_ultra_showcase_driver.mjs")], REPO,
     [...NEW_SRC, "packages/physx-web/dist", "examples/m31-4-ultra-showcase",

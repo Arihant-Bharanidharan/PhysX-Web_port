@@ -10,7 +10,9 @@
  *        - gate markers are grounded in real repo source (never invented);
  *        - selftest / gate evidence cites a file that exists on disk;
  *        - RAW LOADER and STATUS ONLY entries never claim a passing gate;
- *        - no path-tracing entry is "VERIFIED CALLABLE" and no unsupported
+ *        - only the two public-wrapper path-tracing entries qualified by
+ *          PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS are "VERIFIED CALLABLE"; every
+ *          other path-tracing / effect entry stays honest and no unsupported
  *          namespace is promoted;
  *   3. the frozen facade exposes every PUBLIC FACADE path plus all access tiers;
  *   4. no facade key or parameter accepts an arbitrary native pointer;
@@ -149,8 +151,22 @@ check("honest statuses for deferred / unsupported surfaces", () => {
     assert(e, `missing inventory entry ${id}`);
     assert(e.status === status, `${id}=${e.status}, expected ${status}`);
   };
-  require("pathtracing.create", "EXPERIMENTAL");
-  require("pathtracing.status", "EXPERIMENTAL");
+  // Only the two public-wrapper entries qualified by a real frame through
+  // PhysX.graphics.pathtracing / PhysX.pathtracing are VERIFIED CALLABLE.
+  // The gate marker must be the one grounded by that public-route frame, never
+  // the DIRECT upstream gate (which drove WebGPUPathTracer without the facade).
+  const PUBLIC_GATE = "PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS";
+  require("pathtracing.create", "VERIFIED CALLABLE");
+  require("pathtracing.status", "VERIFIED CALLABLE");
+  for (const id of ["pathtracing.create", "pathtracing.status"]) {
+    const e = byId[id];
+    assert(e.verification.kind === "gate", `${id} lacks a gate verification`);
+    assert(e.verification.marker === PUBLIC_GATE,
+      `${id} marker ${e.verification.marker}, expected ${PUBLIC_GATE}`);
+  }
+  require("graphics.pathtracing", "VERIFIED CALLABLE");
+  assert(byId["graphics.pathtracing"].verification.marker === PUBLIC_GATE,
+    `graphics.pathtracing marker ${byId["graphics.pathtracing"].verification.marker}, expected ${PUBLIC_GATE}`);
   require("destruction.status", "BACKEND UNSUPPORTED");
   require("effects.hardwareRayTracing", "BACKEND UNSUPPORTED");
   require("joints.status", "MISSING BINDING");
@@ -165,8 +181,15 @@ check("honest statuses for deferred / unsupported surfaces", () => {
     require(id, "EXPERIMENTAL");
   }
   require("pathtracing.createPipeline", "EXPERIMENTAL");
-  for (const e of inventory.entries.filter(e => e.namespace === "pathtracing")) {
-    assert(e.status !== "VERIFIED CALLABLE", `pathtracing ${e.id} claimed VERIFIED`);
+  // Exactly the three public-wrapper entries may be VERIFIED; every other
+  // pathtracing entry (notably createPipeline) must stay honest.
+  const PROMOTED = new Set(["pathtracing.create", "pathtracing.status", "graphics.pathtracing"]);
+  for (const e of inventory.entries.filter(e => e.namespace === "pathtracing" || e.id === "graphics.pathtracing")) {
+    if (PROMOTED.has(e.id)) {
+      assert(e.status === "VERIFIED CALLABLE", `promoted ${e.id} lost VERIFIED status`);
+    } else {
+      assert(e.status !== "VERIFIED CALLABLE", `pathtracing ${e.id} claimed VERIFIED`);
+    }
   }
   // Every promoted effect entry must stay an honest approximation: no VERIFIED
   // status and no gate marker may be attached to a decorative effect.
@@ -174,7 +197,7 @@ check("honest statuses for deferred / unsupported surfaces", () => {
     assert(e.status !== "VERIFIED CALLABLE", `effects ${e.id} claimed VERIFIED`);
     assert(e.verification.kind !== "gate", `effects ${e.id} claimed a gate marker`);
   }
-  return "effects promoted to EXPERIMENTAL approximations; no path-traced frame promoted; unsupported surfaces unchanged";
+  return "public path-tracing route promoted by real frame; effects stay EXPERIMENTAL approximations; unsupported surfaces unchanged";
 });
 
 check("all agreed namespaces are inventoried", () => {
