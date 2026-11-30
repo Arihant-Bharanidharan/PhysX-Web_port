@@ -106,6 +106,11 @@ struct Model {
   // molecular-weight accessor and by the molar->mass energy conversion in
   // pxwChemHeatRelease.
   std::vector<double> molWeight;
+  // Reuse only the most recent modest batch; large workloads keep their
+  // temporary allocation so a single spike cannot pin unbounded device memory.
+  int cachedStateBatch = 0;
+  real_type_2d_view_host cachedStateHost;
+  real_type_2d_view cachedStateDevice;
 };
 
 std::mutex g_mutex;
@@ -147,11 +152,27 @@ policy_type makePolicy(int nBatch, ordinal_type per_team_extent) {
 // Upload a host (nBatch x stride) SoA state view to the device.
 int uploadState(Model &m, int nBatch, const double *state, real_type_2d_view &device) {
   if (nBatch <= 0 || state == nullptr) return fail(PXW_CHEM_ERR_ARG, "invalid batch/state");
-  real_type_2d_view_host host("pxw::state", nBatch, m.stride);
+  constexpr int kMaxCachedStateBatch = 256;
+  constexpr size_t kMaxCachedStateBytes = 8u * 1024u * 1024u;
+  real_type_2d_view_host host;
+  if (nBatch <= kMaxCachedStateBatch && m.stride > 0 &&
+      static_cast<size_t>(m.stride) <= kMaxCachedStateBytes / (sizeof(double) * static_cast<size_t>(nBatch))) {
+    if (m.cachedStateBatch != nBatch) {
+      real_type_2d_view_host nextHost("pxw::state", nBatch, m.stride);
+      real_type_2d_view nextDevice("pxw::state::dev", nBatch, m.stride);
+      m.cachedStateHost = nextHost;
+      m.cachedStateDevice = nextDevice;
+      m.cachedStateBatch = nBatch;
+    }
+    host = m.cachedStateHost;
+    device = m.cachedStateDevice;
+  } else {
+    host = real_type_2d_view_host("pxw::state", nBatch, m.stride);
+    device = real_type_2d_view("pxw::state::dev", nBatch, m.stride);
+  }
   for (int i = 0; i < nBatch; ++i)
     for (ordinal_type j = 0; j < m.stride; ++j)
       host(i, j) = state[static_cast<size_t>(i) * m.stride + j];
-  device = real_type_2d_view("pxw::state::dev", nBatch, m.stride);
   Kokkos::deep_copy(device, host);
   return PXW_CHEM_OK;
 }

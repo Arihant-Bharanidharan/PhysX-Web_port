@@ -31,12 +31,22 @@
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
 #include <vector>
 
 namespace {
+
+unsigned long long profileStateAllocs = 0, profileStateBytes = 0;
+void profileAllocation(Kokkos_Profiling_SpaceHandle, const char* label, const void*, uint64_t bytes) {
+  if (std::strncmp(label, "pxw::state", 10) == 0) {
+    ++profileStateAllocs;
+    profileStateBytes += bytes;
+  }
+}
 
 const unsigned MAGIC = 0x50575843u; /* 'PXWC', same as gpu_compare.py layout */
 
@@ -193,6 +203,44 @@ int main(int argc, char **argv) {
                             ropFwd.data(), ropRev.data()) != PXW_CHEM_OK) {
     std::fprintf(stderr, "pxwChemRateOfProgress: %s\n", pxwChemLastError());
     return failure("pxwChemRateOfProgress");
+  }
+
+  // Optional M32.2 profile: same production ABI and quality settings, with
+  // batch changes to check workspace invalidation and the non-cached path.
+  if (std::getenv("PXW_CHEM_PROFILE")) {
+    const std::vector<double> initialOmega = omega;
+    for (int batch : {6, 12, 257, 12}) {
+      std::vector<double> input((size_t)batch * svd), output((size_t)batch * ns);
+      for (int i = 0; i < batch; ++i)
+        for (int j = 0; j < svd; ++j)
+          input[(size_t)i * svd + j] = state[(size_t)(i % nBatch) * svd + j];
+      if (pxwChemNetProduction(h, batch, input.data(), output.data()) != PXW_CHEM_OK)
+        return failure("profile batch resize");
+      for (int j = 0; j < ns; ++j)
+        if (std::abs(output[j] - initialOmega[j]) > 1e-12 * (1.0 + std::abs(initialOmega[j])))
+          return failure("profile batch resize numerical mismatch");
+    }
+    std::puts("PROFILE_BATCH_RESIZE_PASS 6,12,257,12");
+    for (int i = 0; i < 3; ++i) {
+      if (pxwChemNetProduction(h, nBatch, state.data(), omega.data()) != PXW_CHEM_OK ||
+          pxwChemRateOfProgress(h, nBatch, state.data(), ropFwd.data(), ropRev.data()) != PXW_CHEM_OK)
+        return failure("profile warmup");
+    }
+    Kokkos::Tools::Experimental::set_allocate_data_callback(profileAllocation);
+    for (int i = 0; i < 20; ++i) {
+      const auto begin = std::chrono::steady_clock::now();
+      if (pxwChemNetProduction(h, nBatch, state.data(), omega.data()) != PXW_CHEM_OK)
+        return failure("profile production");
+      const auto mid = std::chrono::steady_clock::now();
+      if (pxwChemRateOfProgress(h, nBatch, state.data(), ropFwd.data(), ropRev.data()) != PXW_CHEM_OK)
+        return failure("profile rate");
+      const auto end = std::chrono::steady_clock::now();
+      std::printf("PROFILE trial=%d production_ms=%.6f rate_ms=%.6f\n", i,
+        std::chrono::duration<double, std::milli>(mid - begin).count(),
+        std::chrono::duration<double, std::milli>(end - mid).count());
+    }
+    Kokkos::Tools::Experimental::set_allocate_data_callback(nullptr);
+    std::printf("PROFILE_STATE_ALLOCATIONS count=%llu bytes=%llu\n", profileStateAllocs, profileStateBytes);
   }
 
   /* No kernel is launched in this file, so any asynchronous device error
