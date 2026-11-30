@@ -111,17 +111,22 @@ async function run() {
     "every cinematic descriptor names a pinned three.js specifier and exact export");
 
   const resolvedNames = RESOLVED_GRAPHICS_FEATURES.map((entry) => entry.name);
-  check(resolvedNames.length === 6 &&
+  check(resolvedNames.length === 9 &&
     ["depth-of-field", "motion-blur", "cascaded-shadows", "screen-space-ambient-occlusion",
-      "screen-space-global-illumination", "subsurface-scattering"]
+      "screen-space-global-illumination", "subsurface-scattering",
+      "volumetric-clouds", "full-atmospheric-transport", "contact-shadows"]
       .every((name) => resolvedNames.includes(name)),
-    "six formerly-blacklisted effects are registered as resolved");
+    "nine formerly-blacklisted effects are registered as resolved");
   check(RESOLVED_GRAPHICS_FEATURES.every((entry) => !UNSUPPORTED_FEATURES.some((u) => u.name === entry.name)),
     "resolved effects do not appear in the remaining-blocker blacklist");
   check(UNSUPPORTED_FEATURES.map((f) => f.name).sort().join(",") ===
-    ["hardware-ray-tracing", "native-dlss-ray-reconstruction", "amd-ray-regeneration",
-      "volumetric-clouds", "full-atmospheric-transport", "contact-shadows"].sort().join(","),
-    "only the six exact blockers remain unsupported");
+    ["hardware-ray-tracing", "native-dlss-ray-reconstruction", "amd-ray-regeneration"].sort().join(","),
+    "only the three V2 exclusions remain unsupported");
+  check(["volumetric-clouds", "full-atmospheric-transport", "contact-shadows"].every((n) => {
+    const entry = RESOLVED_GRAPHICS_FEATURES.find((f) => f.name === n);
+    return entry && entry.verified === false && entry.api.startsWith("PhysX.") &&
+      typeof entry.upstream === "string" && entry.upstream.length > 10;
+  }), "the three newly-resolved blockers carry pinned upstream provenance and stay unverified");
   for (const entry of RESOLVED_GRAPHICS_FEATURES) {
     const feature = entry.api.match(/pass\('([^']+)'\)/)?.[1];
     if (feature && feature in CINEMATIC_DESCRIPTORS) {
@@ -134,16 +139,20 @@ async function run() {
   const newIds = ["graphics.resolvedFeatures", "graphics.pathtracing", "cinematic.pass",
     "cinematic.capabilities", "cinematic.cascadedShadows", "cinematic.reflectionProbe",
     "cinematic.applyLightmap", "oidn.createDenoiser", "oidn.capabilities", "oidn.raw",
-    "pathtracing.createPipeline"];
+    "pathtracing.createPipeline", "volumetricClouds.create", "atmosphericTransport.create",
+    "contactShadows.create"];
   const inventory = new Map(API_INVENTORY_ENTRIES.map((entry) => [entry.id, entry]));
   check(newIds.every((id) => inventory.has(id)), "all new Genesis API entries are inventoried");
-  // Seven new entries are legitimately promoted, each by its OWN exact real-frame
-  // gate and never by conflating the four distinct routes:
+  // Ten new entries are legitimately promoted, each by its OWN exact real-frame
+  // gate and never by conflating the routes:
   //   - graphics.pathtracing: PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS
   //   - cinematic.pass / cascadedShadows / reflectionProbe / applyLightmap:
   //       PHYSX_GRAPHICS_SURFACE_FRAMES_PASS
   //   - oidn.createDenoiser / pathtracing.createPipeline:
   //       PHYSX_OIDN_WEBGPU_FRAME_PASS
+  //   - volumetricClouds.create: PHYSX_VOLUMETRIC_CLOUDS_PASS
+  //   - atmosphericTransport.create: PHYSX_ATMOSPHERIC_TRANSPORT_PASS
+  //   - contactShadows.create: PHYSX_CONTACT_SHADOWS_PASS
   // A VERIFIED status is accepted ONLY for those ids and ONLY with the exact
   // gate marker that qualified them; every other new entry must stay honest.
   // This is stricter than a blanket "no VERIFIED" check: it rejects false
@@ -156,6 +165,9 @@ async function run() {
     "cinematic.applyLightmap": "PHYSX_GRAPHICS_SURFACE_FRAMES_PASS",
     "oidn.createDenoiser": "PHYSX_OIDN_WEBGPU_FRAME_PASS",
     "pathtracing.createPipeline": "PHYSX_OIDN_WEBGPU_FRAME_PASS",
+    "volumetricClouds.create": "PHYSX_VOLUMETRIC_CLOUDS_PASS",
+    "atmosphericTransport.create": "PHYSX_ATMOSPHERIC_TRANSPORT_PASS",
+    "contactShadows.create": "PHYSX_CONTACT_SHADOWS_PASS",
   };
   check(newIds.every((id) => {
     const entry = inventory.get(id);

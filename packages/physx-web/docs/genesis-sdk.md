@@ -92,7 +92,10 @@ These statuses are deliberate and must not be promoted without new evidence:
 | `pathtracing.createPipeline` | `VERIFIED CALLABLE` (gate) | `PHYSX_OIDN_WEBGPU_FRAME_PASS` drove this composed route in a real browser frame: `getModelName()` reported `rt_ldr_small` before and `rt_hdr_small` after `denoiseNow()`, sample counts `min=max=avg=6`, `renderTimeMs≈713`, output `[64,64]`. It composes the wrapper with the `DenoiserPass` from `src/reconstruction.ts` (**not** the OIDN wrapper); denoising stays explicit (`denoiseCadence: 0` by default), with no real-time, per-interactive-sample or reconstruction-time claim. |
 | `cinematic.pass`, `cinematic.cascadedShadows`, `cinematic.reflectionProbe`, `cinematic.applyLightmap` | `VERIFIED CALLABLE` (gate) | `PHYSX_GRAPHICS_SURFACE_FRAMES_PASS` drove sepia/rgb-shift/bloom TSL passes, a real upstream CSM instance (3 directional lights, `USE_CSM`/`CSM_CASCADES`/`CSM_FADE` defines), a PMREM baked probe and a channel-0 lightmap in real browser frames with pixel readbacks. CSM's frame delta is informational only (WebGPU maps `PCFSoftShadowMap` to `PCFShadowMap`; the WebGL `onBeforeCompile` patch is not consumed by WebGPU NodeMaterials); GTAO stays screen-space AO, not contact shadows. |
 | `oidn.createDenoiser` | `VERIFIED CALLABLE` (gate) | `PHYSX_OIDN_WEBGPU_FRAME_PASS` separately drove the real `OIDNDenoiser` (bundled `oidn-webgpu@0.6.1` + vendored `.tza` weights) in color-only mode: `complete:true`, noise `~0.1714 → ~0.0117`, `colorOnlyFallbacks=1`, `auxInputsUsed=0`. Albedo+normal HDR guides are supported but were not used in that frame. The working `DenoiserPass` under `PhysX.reconstruction` is preserved, not replaced. |
-| `oidn.capabilities`, `oidn.raw`, `cinematic.capabilities`, `graphics.resolvedFeatures` | `EXPERIMENTAL` / `AVAILABLE THROUGH RAW UPSTREAM API` | Capability probes, RAW loaders and the provenance registry are exposure, not a rendered frame; they never self-promote just because a sibling route was framed. The `verified` flag in `RESOLVED_GRAPHICS_FEATURES` stays `false` by design. |
+| `volumetricClouds.create` | `VERIFIED CALLABLE` (gate) | `PHYSX_VOLUMETRIC_CLOUDS_PASS` drove the real upstream `@yong_three/three-clouds@0.1.3` WebGPU `CloudsNode` raymarch through this production wrapper in a real browser frame (64×64, 7 readbacks, including two genuine throwaway warm-up frames because upstream `CloudsResolveNode` reprojects from the previous frame). Density signature `111225`, sun-illumination delta `86097`, cloud-shadow delta `6342`. A finite-resolution, temporally reprojected upstream raymarch — not an analytic or decorative cloud approximation. |
+| `atmosphericTransport.create` | `VERIFIED CALLABLE` (gate) | `PHYSX_ATMOSPHERIC_TRANSPORT_PASS` drove the real upstream `@takram/three-atmosphere@0.19.1` Bruneton aerial-perspective `RenderPipeline` through this production wrapper in a real browser frame (64×64, 5 readbacks). Altitude-dependent transport delta `1713723`, sunset-coloration delta `16020`, distant-object attenuation `farHalfChange=122.66` vs `nearHalfChange=2`. Finite wavelengths `680/550/440 nm`, `worldToUnit=0.001`, `minCosLight=cos(120°)`, STBN camera→object raymarch: **not** unrestricted spectral atmospheric transport. |
+| `contactShadows.create` | `VERIFIED CALLABLE` (gate) | `PHYSX_CONTACT_SHADOWS_PASS` drove a dedicated depth `RenderTarget` plus upstream `three@0.187.0` `GaussianBlurNode` (`gaussianBlur`, sigma 4 → kernel 11) in a real browser frame (64×64, 5 readbacks). Adding a shadow-casting group changed the framebuffer, a closer blocker darkened pixels, and `setBlur(8)` caused a further measurable change; the shared `GPUDevice` was never destroyed. Depth-target contact shadows only: no GTAO, no SSAO, no CSM quality is claimed. |
+| `oidn.capabilities`, `oidn.raw`, `cinematic.capabilities`, `graphics.resolvedFeatures` | `EXPERIMENTAL` / `AVAILABLE THROUGH RAW UPSTREAM API` | Capability probes, RAW loaders and the provenance registry are exposure, not a rendered frame; they never self-promote just because a sibling route was framed. The `verified` flag in `RESOLVED_GRAPHICS_FEATURES` stays `false` by design, also for the three newly resolved blockers above. |
 | `joints.status`, `vehicles.status` | `MISSING BINDING` | Upstream constructors exist, but no typed browser-safe binding is exposed. Use RAW upstream access. |
 | `destruction.status`, `effects.hardwareRayTracing` | `BACKEND UNSUPPORTED` | Blast is native-only; no RTX/DXR backend is implemented or measured. |
 | `effects.volumetricFog`, `effects.atmosphericScattering`, `effects.decals`, `effects.createSky`, `effects.createFog`, `effects.createVolumetricFog`, `effects.createDecal`, `effects.capabilities` | `EXPERIMENTAL` | Real lazy upstream-backed factories now exist (analytic `SkyMesh`, TSL fog / height-fog / godrays, projected `DecalGeometry`). They are **decorative approximations**, not participating-media ray marching or full spectral atmospheric transport; missing upstream modules return `null`, never a fabricated mesh. Exposure is not proof of a rendered effect, so no gate marker or `VERIFIED` status is attached. |
@@ -136,10 +139,21 @@ import { createOidnDenoiser, getOidnCapabilities } from "physx-web/oidn-denoiser
   no real-time claim is made.
 - Effects factories are thin wrappers over upstream `SkyMesh`, TSL fog nodes and
   projected `DecalGeometry`. `getEffectsCapabilities()` reports which upstream
-  modules resolved; a capability is exposure, not a rendered frame. Full
-  atmospheric transport and ray-marched participating media are listed in
-  `graphics.unsupportedFeatures` as `full-atmospheric-transport` and are never
-  claimed.
+  modules resolved; a capability is exposure, not a rendered frame. These
+  decorative effects are **not** participating-media ray marching or spectral
+  atmospheric transport. Those two capabilities are separate, now-gated routes
+  (`PhysX.volumetricClouds.create` and `PhysX.atmosphericTransport.create`,
+  described below) driven by real upstream nodes — the decorative factories
+  themselves still carry no gate. `graphics.unsupportedFeatures` now contains
+  only the three V2 exclusions.
+- `createVolumetricClouds`, `createAtmosphericTransport` and `createContactShadows`
+  are additive lazy subpath exports (`physx-web/volumetric-clouds`,
+  `physx-web/atmospheric-transport`, `physx-web/contact-shadows`). They wrap the
+  pinned upstream modules documented in `THIRD_PARTY_NOTICES.md` and are each
+  backed by their own real rendered-frame gate. The upstream clouds package
+  declares a `three` peer of `>=0.184.0 <0.185.0` while this repository pins
+  `three@0.187.0`; the drift is surfaced, not hidden, and bridged only by a TSL
+  `struct` re-export shim that overrides nothing but `struct`.
 
 `graphics.cinematicPathTracing` publishes the visual-only cinematic still
 settings (`denoise: true`, `denoiseCadence: 0`); it never names a physics or
@@ -175,11 +189,17 @@ const three = await PhysX.raw.modules.three();
 - Package/installability gate: `npm run verify` in `packages/physx-web`
   (13 structural checks over `dist/`).
 - Genesis exposure gate: `node scripts/verify_genesis_api.mjs` from the repo root
-  (12 checks; structural — it never executes physics, rendering, or a tracer).
+  (12/12 checks; 97 entries, 57 grounded gate markers, 32 namespaces —
+  structural, it never executes physics, rendering, or a tracer).
 - Blacklist-resolution gate: `node scripts/verify_blacklist_graphics.mjs`
-  (`PHYSX_BLACKLIST_GRAPHICS_PASS`). Asserts the six resolved effects name pinned
-  upstream modules and that `UNSUPPORTED_FEATURES` contains exactly the six
-  blockers (no silently enabled feature) — `scripts/verify_blacklist_graphics.mjs:121-124`.
+  (`PHYSX_BLACKLIST_GRAPHICS_PASS`, `failedAsserts: 0`). Asserts the **nine**
+  resolved effects name pinned upstream modules and that `UNSUPPORTED_FEATURES`
+  contains exactly the **three** V2 blockers (no silently enabled feature), with
+  all three newly resolved blockers staying `verified === false`.
+- Ultra-graphics gate: `node scripts/verify_ultra_graphics.mjs`
+  (`PHYSX_ULTRA_GRAPHICS_PASS`, `failedAsserts: 0`, 83 checks), and package gate
+  `node packages/physx-web/scripts/verify-package.mjs` (13/13 checks, 55 export
+  targets). Both were re-run after the inventory changes.
 - Two DISTINCT real path-tracing gates exist and are never conflated:
   - `node scripts/m31_pathtracing_gate.mjs` (`PHYSX_PATH_TRACING_REAL_FRAME_PASS`)
     drove the DIRECT upstream `WebGPUPathTracer` on one 64×64 canvas for 6
@@ -222,13 +242,45 @@ const three = await PhysX.raw.modules.three();
   `node scripts/verify_m31_targeted.mjs --only=m31-graphics-surface-frames-driver,m31-oidn-webgpu-frame-driver --force`
   (`--only` / `--force` are parsed at `scripts/verify_m31_targeted.mjs:47-72` and
   advertised by its `--help` output).
+- Volumetric-clouds gate: `node scripts/m31_volumetric_clouds_gate.mjs`
+  (`PHYSX_VOLUMETRIC_CLOUDS_PASS`; runner id `m31-volumetric-clouds-driver`).
+  Real headless-Chrome result: 64×64, 7 genuine framebuffer readbacks (two
+  throwaway raymarched warm-up frames are mandatory because upstream
+  `CloudsResolveNode` reprojects from the previous frame), density signature
+  `111225`, sun-illumination delta `86097`, upstream `CloudShadowNode`
+  cloud-shadow delta `6342`, `gatePassed:true`, `failedAsserts:0`. This gate
+  promotes `volumetricClouds.create` only.
+- Atmospheric-transport gate: `node scripts/m31_atmospheric_transport_gate.mjs`
+  (`PHYSX_ATMOSPHERIC_TRANSPORT_PASS`; runner id
+  `m31-atmospheric-transport-driver`). Real headless-Chrome result: 64×64,
+  5 readbacks, baseline signature `2706880`, altitude-dependent transport delta
+  `1713723`, sunset-coloration delta `16020`, distant-object attenuation
+  `farHalfChange=122.66` vs `nearHalfChange=2`; sun direction from upstream
+  `getSunDirectionECEF`. Upstream-caught external STBN fetch errors are logged
+  but do not affect the gate. This gate promotes `atmosphericTransport.create`
+  only.
+- Contact-shadows gate: `node scripts/m31_contact_shadows_gate.mjs`
+  (`PHYSX_CONTACT_SHADOWS_PASS`; runner id `m31-contact-shadows-driver`).
+  `node --check` passed on both the fixture and the driver. Real headless-Chrome
+  result: 64×64, 5 genuine RGBA readbacks; adding a shadow-casting group changed
+  the framebuffer, a closer blocker darkened pixels, and `setBlur(8)` caused a
+  further change; `results.deviceDestroyCalled === false`. Upstream
+  `GaussianBlurNode` descriptor:
+  `three/addons/tsl/display/GaussianBlurNode.js#gaussianBlur`,
+  pinned at `three@0.187.0`. This gate promotes `contactShadows.create` only.
 - GPU-heavy gates are serialized by the runner's cross-process lock and inherit
   `BelowNormal` CPU priority on Windows (`scripts/verify_m31_targeted.mjs:107-110`,
   `:228-254`); at most one runs at a time, and the fixtures stay 64×64.
-- Browser gates remain the authority for functional claims. Gate markers cited
-  in the inventory point at those existing drivers; they are not re-run by the
-  structural verifiers and are never upgraded on import success. Routes with
-  their own passing real browser frame are now `VERIFIED CALLABLE` in the
-  inventory; capability probes and RAW loaders (`oidn.capabilities`, `oidn.raw`,
+- Browser gates remain the authority for functional claims. Seven distinct
+  real-frame gates are documented here: two path-tracing gates (only the public
+  route promotes entries), the cinematic surface-frame gate, the OIDN gate, and
+  the three newly resolved blocker gates. Gate markers cited in the inventory
+  point at those existing drivers; they are not re-run by the structural
+  verifiers and are never upgraded on import success. Twelve entries across six
+  promoting routes are now `VERIFIED CALLABLE` in the inventory; capability
+  probes and RAW loaders (`oidn.capabilities`, `oidn.raw`,
   `cinematic.capabilities`, `graphics.resolvedFeatures`) stay `EXPERIMENTAL` /
-  `AVAILABLE THROUGH RAW UPSTREAM API`.
+  `AVAILABLE THROUGH RAW UPSTREAM API`, and all `RESOLVED_GRAPHICS_FEATURES`
+  entries — including the three newly resolved blockers — keep `verified:false`.
+  Unmeasured `gpuFrameTimeMs`, `gpuMemoryBytes` and `denoiseReconstructionMs`
+  remain `null` for all routes.

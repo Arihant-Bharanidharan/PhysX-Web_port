@@ -85,28 +85,29 @@ Expensive OIDN denoise is **opt-in for `cinematic` only**, never an interactive
 default. Interactive tiers keep reconstruction spatial upscaling; `ultra` and
 `cinematic` stay native resolution.
 
-Blacklist resolution (see `OPERATION GRAPHICS CLOSURE` below): six formerly
+Blacklist resolution (see `OPERATION GRAPHICS CLOSURE` below): **nine** formerly
 blacklisted effects are now **resolved through pinned, real upstream
-implementations** and exposed via `PhysX.cinematic` — depth-of-field,
-motion-blur, cascaded shadows, screen-space ambient occlusion (AO), screen-space
-global illumination, and subsurface scattering. The AO entry is screen-space AO
-only: it is **not** contact shadows, and no contact-shadow claim is made
-(`packages/physx-web/src/graphics-presets.ts:205`). Each entry in
-`RESOLVED_GRAPHICS_FEATURES` names its exact pinned upstream export and Genesis
-route; its `verified` flag stays `false` by design. Frame-level evidence lives in
-the API inventory, not in that provenance flag.
+implementations**. The original six are exposed via `PhysX.cinematic` —
+depth-of-field, motion-blur, cascaded shadows, screen-space ambient occlusion
+(AO), screen-space global illumination, and subsurface scattering. The AO entry
+is screen-space AO only: it is **not** contact shadows. The remaining three
+former blockers — volumetric clouds, full atmospheric transport and contact
+shadows — are exposed through their own real upstream-backed routes
+(`PhysX.volumetricClouds.create`, `PhysX.atmosphericTransport.create`,
+`PhysX.contactShadows.create`) and each has its own rendered-frame gate. Each
+entry in `RESOLVED_GRAPHICS_FEATURES` names its exact pinned upstream export and
+Genesis route; its `verified` flag stays `false` by design. Frame-level evidence
+lives in the API inventory, not in that provenance flag.
 
-Only six items remain **explicitly unsupported**, each with an exact blocker in
-`UNSUPPORTED_FEATURES` (never silently enabled):
+Only **three** items remain **explicitly unsupported** — all V2 mission-scope
+exclusions, each with an exact blocker in `UNSUPPORTED_FEATURES` (never silently
+enabled):
 
 | Blocker | Exact reason |
 |---|---|
-| `volumetric-clouds` | No compatible established upstream volumetric-cloud implementation is pinned. Upstream `Sky.js` clouds are a procedural sky approximation, not ray-marched volumetric clouds. |
-| `full-atmospheric-transport` | Only the analytic `Sky.js` model is integrated (decorative); no full spectral atmospheric-transport simulation exists in the pinned three.js tree. |
 | `hardware-ray-tracing` | V2 exclusion (mission scope): no native DXR / Vulkan RT / OptiX backend is permitted and no WebGPU hardware RT API exists to bind. |
 | `native-dlss-ray-reconstruction` | V2 exclusion: NVIDIA DLSS / DLSS Ray Reconstruction are native-driver features with no open WebGPU upstream implementation. |
 | `amd-ray-regeneration` | V2 exclusion: AMD Ray Regeneration is a native-driver feature with no open WebGPU upstream implementation. |
-| `contact-shadows` | `three/addons/tsl/display/GTAONode.js` is depth/normal-based screen-space ambient occlusion, not dedicated contact shadows (no shadow-map or ray-traced contact-shadow term); it is registered separately as `screen-space-ambient-occlusion` and never claimed as contact shadows (`packages/physx-web/src/graphics-presets.ts:205`). |
 
 ## Verification actually executed
 
@@ -115,11 +116,13 @@ Date: 2026-11-29. Environment: Windows, real Chrome
 MX450-class hardware. Fixture resolution 64×64, two meshes / 12 triangles, zero
 external textures (resource-conscious; heavy benchmarks reserved for RTX 5090).
 
-Commands executed and results:
+Commands executed and results (original M31.4 run — counts below are the
+2026-11-29 values; current counts are in the re-verification section further
+down this page):
 
 | Command | Result |
 |---|---|
-| `npm run build` (packages/physx-web) | PASS — 37 export targets, verbatim vendor tree |
+| `npm run build` (packages/physx-web) | PASS — 37 export targets (2026-11-29), verbatim vendor tree |
 | `npm run typecheck` (packages/physx-web) | PASS — `tsc --noEmit --strict` |
 | `npm run verify` (packages/physx-web) | PASS — 13/13 checks |
 | `node scripts/verify_ultra_graphics.mjs` | PASS — `PHYSX_ULTRA_GRAPHICS_PASS`, `failedAsserts: 0` (83 checks) |
@@ -128,6 +131,24 @@ Commands executed and results:
 | `node scripts/m31_graphics_surface_frames_gate.mjs` | PASS (orchestrator-measured in real headless Chrome, not re-run by this documentation lane) — `PHYSX_GRAPHICS_SURFACE_FRAMES_PASS`, 10 readbacks, `fatal:null`; runner id `m31-graphics-surface-frames-driver` |
 | `node scripts/m31_oidn_webgpu_frame_gate.mjs` | PASS (orchestrator-measured in real headless Chrome, not re-run by this documentation lane) — `PHYSX_OIDN_WEBGPU_FRAME_PASS`, color-only OIDN `complete:true`, `fatal:null`; runner id `m31-oidn-webgpu-frame-driver` |
 | `node scripts/verify_m31_targeted.mjs --only=m31-graphics-surface-frames-driver,m31-oidn-webgpu-frame-driver --force` | Reproduction command for the two new gates (`--only`/`--force` parsed at `scripts/verify_m31_targeted.mjs:47-72`; ids at `:483-497`). Not re-run by this documentation lane. |
+
+### Re-verification after the three blocker gates (2026-11-30)
+
+The three former blockers were resolved by their own browser gates (below), and
+the following structural checks were **actually re-run** after the inventory,
+verifier and notice changes:
+
+| Command | Result |
+|---|---|
+| `npm run build` (packages/physx-web) | PASS — 55 export targets, verbatim vendor tree |
+| `node scripts/verify_genesis_api.mjs` | PASS — 12/12 checks; 97 entries, 57 grounded gate markers, 32 namespaces, 83 public paths resolve |
+| `node scripts/verify_blacklist_graphics.mjs` | PASS — `PHYSX_BLACKLIST_GRAPHICS_PASS`, `failedAsserts: 0`; nine resolved, three blockers |
+| `node scripts/verify_ultra_graphics.mjs` | PASS — `PHYSX_ULTRA_GRAPHICS_PASS`, `failedAsserts: 0`, 83 checks; nine resolved, three blockers |
+| `node packages/physx-web/scripts/verify-package.mjs` | PASS — 13/13 checks, 55 export targets |
+
+No browser gate was re-executed to produce this documentation update; the three
+gates below were driven by their own scripts and their recorded results are
+cited here.
 
 ### Measured showcase results (real framebuffer readback)
 
@@ -234,6 +255,48 @@ physics fallback was added, and no algorithm was re-invented.
   working `DenoiserPass` under `PhysX.reconstruction` is preserved, and no
   real-time claim is made.
 
+**The three former blockers — resolved by their own real browser frames**
+
+- `PhysX.volumetricClouds.create` is `VERIFIED CALLABLE` in the API inventory.
+  `scripts/m31_volumetric_clouds_gate.mjs`
+  (`PHYSX_VOLUMETRIC_CLOUDS_PASS`; runner id `m31-volumetric-clouds-driver`)
+  drove the real upstream `@yong_three/three-clouds@0.1.3` WebGPU `CloudsNode`
+  in headless Chrome: 64×64, 7 genuine readbacks (two throwaway warm-up
+  raymarched frames are mandatory because upstream `CloudsResolveNode`
+  reprojects from the previous frame), density signature `111225`,
+  sun-illumination delta `86097`, upstream `CloudShadowNode` cloud-shadow delta
+  `6342`, `gatePassed:true`, `failedAsserts:0`. Finite-resolution, temporally
+  reprojected raymarch — no analytic/decorative cloud claim.
+- `PhysX.atmosphericTransport.create` is `VERIFIED CALLABLE` in the API inventory.
+  `scripts/m31_atmospheric_transport_gate.mjs`
+  (`PHYSX_ATMOSPHERIC_TRANSPORT_PASS`; runner id
+  `m31-atmospheric-transport-driver`) drove the real upstream
+  `@takram/three-atmosphere@0.19.1` Bruneton aerial-perspective `RenderPipeline`
+  in headless Chrome: 64×64, 5 readbacks, altitude-dependent transport delta
+  `1713723`, sunset-coloration delta `16020`, distant-object attenuation
+  `farHalfChange=122.66` vs `nearHalfChange=2`, sun direction from upstream
+  `getSunDirectionECEF`. Wavelengths `680/550/440 nm`, `worldToUnit=0.001`,
+  `minCosLight=cos(120°)`, STBN camera→object raymarch and Hillaire
+  higher-order LUT: a finite-LUT numerical model, **not** unrestricted spectral
+  atmospheric transport. Upstream-caught external STBN fetch errors are logged
+  but do not affect the gate.
+- `PhysX.contactShadows.create` is `VERIFIED CALLABLE` in the API inventory.
+  `scripts/m31_contact_shadows_gate.mjs`
+  (`PHYSX_CONTACT_SHADOWS_PASS`; runner id `m31-contact-shadows-driver`) passed
+  `node --check` on both fixture and driver, then drove a dedicated depth
+  `RenderTarget` plus the upstream `three@0.187.0`
+  `three/addons/tsl/display/GaussianBlurNode.js#gaussianBlur` factory in headless
+  Chrome: 64×64, 5 genuine RGBA readbacks; adding a shadow-casting group changed
+  the framebuffer, a closer blocker darkened pixels, and `setBlur(8)` caused a
+  further measurable change; `results.deviceDestroyCalled === false`. Depth-target
+  contact shadows only: no GTAO, no SSAO, no CSM quality is claimed. The
+  `cinematic.cascadedShadows` delta remains informational only.
+
+All three drivers never emit their own PASS; the fixture is the authority. Their
+targeted runs ended with `resumed:[]`, `failed:[]` and a final orphan sweep of
+zero. Unmeasured `gpuFrameTimeMs`, `gpuMemoryBytes` and
+`denoiseReconstructionMs` stay `null` for all three.
+
 **Still exposed, not promoted (no rendered-frame evidence)**
 
 - Capability probes and RAW loaders (`PhysX.oidn.capabilities`, `PhysX.oidn.raw`,
@@ -247,8 +310,11 @@ physics fallback was added, and no algorithm was re-invented.
 
 The public-route gate is registered as `m31-pathtracing-public-driver` in
 `scripts/verify_m31_targeted.mjs`; the two close-out gates are registered as
-`m31-graphics-surface-frames-driver` and `m31-oidn-webgpu-frame-driver`
-(`scripts/verify_m31_targeted.mjs:473-497`). GPU-heavy gates are serialized by
+`m31-graphics-surface-frames-driver` and `m31-oidn-webgpu-frame-driver`, and the
+three newly resolved blocker gates as `m31-volumetric-clouds-driver`,
+`m31-atmospheric-transport-driver` and `m31-contact-shadows-driver`. Each was
+driven with a targeted `--only=` run; they never ran concurrently. GPU-heavy
+gates are serialized by
 the runner's cross-process lock and inherit `BelowNormal` CPU priority on Windows
 (`scripts/verify_m31_targeted.mjs:107-110`, `:228-254`); at most one runs at a
 time, with 64×64 fixtures.
@@ -257,25 +323,38 @@ Targeted commands executed and results:
 
 | Command | Result |
 |---|---|
-| `node scripts/verify_genesis_api.mjs` | PASS — 12/12 checks; 94 entries @ 0.31.0; 48 grounded gate markers |
+| `node scripts/verify_genesis_api.mjs` | PASS — 12/12 checks; 97 entries @ 0.31.0; 57 grounded gate markers (re-run 2026-11-30; the original run reported 94 entries / 48 markers) |
 | `node scripts/verify_blacklist_graphics.mjs` | PASS — `PHYSX_BLACKLIST_GRAPHICS_PASS`, `failedAsserts: 0` |
 | `node scripts/m31_pathtracing_public_gate.mjs` | PASS — `PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS`, `failedAsserts: 0` |
 | `node scripts/verify_m31_targeted.mjs --only=audit,strict-tsc,build,blacklist-graphics-node,m31-pathtracing-public-driver` | PASS — `TARGETED_EXIT=0`, `failed: []`; legacy suite not enabled |
+| `node scripts/verify_m31_targeted.mjs --only=m31-volumetric-clouds-driver --force` | PASS — fresh `PHYSX_VOLUMETRIC_CLOUDS_PASS`, `resumed:[]`, `failed:[]`, final orphan sweep zero |
+| `node scripts/verify_m31_targeted.mjs --only=m31-atmospheric-transport-driver --force` | PASS — gate registered; a subsequent run RESUME with `failed:[]`, final orphan sweep zero |
+| `node scripts/verify_m31_targeted.mjs --only=m31-contact-shadows-driver --force` | PASS — fresh `PHYSX_CONTACT_SHADOWS_PASS`, `resumed:[]`, `failed:[]`, final orphan sweep zero |
 
 ## Limitations
 
 - Graphics presets remain `EXPERIMENTAL` (configuration, not a rendered-frame
   claim). Verified claims are scoped to the public path-tracing wrapper, the
-  four framed cinematic routes and the two OIDN/pipeline routes.
+  four framed cinematic routes, the two OIDN/pipeline routes and the three
+  newly resolved blocker routes.
 - Capability probes and RAW loaders (`PhysX.cinematic.capabilities`,
   `PhysX.oidn.capabilities`, `PhysX.oidn.raw`,
   `PhysX.graphics.resolvedFeatures`) remain `EXPERIMENTAL` /
   `AVAILABLE THROUGH RAW UPSTREAM API`; only the specific framed routes are
   promoted.
-- Only the six exact blockers in the table above remain unsupported, including
-  `contact-shadows` (the resolved AO route is screen-space AO only). The six
-  resolved effects are provenance entries in `RESOLVED_GRAPHICS_FEATURES`; their
-  `verified` flag stays `false` even where a route was separately framed.
+- Only the **three** exact V2 exclusions in the table above remain unsupported.
+  The nine resolved effects are provenance entries in
+  `RESOLVED_GRAPHICS_FEATURES`; their `verified` flag stays `false` even where a
+  route was separately framed. The resolved AO route is screen-space AO only and
+  is never presented as contact shadows; the gated contact-shadow route is
+  depth-target only (no GTAO, SSAO or CSM quality claim).
+- The newly resolved routes have documented numerical limits: finite-resolution,
+  temporally reprojected cloud raymarching with a surfaced `three` peer-version
+  drift; finite-wavelength (`680/550/440 nm`), finite-LUT atmospheric transport
+  with Hillaire higher-order scattering and `minCosLight=cos(120°)`; and a
+  depth-RT plus upstream Gaussian blur for contact shadows. None is an
+  unrestricted accuracy claim. Unmeasured GPU frame time, GPU memory and
+  denoise cost remain `null`.
 - No full legacy regression suite was run; its 14 gates remain reserved for
   M33 / V1.0 release qualification. M32 performance/hardware tuning is PARTIAL
   (commits `b2f7862`, preceded by `e3c37f4`); M33 cross-platform qualification

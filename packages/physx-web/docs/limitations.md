@@ -77,6 +77,17 @@ exact routes a real browser frame actually drove:
 | `screen-space-ambient-occlusion` | `three/addons/tsl/display/GTAONode.js#ao` | `PhysX.cinematic.pass('ao')` | no |
 | `screen-space-global-illumination` | `three/addons/tsl/display/SSGINode.js#ssgi` | `PhysX.cinematic.pass('ssgi')` | no |
 | `subsurface-scattering` | `three/addons/tsl/display/SSSNode.js#sss` | `PhysX.cinematic.pass('sss')` | no |
+| `volumetric-clouds` | `@yong_three/three-clouds/webgpu#CloudsNode + CloudShadowNode` | `PhysX.volumetricClouds.create` | yes (`PHYSX_VOLUMETRIC_CLOUDS_PASS`) |
+| `full-atmospheric-transport` | `@takram/three-atmosphere/webgpu#aerialPerspective` (RenderPipeline) | `PhysX.atmosphericTransport.create` | yes (`PHYSX_ATMOSPHERIC_TRANSPORT_PASS`) |
+| `contact-shadows` | `three/addons/tsl/display/GaussianBlurNode.js#gaussianBlur` + depth RenderTarget | `PhysX.contactShadows.create` | yes (`PHYSX_CONTACT_SHADOWS_PASS`) |
+
+The last three rows are the former blockers, now resolved through their own
+real rendered-frame gates. All nine `verified` flags stay `false` by design;
+only the exact production wrapper route a gate actually drove is promoted in
+the API inventory. The three new subpath exports are lazy and use the existing
+shared `GPUDevice`; no physics fallback and no locally re-invented renderer was
+introduced. Pinned versions and license metadata are recorded in
+`THIRD_PARTY_NOTICES.md`.
 
 `PHYSX_GRAPHICS_SURFACE_FRAMES_PASS` drove the sepia, rgb-shift and bloom TSL
 passes (`PhysX.cinematic.pass`), a real upstream CSM instance
@@ -98,26 +109,9 @@ entries (`cinematic.capabilities`, `oidn.capabilities`, `oidn.raw`,
 `graphics.resolvedFeatures`) stay non-VERIFIED: availability is not evidence.
 The working `DenoiserPass` under `PhysX.reconstruction` is preserved, not replaced.
 
-**The only six items that remain unsupported**, each with an exact blocker and
-never silently enabled:
+**The only three items that remain unsupported**, each a V2 mission-scope
+exclusion with an exact blocker, never silently enabled:
 
-- **`contact-shadows`** — upstream `GTAONode.js#ao` is Ground Truth Ambient
-  Occlusion, a depth/normal-based **screen-space** ambient-occlusion post-process,
-  **not** dedicated contact shadows (no shadow-map or ray-traced contact-shadow
-  term). Registered separately as `screen-space-ambient-occlusion`; never claimed
-  as contact shadows.
-- **`volumetric-clouds`** — no compatible established upstream ray-marched
-  volumetric-cloud implementation is pinned. `three/addons/objects/Sky.js`
-  exposes only procedural cloud uniforms (`cloudScale`/`cloudSpeed`/
-  `cloudCoverage`/`cloudDensity`/`cloudElevation`) in its analytic sky shader;
-  `SkyMesh.js` is a Preetham analytic skydome; and the path tracer's fog-volume
-  branch is commented out at `PathtracerBVHComputeData.js:670-706`. Not claimed
-  equivalent to ray-marched volumetric clouds.
-- **`full-atmospheric-transport`** — only an analytic sky approximation is
-  integrated: `Sky.js` / `SkyMesh.js` implement the Preetham analytic daylight
-  model, and `three-gpu-pathtracer`'s `medium.wgsl.js` models participating-media
-  subsurface scattering, not spectral atmospheric transport. No full spectral
-  atmospheric-transport simulation exists in the pinned trees or is claimed.
 - **`hardware-ray-tracing`** — V2 exclusion (mission scope): no native DXR /
   Vulkan RT / OptiX backend is permitted, and no WebGPU hardware-RT API exists
   to bind.
@@ -125,6 +119,48 @@ never silently enabled:
   Reconstruction are native-driver features with no open WebGPU upstream.
 - **`amd-ray-regeneration`** — V2 exclusion: AMD Ray Regeneration is a
   native-driver feature with no open WebGPU upstream.
+
+### Boundaries of the three newly resolved blockers
+
+The former `contact-shadows`, `volumetric-clouds` and
+`full-atmospheric-transport` blockers now have real upstream implementations and
+their own rendered-frame gates. Their numerical limits are documented rather
+than hidden, and none of them supports an unrestricted accuracy claim:
+
+- **Volumetric clouds (`PHYSX_VOLUMETRIC_CLOUDS_PASS`).** A real upstream WebGPU
+  `CloudsNode` raymarch: multi-layer weather → shape → shape-detail 3D noise plus
+  turbulence/detail, STBN blue-noise temporal jitter, a `128x128x64` 3D texture,
+  and cascaded beer shadow maps via the upstream `CloudShadowNode`. It is a
+  **finite-resolution, temporally reprojected** raymarch, not an analytic or
+  decorative cloud approximation. Two genuine throwaway warm-up frames are
+  required before measurement because the upstream `CloudsResolveNode`
+  reprojects from the previous frame. The pinned clouds package declares a
+  `three` peer of `>=0.184.0 <0.185.0` while this repository pins `three@0.187.0`;
+  the drift is surfaced and bridged only by a TSL `struct` re-export shim.
+  `getSunTransmittanceNode` supplies the WebGPU counterpart of the WebGL
+  atmosphere-shadow hook. No cloud-accuracy or real-time claim is made.
+- **Atmospheric transport (`PHYSX_ATMOSPHERIC_TRANSPORT_PASS`).** The pinned
+  upstream model is Eric Bruneton's precomputed atmospheric scattering with a
+  4D scattering LUT, plus Sébastien Hillaire's higher-order/multiple-scattering
+  LUT, rendered through the upstream `RenderPipeline` and sampled as
+  `aerialPerspective` over a real depth node. The three wavelengths are finite
+  (`680/550/440 nm`), `worldToUnit=0.001`, `minCosLight=cos(120°)`, with an
+  optional camera→object STBN raymarch and an altitude correction above ~10000 m;
+  direct/indirect irradiance are approximated for small-scale scenes only. This
+  is a **finite-wavelength, finite-LUT numerical model, not unrestricted spectral
+  atmospheric transport**. Sun direction comes from upstream
+  `getSunDirectionECEF`; the decorative `Sky.js` / `SkyMesh.js` factories remain
+  separate Preetham approximations.
+- **Contact shadows (`PHYSX_CONTACT_SHADOWS_PASS`).** A dedicated depth-only
+  `RenderTarget` plus the upstream `GaussianBlurNode` `gaussianBlur` factory
+  (sigma 4 → kernel size 11, `premultipliedAlpha:false`), following the official
+  three.js example. **Depth-target contact shadows only: no GTAO, no SSAO, no
+  CSM quality is claimed.** The separate `screen-space-ambient-occlusion`
+  (`GTAONode.js#ao`) and `cascaded-shadows` provenance entries remain distinct
+  effects; the CSM frame delta in the cinematic gate is informational only.
+
+For all three gates, `gpuFrameTimeMs`, `gpuMemoryBytes` and
+`denoiseReconstructionMs` stay `null`; no timing or memory value was fabricated.
 
 Scope boundaries: M32 performance/hardware tuning and M33 cross-platform
 qualification plus full legacy regression have not started. Graphics presets
@@ -139,8 +175,12 @@ with an empty `physicsParameterKeys`.
   source. They are not execution results.
 - Documented run logs predate the audited HEAD and are cited with provenance
   only; no hardware result beyond the single MX450 record is asserted.
-- **No gate was executed to produce this documentation set.** No build, pack,
-  publish, commit, or browser verification was performed by this lane.
+- The three newly resolved blocker gates were executed by their own driver
+  scripts; their recorded results are cited above. This documentation update
+  itself re-ran only the package build and the structural verifiers
+  (`verify_genesis_api`, `verify_blacklist_graphics`, `verify_ultra_graphics`,
+  `verify-package`); no browser gate was re-executed to produce this edit. No
+  pack, publish, or commit was performed by this lane.
 
 The machine-readable form of these boundaries is available as
 `KNOWN_LIMITATIONS` from `physx-web/capabilities`.

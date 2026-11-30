@@ -154,14 +154,17 @@ check("honest statuses for deferred / unsupported surfaces", () => {
     assert(e, `missing inventory entry ${id}`);
     assert(e.status === status, `${id}=${e.status}, expected ${status}`);
   };
-  // Nine entries are VERIFIED CALLABLE, each promoted by its OWN exact real-frame
-  // gate marker. The four distinct routes stay strictly separated:
+  // Twelve entries are VERIFIED CALLABLE, each promoted by its OWN exact real-frame
+  // gate marker. The six promoting routes stay strictly separated:
   //   - graphics.pathtracing / pathtracing.create / pathtracing.status:
   //       PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS
   //   - cinematic.pass / cascadedShadows / reflectionProbe / applyLightmap:
   //       PHYSX_GRAPHICS_SURFACE_FRAMES_PASS
   //   - oidn.createDenoiser / pathtracing.createPipeline:
   //       PHYSX_OIDN_WEBGPU_FRAME_PASS
+  //   - volumetricClouds.create: PHYSX_VOLUMETRIC_CLOUDS_PASS
+  //   - atmosphericTransport.create: PHYSX_ATMOSPHERIC_TRANSPORT_PASS
+  //   - contactShadows.create: PHYSX_CONTACT_SHADOWS_PASS
   // The DIRECT upstream gate PHYSX_PATH_TRACING_REAL_FRAME_PASS promotes none:
   // it drove WebGPUPathTracer without the facade.
   const PUBLIC_GATE = "PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS";
@@ -177,6 +180,9 @@ check("honest statuses for deferred / unsupported surfaces", () => {
     "cinematic.applyLightmap": SURFACE_GATE,
     "oidn.createDenoiser": OIDN_GATE,
     "pathtracing.createPipeline": OIDN_GATE,
+    "volumetricClouds.create": "PHYSX_VOLUMETRIC_CLOUDS_PASS",
+    "atmosphericTransport.create": "PHYSX_ATMOSPHERIC_TRANSPORT_PASS",
+    "contactShadows.create": "PHYSX_CONTACT_SHADOWS_PASS",
   };
   for (const [id, marker] of Object.entries(PROMOTED)) {
     const e = byId[id];
@@ -215,7 +221,7 @@ check("honest statuses for deferred / unsupported surfaces", () => {
     assert(e.status !== "VERIFIED CALLABLE", `effects ${e.id} claimed VERIFIED`);
     assert(e.verification.kind !== "gate", `effects ${e.id} claimed a gate marker`);
   }
-  return "nine entries promoted across four distinct real-frame routes; capability/RAW and effect entries stay honest; unsupported surfaces unchanged";
+  return "twelve entries promoted across six distinct real-frame routes; capability/RAW and effect entries stay honest; unsupported surfaces unchanged";
 });
 
 check("all agreed namespaces are inventoried", () => {

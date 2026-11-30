@@ -290,10 +290,9 @@ async function run() {
   // ---- Honest unsupported-feature list: only EXACT blockers remain ----
   const names = UNSUPPORTED_FEATURES.map((f) => f.name);
   const blockers = ["hardware-ray-tracing", "native-dlss-ray-reconstruction",
-    "amd-ray-regeneration", "volumetric-clouds", "full-atmospheric-transport",
-    "contact-shadows"];
+    "amd-ray-regeneration"];
   check(blockers.every((n) => names.includes(n)) && names.length === blockers.length,
-    "the blacklist contains ONLY the six exact blockers, nothing else");
+    "the blacklist contains ONLY the three V2 exclusions, nothing else");
   check(UNSUPPORTED_FEATURES.find((f) => f.name === "hardware-ray-tracing")?.futureBackend === "hardware-rt" &&
     UNSUPPORTED_FEATURES.find((f) => f.name === "native-dlss-ray-reconstruction")?.futureBackend === "nvidia" &&
     UNSUPPORTED_FEATURES.find((f) => f.name === "amd-ray-regeneration")?.futureBackend === "amd",
@@ -303,18 +302,27 @@ async function run() {
 
   // ---- Resolved effects: pinned upstream provenance, NOT a rendered-frame claim ----
   const resolvedNames = RESOLVED_GRAPHICS_FEATURES.map((f) => f.name);
-  const resolvedExpected = ["depth-of-field", "motion-blur", "cascaded-shadows",
+  const cinematicResolved = ["depth-of-field", "motion-blur", "cascaded-shadows",
     "screen-space-ambient-occlusion", "screen-space-global-illumination", "subsurface-scattering"];
+  const directResolved = ["volumetric-clouds", "full-atmospheric-transport", "contact-shadows"];
+  const resolvedExpected = [...cinematicResolved, ...directResolved];
   check(resolvedExpected.every((n) => resolvedNames.includes(n)) &&
     resolvedNames.length === resolvedExpected.length,
-    "six formerly-blacklisted effects are resolved through pinned upstream implementations");
+    "nine formerly-blacklisted effects are resolved through pinned upstream implementations");
   check(resolvedExpected.every((n) => !names.includes(n)),
     "resolved effects are removed from the unsupported blacklist");
-  check(RESOLVED_GRAPHICS_FEATURES.every((f) =>
-    typeof f.upstream === "string" && /^(three\/addons\/|three\/)/.test(f.upstream) &&
-    typeof f.api === "string" && f.api.startsWith("PhysX.cinematic.") &&
-    f.verified === false),
-    "each resolved effect names its exact upstream export, its Genesis route, and is not falsely marked verified");
+  // Cinematic passes route through PhysX.cinematic.* with a `three/...` upstream;
+  // the three direct surfaces route through their own namespace with a pinned
+  // vendor specifier (@yong_three/... / @takram/...) or a `three/addons/` export.
+  check(RESOLVED_GRAPHICS_FEATURES.every((f) => {
+    if (f.verified !== false || typeof f.upstream !== "string" ||
+        typeof f.api !== "string" || !f.api.startsWith("PhysX.")) return false;
+    if (cinematicResolved.includes(f.name)) {
+      return /^(three\/addons\/|three\/)/.test(f.upstream) && f.api.startsWith("PhysX.cinematic.");
+    }
+    return /^(three\/addons\/|@yong_three\/|@takram\/)/.test(f.upstream) &&
+      directResolved.some((n) => f.api.startsWith(`PhysX.${n === "full-atmospheric-transport" ? "atmosphericTransport" : n === "volumetric-clouds" ? "volumetricClouds" : "contactShadows"}.`));
+  }), "each resolved effect names its exact upstream export, its Genesis route, and is not falsely marked verified");
 
   results.hardware = { high: highHw, low: lowHw, none: noDevice };
   results.resolvedExample = resolved;

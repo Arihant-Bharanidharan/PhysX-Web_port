@@ -50,6 +50,42 @@ carries its own license at `physx/LICENSE.md`, which must remain intact in any
 redistribution. The package uses real upstream PhysX; it adds no JavaScript
 physics fallback.
 
+## Pinned upstream graphics dependencies (installed packages)
+
+The three newly resolved non-V2 graphics blockers are driven by real upstream
+packages installed into this workspace. They are recorded here for legal
+review; no license text is reproduced and no redistribution determination is
+made. Versions and `license` fields were read from each installed package's
+`package.json`, and the `@yong_three/three-clouds` / `three` license file is
+named `LICENSE`.
+
+| Component | Version | License field | License file | Upstream source |
+|---|---|---|---|---|
+| `@yong_three/three-clouds` (WebGPU ray-marched clouds, `CloudsNode` / `CloudShadowNode`) | `0.1.3` | `MIT` | `LICENSE` | `https://github.com/ly05010419/three-geospatial/tree/main/packages/clouds` |
+| `@takram/three-atmosphere` (Bruneton aerial perspective / `getSunDirectionECEF`) | `0.19.1` | `MIT` | (no license file shipped in the installed package; `license: MIT` in `package.json`) | `https://github.com/takram-design-engineering/three-geospatial/tree/main/packages/atmosphere` |
+| `@takram/three-geospatial` (`Ellipsoid.WGS84`, shaders, STBN assets) | `0.9.1` | `MIT` | (no license file shipped in the installed package; `license: MIT` in `package.json`) | `https://github.com/takram-design-engineering/three-geospatial/tree/main/packages/core` |
+| `three` (`three/webgpu`, `three/tsl`, `three/addons/tsl/display/GaussianBlurNode.js`) | `0.187.0` | `MIT` | `LICENSE` | `https://threejs.org/` |
+
+Attribution notes:
+
+- The volumetric-cloud route uses the upstream WebGPU entry
+  `@yong_three/three-clouds/webgpu`; the pinned peer expects
+  `three >= 0.184.0 < 0.185.0` while this repository pins `three@0.187.0`.
+  The drift is surfaced rather than hidden, and a TSL `struct` compatibility
+  shim (`examples/shared/three-tsl-struct-shim.js`) re-exports real TSL while
+  overriding only `struct`. Neither the shim nor the package reimplements
+  physics or rendering.
+- The atmospheric route uses `@takram/three-atmosphere/webgpu` and
+  `@takram/three-geospatial/shaders` through a postprocessing/import-map shim
+  (`examples/shared/postprocessing-shim.js`). These are upstream modules; no
+  transport model is fabricated locally.
+- The contact-shadow route uses the official three.js example's device depth
+  target plus the upstream `GaussianBlurNode.js` `gaussianBlur` factory; it is
+  not GTAO, SSAO, or CSM.
+- Installed package versions are pinned in `packages/physx-web/package.json`;
+  the exact license texts must be obtained from the upstream trees above before
+  any publish.
+
 ## Scope and exclusions
 
 - The acquisition record's earlier "dependency blocker" classification was

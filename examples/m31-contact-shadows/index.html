@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PhysX-Web — real-browser depth-target contact shadows</title>
+  <script type="importmap">
+  {
+    "imports": {
+      "physx-web": "/packages/physx-web/dist/index.js",
+      "physx-web/rendering": "/packages/physx-web/dist/rendering.js",
+      "physx-web/contact-shadows": "/packages/physx-web/dist/contact-shadows.js",
+      "three": "/packages/physx-web/node_modules/three/build/three.module.js",
+      "three/webgpu": "/packages/physx-web/node_modules/three/build/three.webgpu.js",
+      "three/tsl": "/examples/shared/three-tsl-struct-shim.js",
+      "three/tsl-real": "/packages/physx-web/node_modules/three/build/three.tsl.js",
+      "three/": "/packages/physx-web/node_modules/three/",
+      "three/addons/": "/packages/physx-web/node_modules/three/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <h1>PhysX-Web — real-browser depth-target contact shadows</h1>
+  <p>One shared WebGPU device. A dedicated depth <code>RenderTarget</code> is rendered through the real upstream <code>webgpu_shadow_contact</code> depth override, then its alpha is filtered by the pinned TSL <code>gaussianBlur</code> addon through <code>PhysX.contactShadows.create</code>. Every claim requires a real 64x64 GPU framebuffer readback. This is depth-based contact shadowing, not GTAO/SSAO and not CSM.</p>
+  <pre id="fatal"></pre>
+  <pre id="output">running</pre>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

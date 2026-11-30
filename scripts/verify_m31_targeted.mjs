@@ -304,6 +304,7 @@ const NEW_SRC = [
   "bvh.ts", "geometry.ts", "navigation.ts", "audio.ts", "project.ts",
   "reconstruction.ts", "materials.ts", "graphics-presets.ts",
   "pathtracing-pipeline.ts", "effects.ts", "cinematic.ts", "oidn-denoiser.ts",
+  "volumetric-clouds.ts", "atmospheric-transport.ts", "contact-shadows.ts",
 ].map((f) => `packages/physx-web/src/${f}`);
 
 function auditGate() {
@@ -484,6 +485,30 @@ const ALL_GATES = [
     [path.join(REPO, "scripts", "m31_graphics_surface_frames_gate.mjs")], REPO,
     [...NEW_SRC, "packages/physx-web/dist", "examples/m31-graphics-surface-frames",
       "scripts/m31_graphics_surface_frames_gate.mjs", "scripts/m31_browser_gate.mjs",
+      "scripts/lib_gate_runner.mjs", "packages/physx-web/package.json"],
+    (r) => /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), true),
+  // The three remaining non-V2 graphics blockers. Each drives a REAL public
+  // PhysX.<namespace>.create() route through a 64x64 WebGPU framebuffer
+  // readback in its own fixture: raymarched clouds (density / sun / cloud-shadow
+  // deltas), precomputed atmospheric transport (altitude / sunset / distant
+  // attenuation), and a depth-target contact-shadow convolution. Each gate is
+  // separate and never self-promotes a descriptor into a rendered-frame claim.
+  nodeGate("m31-volumetric-clouds-driver", "Volumetric clouds real-browser frame gate",
+    [path.join(REPO, "scripts", "m31_volumetric_clouds_gate.mjs")], REPO,
+    [...NEW_SRC, "packages/physx-web/dist", "examples/m31-volumetric-clouds",
+      "scripts/m31_volumetric_clouds_gate.mjs", "scripts/m31_browser_gate.mjs",
+      "scripts/lib_gate_runner.mjs", "packages/physx-web/package.json"],
+    (r) => /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), true),
+  nodeGate("m31-atmospheric-transport-driver", "Atmospheric transport real-browser frame gate",
+    [path.join(REPO, "scripts", "m31_atmospheric_transport_gate.mjs")], REPO,
+    [...NEW_SRC, "packages/physx-web/dist", "examples/m31-atmospheric-transport",
+      "scripts/m31_atmospheric_transport_gate.mjs", "scripts/m31_browser_gate.mjs",
+      "scripts/lib_gate_runner.mjs", "packages/physx-web/package.json"],
+    (r) => /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), true),
+  nodeGate("m31-contact-shadows-driver", "Contact shadows real-browser frame gate",
+    [path.join(REPO, "scripts", "m31_contact_shadows_gate.mjs")], REPO,
+    [...NEW_SRC, "packages/physx-web/dist", "examples/m31-contact-shadows",
+      "scripts/m31_contact_shadows_gate.mjs", "scripts/m31_browser_gate.mjs",
       "scripts/lib_gate_runner.mjs", "packages/physx-web/package.json"],
     (r) => /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), true),
   // OIDN wrapper + explicit createPathTracingPipeline: two DISTINCT surfaces,

@@ -8499,7 +8499,7 @@ const M25_VERTEX_U32_WORDS = new Set([7]);
 const M25_U32_TO_F32 = (u) => { const b = new ArrayBuffer(4); new Uint32Array(b)[0] = u >>> 0; return new Float32Array(b)[0]; };
 const M25_F32_TO_U32 = (f) => { const b = new ArrayBuffer(4); new Float32Array(b)[0] = Math.fround(f); return new Uint32Array(b)[0] >>> 0; };
 
-export async function requestWebGPUBackend({ powerPreference = "high-performance", forceFallbackAdapter = false } = {}) {
+export async function requestWebGPUBackend({ powerPreference = "high-performance", forceFallbackAdapter = false, requiredLimits: requestedLimits = {} } = {}) {
   if (!globalThis.isSecureContext) {
     return { backend: "webgpu", available: false, physicsFeatures: [], supportsWebgpuBroadphase: false, computeFeatures: [], limits: {}, unavailableReason: "WebGPU requires a secure context (HTTPS or localhost)." };
   }
@@ -8517,6 +8517,18 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
   const requiredLimits = {};
   if ((adapter.limits.maxStorageBuffersPerShaderStage ?? 0) >= 10) {
     requiredLimits.maxStorageBuffersPerShaderStage = 10;
+  }
+  // Additive caller-requested limits (e.g. the sampled-texture limit needed by
+  // upstream volumetric clouds). Clamp every request to what this adapter
+  // actually exposes, so a device is never requested with an unsupported
+  // limit. Physics limits above are never lowered by a caller request.
+  for (const [name, value] of Object.entries(requestedLimits)) {
+    const available = adapter.limits?.[name];
+    if (typeof name === "string" && typeof value === "number" &&
+        Number.isFinite(value) && value > 0 && typeof available === "number" &&
+        value <= available) {
+      requiredLimits[name] = Math.max(requiredLimits[name] ?? 0, value);
+    }
   }
   const device = await adapter.requestDevice({
     requiredFeatures: timestampQueries ? ["timestamp-query"] : [],

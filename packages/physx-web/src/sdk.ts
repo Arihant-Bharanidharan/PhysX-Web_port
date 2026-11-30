@@ -35,6 +35,9 @@ import * as pathtracingPipeline from "./pathtracing-pipeline.js";
 import * as effects from "./effects.js";
 import * as reconstruction from "./reconstruction.js";
 import * as cinematic from "./cinematic.js";
+import * as volumetricClouds from "./volumetric-clouds.js";
+import * as atmosphericTransport from "./atmospheric-transport.js";
+import * as contactShadows from "./contact-shadows.js";
 import * as oidn from "./oidn-denoiser.js";
 import * as geometry from "./geometry.js";
 import * as bvh from "./bvh.js";
@@ -317,6 +320,43 @@ export const PhysX = Object.freeze({
       CinematicModuleError: cinematic.CinematicModuleError,
       MissingCinematicInputError: cinematic.MissingCinematicInputError,
     }),
+  }),
+
+  /** Real raymarched volumetric clouds from the pinned upstream
+   *  `@yong_three/three-clouds@0.1.3` WebGPU `clouds()` node graph. Exposure is
+   *  NOT a rendered-frame claim: `verified` stays false until a browser gate
+   *  qualifies the route. No JavaScript cloud/physics fallback exists. */
+  volumetricClouds: Object.freeze({
+    create: volumetricClouds.createVolumetricClouds,
+    descriptor: volumetricClouds.VOLUMETRIC_CLOUDS_DESCRIPTOR,
+    classification: volumetricClouds.VOLUMETRIC_CLOUDS_CLASSIFICATION,
+    limits: volumetricClouds.VOLUMETRIC_CLOUDS_LIMITS,
+    capabilities: volumetricClouds.getVolumetricCloudsCapabilities,
+  }),
+
+  /** Real Bruneton-style atmospheric transport from the pinned upstream
+   *  `@takram/three-atmosphere@0.19.1` WebGPU `aerialPerspective()` node. The
+   *  numerical approximations (680/550/440 nm tri-band, not unrestricted
+   *  spectral transport) are exposed verbatim; `verified` stays false until a
+   *  real browser frame qualifies the route. */
+  atmosphericTransport: Object.freeze({
+    create: atmosphericTransport.createAtmosphericTransport,
+    descriptor: atmosphericTransport.ATMOSPHERIC_TRANSPORT_DESCRIPTOR,
+    classification: atmosphericTransport.ATMOSPHERIC_TRANSPORT_CLASSIFICATION,
+    approximations: atmosphericTransport.ATMOSPHERIC_TRANSPORT_APPROXIMATIONS,
+    capabilities: atmosphericTransport.getAtmosphericTransportCapabilities,
+  }),
+
+  /** Dedicated contact shadows: a real depth RenderTarget convolved by the
+   *  pinned upstream `three/addons/tsl/display/GaussianBlurNode.js#gaussianBlur`.
+   *  This is NOT GTAO/SSAO/CSM. `verified` stays false until a browser frame
+   *  qualifies the route. */
+  contactShadows: Object.freeze({
+    create: contactShadows.createContactShadows,
+    descriptor: contactShadows.CONTACT_SHADOWS_DESCRIPTOR,
+    classification: contactShadows.CONTACT_SHADOWS_CLASSIFICATION,
+    specifier: contactShadows.CONTACT_SHADOWS_SPECIFIER,
+    exportName: contactShadows.CONTACT_SHADOWS_EXPORT,
   }),
 
   /** Real upstream `OIDNDenoiser` (three-gpu-pathtracer/webgpu) driven by the

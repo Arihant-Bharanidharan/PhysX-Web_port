@@ -72,6 +72,18 @@
       "types": "./dist/cinematic.d.ts",
       "default": "./dist/cinematic.js"
     },
+    "./volumetric-clouds": {
+      "types": "./dist/volumetric-clouds.d.ts",
+      "default": "./dist/volumetric-clouds.js"
+    },
+    "./atmospheric-transport": {
+      "types": "./dist/atmospheric-transport.d.ts",
+      "default": "./dist/atmospheric-transport.js"
+    },
+    "./contact-shadows": {
+      "types": "./dist/contact-shadows.d.ts",
+      "default": "./dist/contact-shadows.js"
+    },
     "./oidn-denoiser": {
       "types": "./dist/oidn-denoiser.d.ts",
       "default": "./dist/oidn-denoiser.js"
@@ -137,6 +149,8 @@
   "optionalDependencies": {
     "@pmndrs/upscaler": "0.5.0",
     "@recast-navigation/core": "0.44.0",
+    "@takram/three-atmosphere": "0.19.1",
+    "@yong_three/three-clouds": "0.1.3",
     "@recast-navigation/generators": "0.44.0",
     "denoiser": "2.1.0",
     "draco3d": "1.5.9",

@@ -190,11 +190,19 @@ export const RESOLVED_GRAPHICS_FEATURES: readonly ResolvedGraphicsFeature[] = Ob
   { name: "screen-space-ambient-occlusion", upstream: "three/addons/tsl/display/GTAONode.js#ao", api: "PhysX.cinematic.pass('ao')", verified: false },
   { name: "screen-space-global-illumination", upstream: "three/addons/tsl/display/SSGINode.js#ssgi", api: "PhysX.cinematic.pass('ssgi')", verified: false },
   { name: "subsurface-scattering", upstream: "three/addons/tsl/display/SSSNode.js#sss", api: "PhysX.cinematic.pass('sss')", verified: false },
+  // The last three non-V2 blockers. Each is a REAL pinned upstream route — a
+  // raymarched cloud node graph, a precomputed atmospheric-transport node, and
+  // a depth-target contact-shadow convolution. `verified` stays false until a
+  // real browser frame qualifies the route; a descriptor is not a rendered frame.
+  { name: "volumetric-clouds", upstream: "@yong_three/three-clouds/webgpu@0.1.3#clouds (raymarched; CloudShadowNode; getSunTransmittanceNode aerial-perspective hook)", api: "PhysX.volumetricClouds.create()", verified: false },
+  { name: "full-atmospheric-transport", upstream: "@takram/three-atmosphere/webgpu@0.19.1#aerialPerspective (Bruneton precomputed scattering; 680/550/440 nm tri-band approximation, not unrestricted spectral transport)", api: "PhysX.atmosphericTransport.create()", verified: false },
+  { name: "contact-shadows", upstream: "three/addons/tsl/display/GaussianBlurNode.js#gaussianBlur (depth RenderTarget; NOT GTAO/SSAO/CSM)", api: "PhysX.contactShadows.create()", verified: false },
 ]);
 
-/** Effects that remain genuinely unsupported at HEAD. Each has an EXACT
- *  blocker — no compatible established upstream implementation is pinned. V2
- *  items are intentionally excluded by mission scope, not implementation gaps. */
+/** Effects that remain genuinely unsupported at HEAD. Only V2 exclusions remain:
+ *  they are intentionally excluded by mission scope, not implementation gaps.
+ *  The three former non-V2 blockers now have real pinned upstream routes and
+ *  are registered in RESOLVED_GRAPHICS_FEATURES above. */
 export interface UnsupportedFeature {
   name: string;
   reason: string;
@@ -202,9 +210,6 @@ export interface UnsupportedFeature {
 }
 
 export const UNSUPPORTED_FEATURES: readonly UnsupportedFeature[] = Object.freeze([
-  { name: "contact-shadows", reason: "Upstream three/addons/tsl/display/GTAONode.js is Ground Truth Ambient Occlusion — a depth/normal-based SCREEN-SPACE ambient-occlusion post-process, not dedicated contact shadows (no shadow-map or ray-traced contact-shadow term). Registered independently as screen-space-ambient-occlusion; never claimed as contact shadows." },
-  { name: "volumetric-clouds", reason: "No compatible established upstream ray-marched volumetric-cloud implementation is pinned. three/addons/objects/Sky.js exposes only procedural cloud uniforms (cloudScale/cloudSpeed/cloudCoverage/cloudDensity/cloudElevation) inside its analytic sky shader; SkyMesh.js is a Preetham analytic skydome; and three-gpu-pathtracer's fog-volume branch is commented out at PathtracerBVHComputeData.js:670-706. Not claimed equivalent to ray-marched volumetric clouds." },
-  { name: "full-atmospheric-transport", reason: "Only an analytic sky APPROXIMATION is integrated: Sky.js / SkyMesh.js implement the Preetham analytic daylight model (A Practical Analytic Model for Daylight), and three-gpu-pathtracer's medium.wgsl.js models participating-media subsurface scattering, not spectral atmospheric transport. No full spectral atmospheric-transport simulation exists in the pinned trees or is claimed." },
   { name: "hardware-ray-tracing", reason: "V2 exclusion (mission scope, section 13): no native DXR / Vulkan RT / OptiX backend is permitted at this milestone; no WebGPU hardware RT API exists to bind.", futureBackend: "hardware-rt" },
   { name: "native-dlss-ray-reconstruction", reason: "V2 exclusion (mission scope, section 13): NVIDIA DLSS / DLSS Ray Reconstruction are native-driver features with no open WebGPU upstream implementation; not implemented.", futureBackend: "nvidia" },
   { name: "amd-ray-regeneration", reason: "V2 exclusion (mission scope, section 13): AMD Ray Regeneration is a native-driver feature with no open WebGPU upstream implementation; not implemented.", futureBackend: "amd" },

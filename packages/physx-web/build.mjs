@@ -85,6 +85,11 @@ const required = [
   // Blacklist-resolution mission: real upstream cinematic TSL/CSM passes and
   // the real OIDNDenoiser route (the working DenoiserPass is preserved).
   "dist/cinematic.js", "dist/cinematic.d.ts",
+  // Three remaining non-V2 graphics blockers, each a real pinned upstream route
+  // (raymarched clouds / atmospheric transport / depth-target contact shadows).
+  "dist/volumetric-clouds.js", "dist/volumetric-clouds.d.ts",
+  "dist/atmospheric-transport.js", "dist/atmospheric-transport.d.ts",
+  "dist/contact-shadows.js", "dist/contact-shadows.d.ts",
   "dist/oidn-denoiser.js", "dist/oidn-denoiser.d.ts",
   // OPERATION PRISM ULTRA: optional PBR materials + hardware-aware graphics presets.
   "dist/materials.js", "dist/materials.d.ts",

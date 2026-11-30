@@ -9,7 +9,7 @@
  * Only exact terminal gate markers (kind: "gate") or an executed Node/browser
  * selftest (kind: "selftest") count. `marker` is null for everything else.
  *
- * Four DISTINCT real-frame gates exist and are never conflated:
+ * Seven DISTINCT real-frame gates exist and are never conflated:
  *   1. `PHYSX_PATH_TRACING_REAL_FRAME_PASS` drove the DIRECT upstream
  *      `WebGPUPathTracer` (64x64, 6 samples, ~24.7 s on this host) without the
  *      facade. It stays intact but does NOT promote any public entry.
@@ -25,6 +25,17 @@
  *   4. `PHYSX_OIDN_WEBGPU_FRAME_PASS` drove the OIDN wrapper and the composed
  *      `createPathTracingPipeline` route in real browser frames. Capability,
  *      provenance and RAW entries stay honest. See limitations.
+ *   5. `PHYSX_VOLUMETRIC_CLOUDS_PASS` drove the real upstream WebGPU CloudsNode
+ *      raymarch (with genuine throwaway warm-up frames, density/sun/cloud-shadow
+ *      deltas) through `PhysX.volumetricClouds.create` in a real browser frame.
+ *   6. `PHYSX_ATMOSPHERIC_TRANSPORT_PASS` drove the real upstream Bruneton
+ *      aerial-perspective RenderPipeline (altitude/sunset/attenuation deltas)
+ *      through `PhysX.atmosphericTransport.create` in a real browser frame.
+ *   7. `PHYSX_CONTACT_SHADOWS_PASS` drove a dedicated depth RenderTarget +
+ *      upstream GaussianBlurNode through `PhysX.contactShadows.create` in a real
+ *      browser frame; no GTAO / SSAO / CSM quality is claimed.
+ * Gates 5-7 promote ONLY their own production wrapper route. The
+ * `RESOLVED_GRAPHICS_FEATURES[].verified` flags stay false by design.
  */
 
 import { VERSION } from "./version.js";
@@ -275,6 +286,20 @@ export const API_INVENTORY_ENTRIES: readonly ApiInventoryEntry[] = Object.freeze
     status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
     verification: gate("PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS", "src/sdk.ts#PhysX.graphics.pathtracing"),
     limitation: "Same production wrapper as PhysX.pathtracing, surfaced on the unified graphics namespace. A real rendered frame executed through THIS route under PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS (64x64, 6 accumulated samples, GPU sample-count readback min=4, real render time, presented PNG framebuffer). No real-time claim; unrelated to physics accuracy." },
+
+  // ---------------------------- NEWLY RESOLVED GRAPHICS BLOCKERS (gated) ----
+  { id: "volumetricClouds.create", path: "PhysX.volumetricClouds.create", namespace: "volumetricClouds",
+    status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
+    verification: gate("PHYSX_VOLUMETRIC_CLOUDS_PASS", "examples/m31-volumetric-clouds/main.js"),
+    limitation: "Real upstream @yong_three/three-clouds@0.1.3 WebGPU CloudsNode driven in a real browser frame under PHYSX_VOLUMETRIC_CLOUDS_PASS (64x64, 7 readbacks, including two genuine throwaway raymarched warm-up frames because upstream CloudsResolveNode reprojects from the previous frame). Measured density signature 111225, sun-illumination delta 86097, cloud-shadow delta 6342 (non-zero, proving the upstream CloudShadowNode self-shadowing path). A finite-resolution, temporally reprojected upstream raymarch (multi-layer 3D noise + STBN jitter + cascaded beer shadow maps), not an analytic or decorative cloud approximation. gpuFrameTimeMs / gpuMemoryBytes / denoiseReconstructionMs stay null; the RESOLVED_GRAPHICS_FEATURES verified flag stays false." },
+  { id: "atmosphericTransport.create", path: "PhysX.atmosphericTransport.create", namespace: "atmosphericTransport",
+    status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
+    verification: gate("PHYSX_ATMOSPHERIC_TRANSPORT_PASS", "examples/m31-atmospheric-transport/main.js"),
+    limitation: "Real upstream @takram/three-atmosphere@0.19.1 aerialPerspective (Bruneton precomputed 4D scattering LUT + Hillaire higher-order multiple-scattering LUT, rendered via a RenderPipeline) driven in a real browser frame under PHYSX_ATMOSPHERIC_TRANSPORT_PASS (64x64, 5 readbacks). Measured altitude-dependent transport delta 1713723, sunset-coloration delta 16020, distant-object attenuation farHalfChange 122.66 vs nearHalfChange 2. Finite wavelengths 680/550/440 nm, worldToUnit=0.001, minCosLight=cos(120 degrees), camera-to-object STBN raymarch: a finite-LUT numerical model, NOT unrestricted spectral atmospheric transport. Sun direction from upstream getSunDirectionECEF; upstream-caught external STBN fetch failures do not affect the gate. Unmeasured metrics stay null; verified flag stays false." },
+  { id: "contactShadows.create", path: "PhysX.contactShadows.create", namespace: "contactShadows",
+    status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
+    verification: gate("PHYSX_CONTACT_SHADOWS_PASS", "examples/m31-contact-shadows/main.js"),
+    limitation: "Dedicated depth RenderTarget + upstream three@0.187.0 GaussianBlurNode (gaussianBlur, sigma=4 => kernelSize 11, premultipliedAlpha:false), per the official contact-shadows example, driven in a real browser frame under PHYSX_CONTACT_SHADOWS_PASS (64x64, 5 readbacks). Adding a shadow-casting group changed the framebuffer, a closer blocker darkened pixels, and setBlur(8) caused a further measurable change; the shared GPUDevice was never destroyed. Depth-target contact shadows only: no GTAO, no SSAO, no CSM quality is claimed. Unmeasured metrics stay null; verified flag stays false." },
 
   // ------------------------------------------------------------- CINEMATIC --
   { id: "cinematic.pass", path: "PhysX.cinematic.pass", namespace: "cinematic",

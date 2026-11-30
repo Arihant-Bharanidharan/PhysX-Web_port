@@ -3,6 +3,8 @@ export interface DeviceInitOptions {
   device?: object;
   powerPreference?: string;
   forceFallbackAdapter?: boolean;
+  /** Additive per-device limits forwarded to requestWebGPUBackend. */
+  requiredLimits?: Record<string, number>;
   [key: string]: unknown;
 }
 export interface DeviceOwnership {

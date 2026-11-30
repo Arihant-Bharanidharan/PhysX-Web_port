@@ -45,6 +45,39 @@ export type {
   OidnCapabilities, OidnTelemetry, OidnStatus, OidnDenoiserHandle, OidnOptions,
 } from "./oidn-denoiser.js";
 
+// Three remaining non-V2 graphics blockers, each a real pinned upstream route.
+// Explicit named exports (and an alias for the shared ATMOSPHERE_WEBGPU specifier)
+// avoid the `LoadFn` / specifier-constant collisions between these modules.
+export {
+  CLOUDS_WEBGPU,
+  ATMOSPHERE_WEBGPU as CLOUDS_ATMOSPHERE_SPECIFIER,
+  VOLUMETRIC_CLOUDS_CLASSIFICATION, VOLUMETRIC_CLOUDS_DESCRIPTOR,
+  VOLUMETRIC_CLOUDS_LIMITS,
+  createVolumetricClouds, getVolumetricCloudsCapabilities,
+} from "./volumetric-clouds.js";
+export type {
+  VolumetricCloudsDeps, VolumetricCloudsOptions, VolumetricCloudsHandle,
+} from "./volumetric-clouds.js";
+
+export {
+  ATMOSPHERE_WEBGPU, GEOSPATIAL, GEOSPATIAL_WEBGPU,
+  ATMOSPHERIC_TRANSPORT_CLASSIFICATION, ATMOSPHERIC_TRANSPORT_DESCRIPTOR,
+  ATMOSPHERIC_TRANSPORT_APPROXIMATIONS,
+  createAtmosphericTransport, getAtmosphericTransportCapabilities,
+} from "./atmospheric-transport.js";
+export type {
+  AtmosphericTransportDeps, AtmosphericTransportOptions, AtmosphericTransportHandle,
+} from "./atmospheric-transport.js";
+
+export {
+  CONTACT_SHADOWS_SPECIFIER, CONTACT_SHADOWS_EXPORT,
+  CONTACT_SHADOWS_CLASSIFICATION, CONTACT_SHADOWS_DESCRIPTOR,
+  createContactShadows,
+} from "./contact-shadows.js";
+export type {
+  ContactShadowsDeps, ContactShadowsOptions, ContactShadowsHandle,
+} from "./contact-shadows.js";
+
 export {
   RESOLVED_GRAPHICS_FEATURES, UNSUPPORTED_FEATURES,
 } from "./graphics-presets.js";

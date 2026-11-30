@@ -116,5 +116,10 @@ export interface WebGPUBackendLike {
   [key: string]: unknown;
 }
 export declare function requestWebGPUBackend(
-  options?: { powerPreference?: string; forceFallbackAdapter?: boolean },
+  options?: {
+    powerPreference?: string;
+    forceFallbackAdapter?: boolean;
+    /** Additive per-device limits, clamped to what the adapter exposes. */
+    requiredLimits?: Record<string, number>;
+  },
 ): Promise<WebGPUBackendReport>;

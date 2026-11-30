@@ -213,6 +213,7 @@ export function getSharedDeviceGeneration(): number {
 async function resolveOnce(
   supplied: DeviceLike | undefined,
   load: LoadFn,
+  requiredLimits?: Record<string, number>,
 ): Promise<SharedDeviceResolution> {
   let mod: RenderInteropLike;
   try {
@@ -244,7 +245,11 @@ async function resolveOnce(
     }
     let created: unknown;
     try {
-      created = await mod.initializeWebGPUDevice({});
+      created = await mod.initializeWebGPUDevice(
+        requiredLimits != null && Object.keys(requiredLimits).length > 0
+          ? { requiredLimits }
+          : {},
+      );
     } catch (error) {
       throw new RenderingError("WEBGPU_UNAVAILABLE", `initializeWebGPUDevice failed: ${errorText(error)}`);
     }
@@ -264,7 +269,12 @@ async function resolveOnce(
 /** Resolve (or adopt) the one M27-owned GPUDevice. A supplied device is reused;
  *  a different supplied device is refused. WebGPU unavailability fails closed. */
 export async function resolveSharedDevice(
-  options: { device?: DeviceLike; load?: LoadFn } = {},
+  options: {
+    device?: DeviceLike;
+    load?: LoadFn;
+    /** Additive limits used only when this call creates the shared device. */
+    requiredLimits?: Record<string, number>;
+  } = {},
 ): Promise<SharedDeviceResolution> {
   const supplied = options.device;
   if (supplied != null && cachedDevice != null && supplied !== cachedDevice) {
@@ -274,7 +284,7 @@ export async function resolveSharedDevice(
     );
   }
   if (!resolution) {
-    resolution = resolveOnce(supplied, options.load ?? loadModule);
+    resolution = resolveOnce(supplied, options.load ?? loadModule, options.requiredLimits);
     resolution.catch(() => {
       // Do not let one failed attempt poison all future attempts.
       if (resolution) resolution = null;
