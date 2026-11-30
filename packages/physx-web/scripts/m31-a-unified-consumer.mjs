@@ -312,7 +312,7 @@ await check("editor: handles, transaction, serialize, timeline, bake", async () 
   editor = await PhysX.editor.create({ backend: "wasm", wasmFactory });
   assert.equal(typeof editor.createBody, "function");
   const h1 = editor.createBody({ position: [0, 5, 0], radius: 1 });
-  assert.equal(h1.generation, 1);
+  assert.ok(Number.isSafeInteger(h1.generation) && h1.generation > 0, "handle generation is an opaque positive owner token");
   assert.equal(Object.isFrozen(h1), true);
   const g0 = editor.generation;
   editor.beginTransaction("add-box");

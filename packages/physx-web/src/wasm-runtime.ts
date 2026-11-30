@@ -268,8 +268,11 @@ export class WasmSession implements PhysicsSession {
 
   async removeBody(handle: BodyHandle): Promise<void> {
     this.assertAlive();
-    const body = this.handles.remove(handle);
-    this.destroyBody(this.world, body);
+    const body = this.handles.get(handle);
+    if (this.destroyBody(this.world, body) !== 1) {
+      throw new CapabilityError("wasm.removeBody", "pxwDestroyBody failed; body handle remains live");
+    }
+    this.handles.remove(handle);
   }
 
   async setVelocity(handle: BodyHandle, velocity: Vec3): Promise<void> {
@@ -399,7 +402,9 @@ export class WasmSession implements PhysicsSession {
     try {
       this.heapU8().set(bytes, pointer);
       const result = this.deserializeWorld(this.world, pointer, bytes.byteLength);
-      if (result < 0) throw new CapabilityError("wasm.restore", "pxwDeserializeWorld rejected the checkpoint");
+      if (result !== bytes.byteLength / (BODY_STRIDE_FLOATS * 4)) {
+        throw new CapabilityError("wasm.restore", "pxwDeserializeWorld rejected the checkpoint; earlier body states may have been applied");
+      }
     } finally {
       this.releaseScratch(pointer);
     }

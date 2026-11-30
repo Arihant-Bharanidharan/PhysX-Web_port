@@ -17,9 +17,18 @@ interface Entry<T> {
   live: boolean;
 }
 
+// A generation identifies its owning table as well as the lifetime of a
+// handle. Numeric ids remain local to each table and may be serialized.
+let nextTableGeneration = 1;
+function allocateTableGeneration(): number {
+  if (!Number.isSafeInteger(nextTableGeneration)) throw new RangeError("handle table generation exhausted");
+  return nextTableGeneration++;
+}
+
 export class HandleTable<T> {
   private readonly entries = new Map<number, Entry<T>>();
   private nextId = 1;
+  private readonly tableGeneration = allocateTableGeneration();
   private revisionValue = 0;
 
   get revision(): number { return this.revisionValue; }
@@ -27,7 +36,7 @@ export class HandleTable<T> {
   /** Create a new handle around an opaque backend value. */
   create(value: T, kind: string): BodyHandle {
     const id = this.nextId++;
-    const entry: Entry<T> = { id, generation: 1, kind, value, live: true };
+    const entry: Entry<T> = { id, generation: this.tableGeneration, kind, value, live: true };
     this.entries.set(id, entry);
     this.revisionValue++;
     return Object.freeze({ id, generation: entry.generation, kind });
@@ -36,7 +45,7 @@ export class HandleTable<T> {
   /** Validate a caller-supplied handle and return its opaque value. */
   get(handle: BodyHandle): T {
     const entry = this.entries.get(handle.id);
-    if (!entry || !entry.live || entry.generation !== handle.generation) {
+    if (!entry || !entry.live || entry.generation !== handle.generation || entry.kind !== handle.kind) {
       const expected = entry ? (entry.live ? entry.generation : entry.generation + 1) : -1;
       throw new StaleHandleError(handle.id, handle.generation, expected, handle.kind || "body");
     }
@@ -51,7 +60,7 @@ export class HandleTable<T> {
   /** Destroy a body. Rejects stale handles. */
   remove(handle: BodyHandle): T {
     const entry = this.entries.get(handle.id);
-    if (!entry || !entry.live || entry.generation !== handle.generation) {
+    if (!entry || !entry.live || entry.generation !== handle.generation || entry.kind !== handle.kind) {
       const expected = entry ? (entry.live ? entry.generation : entry.generation + 1) : -1;
       throw new StaleHandleError(handle.id, handle.generation, expected, handle.kind || "body");
     }
@@ -95,13 +104,14 @@ export class HandleTable<T> {
     return out;
   }
 
-  /** Restore a snapshot exactly (handles keep their ids and generations). */
+  /** Restore ids and values under this table's generation. Snapshots from the
+   * same table keep valid handles; imported documents cannot import ownership. */
   restore(entries: Array<{ id: number; generation: number; kind: string; value: T }>): void {
     this.entries.clear();
     this.revisionValue++;
     for (const entry of entries) {
       this.entries.set(entry.id, {
-        id: entry.id, generation: entry.generation, kind: entry.kind, value: entry.value, live: true,
+        id: entry.id, generation: this.tableGeneration, kind: entry.kind, value: entry.value, live: true,
       });
       if (entry.id >= this.nextId) this.nextId = entry.id + 1;
     }
@@ -112,11 +122,12 @@ export class HandleTable<T> {
 export class CheckpointTable {
   private readonly entries = new Map<number, { generation: number; value: unknown; live: boolean }>();
   private nextId = 1;
+  private readonly tableGeneration = allocateTableGeneration();
 
   create(value: unknown): CheckpointHandle {
     const id = this.nextId++;
-    this.entries.set(id, { generation: 1, value, live: true });
-    return Object.freeze({ id, generation: 1 });
+    this.entries.set(id, { generation: this.tableGeneration, value, live: true });
+    return Object.freeze({ id, generation: this.tableGeneration });
   }
 
   get(handle: CheckpointHandle): unknown {

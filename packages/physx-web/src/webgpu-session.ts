@@ -63,6 +63,7 @@ export class WebGPUSession implements PhysicsSession {
   readonly backendDetail: BackendReport;
   private readonly scene: WebGPUSceneLike;
   private readonly handles = new HandleTable<WebGPUBody>();
+  private readonly removing = new Set<number>();
   private readonly checkpoints = new CheckpointTable();
 
   constructor(scene: WebGPUSceneLike, detail: BackendReport) {
@@ -144,8 +145,15 @@ export class WebGPUSession implements PhysicsSession {
   }
 
   async removeBody(handle: BodyHandle): Promise<void> {
-    const body = this.handles.remove(handle);
-    await this.scene.destroyBody({ id: body.id, generation: body.generation });
+    const body = this.handles.get(handle);
+    if (this.removing.has(handle.id)) throw new CapabilityError("webgpu.removeBody", "body removal already in progress");
+    this.removing.add(handle.id);
+    try {
+      await this.scene.destroyBody({ id: body.id, generation: body.generation });
+      this.handles.remove(handle);
+    } finally {
+      this.removing.delete(handle.id);
+    }
   }
 
   async setVelocity(_handle: BodyHandle, _velocity: Vec3): Promise<void> {
@@ -160,14 +168,13 @@ export class WebGPUSession implements PhysicsSession {
       this.scene.getState(),
       Promise.resolve(this.scene.getBodyIdentities()),
     ]);
+    const byNativeId = new Map(this.handles.snapshot().map((entry) => [entry.value.id, entry]));
     return state.bodies.map((body, index) => {
       const identity = identities[index];
-      const id = identity?.id ?? -1;
-      const generation = identity?.generation ?? 0;
-      const stored = this.handles.handles().find((handle) => handle.id === id);
+      const stored = byNativeId.get(identity?.id ?? -1);
       return {
-        id,
-        generation,
+        id: stored?.id ?? -1,
+        generation: stored?.generation ?? 0,
         kind: stored?.kind ?? "body",
         position: asVec3([body.posX, body.posY, body.posZ]),
         rotation: asQuat([body.rotX, body.rotY, body.rotZ, body.rotW]),
