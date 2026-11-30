@@ -2,7 +2,9 @@
  * verified bytes for the existing asset decoders and M29 region scheduler; it
  * does not parse assets, simulate physics, or invent a second world manager. */
 
-export type LosslessEncoding = "identity" | "gzip";
+import { loadModule } from './loader.js';
+
+export type LosslessEncoding = "identity" | "gzip" | "zstd";
 const MAX_CHUNK_BYTES = 256 * 1024 * 1024;
 
 export interface DeliveryAsset {
@@ -11,6 +13,8 @@ export interface DeliveryAsset {
   /** SHA-256 of canonical bytes, after decoding. Lowercase hexadecimal. */
   sha256: string;
   byteLength: number;
+  /** Optional compressed size enables byte-range recovery after an interruption. */
+  encodedByteLength?: number;
   encoding: LosslessEncoding;
   dependencies?: readonly string[];
 }
@@ -36,6 +40,12 @@ export interface DeliveryOptions {
   /** Conservative reservation for simultaneous download/decode/copy buffers. */
   transientBudgetBytes?: number;
   maxAssetBytes?: number;
+  /** Optional caller-owned persistent cache; corrupt entries are discarded. */
+  persistentCache?: import('./asset-cache.js').AssetCache;
+  /** Auto uses a module Worker when supported; main is an explicit fallback. */
+  zstdMode?: 'auto' | 'worker' | 'main';
+  /** Maximum retries after a network interruption; byte-range resume requires encodedByteLength. */
+  downloadRetries?: number;
 }
 
 export interface DeliveryTelemetry {
@@ -49,6 +59,11 @@ export interface DeliveryTelemetry {
   queuedRequests: number;
   reservedTransientBytes: number;
   transientBudgetBytes: number;
+  persistentHits: number;
+  persistentFailures: number;
+  workerDecodes: number;
+  mainThreadDecodes: number;
+  resumedDownloads: number;
 }
 
 export interface VerifiedRegion {
@@ -58,6 +73,8 @@ export interface VerifiedRegion {
 
 export interface ProgressiveDelivery {
   load(id: string, signal?: AbortSignal): Promise<Uint8Array>;
+  /** Assemble ordered, independently verified chunks and verify the whole asset. */
+  loadChunks(ids: readonly string[], sha256: string, byteLength: number, signal?: AbortSignal): Promise<Uint8Array>;
   /** Fetches only required assets, including their dependencies. */
   stageRegion(id: string, signal?: AbortSignal): Promise<VerifiedRegion>;
   /** Requires an independently STAGED M29 region; never supplies a provider. */
@@ -94,7 +111,10 @@ function assertManifest(manifest: DeliveryManifest): { assets: Map<string, Deliv
       || typeof asset.url !== "string" || !asset.url
       || !/^[0-9a-f]{64}$/.test(asset.sha256)
       || !Number.isSafeInteger(asset.byteLength) || asset.byteLength < 0 || asset.byteLength > MAX_CHUNK_BYTES
-      || (asset.encoding !== "identity" && asset.encoding !== "gzip")
+      || (asset.encodedByteLength !== undefined && (!Number.isSafeInteger(asset.encodedByteLength)
+        || asset.encodedByteLength < 0 || asset.encodedByteLength > asset.byteLength * 2 + 65536))
+      || (asset.encoding !== "identity" && asset.encoding !== "gzip" && asset.encoding !== "zstd")
+      || (asset.encoding === "zstd" && asset.byteLength === 0)
       || (asset.dependencies !== undefined && !Array.isArray(asset.dependencies))) {
       throw new TypeError(`invalid or duplicate delivery asset: ${String(asset?.id)}`);
     }
@@ -134,11 +154,18 @@ function assertManifest(manifest: DeliveryManifest): { assets: Map<string, Deliv
   return { assets, regions };
 }
 
-async function canonicalBytes(response: Response, asset: DeliveryAsset, onPayload: (bytes: number) => void): Promise<Uint8Array> {
+async function digestBytes(bytes: Uint8Array): Promise<string> {
+  if (!globalThis.crypto?.subtle) throw new Error("SHA-256 Web Crypto unavailable");
+  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)))
+    .map((value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+async function canonicalBytes(response: Response, asset: DeliveryAsset, onPayload: (bytes: number) => void,
+  signal: AbortSignal, mode: 'auto' | 'worker' | 'main', onDecode: (worker: boolean) => void): Promise<Uint8Array> {
   if (!response.ok) throw new Error(`asset ${asset.id} HTTP ${response.status}`);
   // A .gz payload is an asset encoding, not an HTTP Content-Encoding response.
-  if (asset.encoding === "gzip" && response.headers.get("content-encoding")) {
-    throw new Error(`asset ${asset.id} must not use HTTP Content-Encoding with manifest gzip`);
+  if (asset.encoding !== "identity" && response.headers.get("content-encoding")) {
+    throw new Error(`asset ${asset.id} must not use HTTP Content-Encoding with manifest compression`);
   }
   const readBounded = async (stream: ReadableStream<Uint8Array>, maximum: number): Promise<Uint8Array> => {
     const reader = stream.getReader();
@@ -173,11 +200,45 @@ async function canonicalBytes(response: Response, asset: DeliveryAsset, onPayloa
     if (typeof DecompressionStream === "undefined") throw new Error("gzip DecompressionStream unavailable");
     const stream = new Blob([payload]).stream().pipeThrough(new DecompressionStream("gzip"));
     bytes = await readBounded(stream, asset.byteLength);
+  } else if (asset.encoding === "zstd") {
+    // Use the decoder already shipped by the pinned optional Three.js package.
+    // The output capacity is the manifest's bounded canonical byte length;
+    // exact length and SHA-256 are checked below before anything is cached.
+    const specifier = 'three/examples/jsm/libs/zstddec.module.js';
+    const resolver = (import.meta as ImportMeta & { resolve?: (specifier: string) => string }).resolve;
+    const canWorker = typeof Worker !== 'undefined' && typeof resolver === 'function';
+    if (mode === 'worker' && !canWorker) throw new Error('Zstandard worker decoding is unavailable');
+    if (mode !== 'main' && canWorker) {
+      const decoderUrl = resolver!(specifier);
+      const worker = new Worker(new URL('./zstd-worker.js', import.meta.url), { type: 'module' });
+      try {
+        bytes = await new Promise<Uint8Array>((resolve, reject) => {
+          const onAbort = () => reject(signal.reason);
+          signal.addEventListener('abort', onAbort, { once: true });
+          worker.onmessage = (event: MessageEvent<{ bytes?: ArrayBuffer; error?: string }>) => {
+            signal.removeEventListener('abort', onAbort);
+            if (event.data.error || !(event.data.bytes instanceof ArrayBuffer)) reject(new Error(event.data.error ?? 'invalid worker output'));
+            else resolve(new Uint8Array(event.data.bytes));
+          };
+          worker.onerror = (event) => { signal.removeEventListener('abort', onAbort); reject(new Error(event.message)); };
+          if (signal.aborted) { signal.removeEventListener('abort', onAbort); reject(signal.reason); return; }
+          const transferable = payload.slice().buffer as ArrayBuffer;
+          worker.postMessage({ decoderUrl, payload: transferable, size: asset.byteLength }, [transferable]);
+        });
+        onDecode(true);
+      } finally { worker.terminate(); }
+    } else {
+      const module = await loadModule<{ ZSTDDecoder: new () => {
+        init(): Promise<unknown>; decode(input: Uint8Array, size: number): Uint8Array;
+      } }>(specifier);
+      const decoder = new module.ZSTDDecoder();
+      await decoder.init();
+      bytes = decoder.decode(payload, asset.byteLength);
+      onDecode(false);
+    }
   }
   if (bytes.byteLength !== asset.byteLength) throw new Error(`asset ${asset.id} decoded length mismatch`);
-  if (!globalThis.crypto?.subtle) throw new Error("SHA-256 Web Crypto unavailable");
-  const hash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)))
-    .map((value) => value.toString(16).padStart(2, "0")).join("");
+  const hash = await digestBytes(bytes);
   if (hash !== asset.sha256) throw new Error(`asset ${asset.id} SHA-256 mismatch`);
   return bytes;
 }
@@ -192,17 +253,23 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   const cacheBudgetBytes = options.cacheBudgetBytes ?? 64 * 1024 * 1024;
   const transientBudgetBytes = options.transientBudgetBytes ?? 128 * 1024 * 1024;
   const maxAssetBytes = options.maxAssetBytes ?? 16 * 1024 * 1024;
+  const zstdMode = options.zstdMode ?? 'auto';
+  const downloadRetries = options.downloadRetries ?? 2;
   if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 4
     || !Number.isSafeInteger(cacheBudgetBytes) || cacheBudgetBytes < 0
     || !Number.isSafeInteger(transientBudgetBytes) || transientBudgetBytes < 65536 || transientBudgetBytes > 1536 * 1024 * 1024
-    || !Number.isSafeInteger(maxAssetBytes) || maxAssetBytes < 1 || maxAssetBytes > MAX_CHUNK_BYTES) {
+    || !Number.isSafeInteger(maxAssetBytes) || maxAssetBytes < 1 || maxAssetBytes > MAX_CHUNK_BYTES
+    || !['auto', 'worker', 'main'].includes(zstdMode)
+    || !Number.isSafeInteger(downloadRetries) || downloadRetries < 0 || downloadRetries > 8) {
     throw new RangeError("invalid delivery concurrency or memory budget");
   }
   const reservation = (asset: DeliveryAsset): number => asset.byteLength * 5 + 65536;
+  let largestReservation = 0;
   for (const asset of assets.values()) {
     if (asset.byteLength > maxAssetBytes || reservation(asset) > transientBudgetBytes) {
       throw new RangeError(`asset ${asset.id} exceeds configured delivery memory budget`);
     }
+    largestReservation = Math.max(largestReservation, reservation(asset));
   }
   const cache = new Map<string, Uint8Array>(); // key = canonical SHA-256, insertion order = LRU
   const inFlight = new Map<string, InFlight>(); // canonical SHA-256 key
@@ -215,6 +282,65 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   let cacheHits = 0;
   let requests = 0;
   let integrityFailures = 0;
+  let persistentHits = 0;
+  let persistentFailures = 0;
+  let workerDecodes = 0, mainThreadDecodes = 0;
+  let resumedDownloads = 0;
+
+  const download = async (asset: DeliveryAsset, signal: AbortSignal): Promise<Response> => {
+    const maximum = asset.encodedByteLength ?? asset.byteLength * 2 + 65536;
+    let parts: Uint8Array[] = [];
+    let length = 0;
+    for (let attempt = 0; ; attempt++) {
+      const start = asset.encodedByteLength === undefined ? 0 : length;
+      if (start === 0) { parts = []; length = 0; }
+      try {
+        requests++;
+        const response = await fetcher(asset.url, { signal, headers: start ? { Range: `bytes=${start}-` } : undefined });
+        if (!response.ok) throw new Error(`asset ${asset.id} HTTP ${response.status}`);
+        if (asset.encoding !== 'identity' && response.headers.get('content-encoding')) {
+          throw new Error(`asset ${asset.id} must not use HTTP Content-Encoding with manifest compression`);
+        }
+        if (start) {
+          if (response.status === 200) { parts = []; length = 0; }
+          else {
+            const range = response.headers.get('content-range');
+            if (response.status !== 206 || range !== `bytes ${start}-${maximum - 1}/${maximum}`)
+              throw new Error(`asset ${asset.id} invalid Content-Range`);
+            resumedDownloads++;
+          }
+        } else if (response.status !== 200) throw new Error(`asset ${asset.id} unexpected partial response`);
+        if (response.body) {
+          const reader = response.body.getReader();
+          try {
+            for (;;) {
+              const item = await reader.read();
+              if (item.done) break;
+              transferredBytes += item.value.byteLength;
+              length += item.value.byteLength;
+              if (length > maximum) throw new Error(`asset ${asset.id} exceeds declared transfer budget`);
+              parts.push(item.value);
+            }
+          } finally { reader.releaseLock(); }
+        } else {
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          transferredBytes += bytes.byteLength; length += bytes.byteLength;
+          if (length > maximum) throw new Error(`asset ${asset.id} exceeds declared transfer budget`);
+          parts.push(bytes);
+        }
+        if (asset.encodedByteLength !== undefined && length !== maximum)
+          throw new Error(`asset ${asset.id} incomplete transfer`);
+        const payload = new Uint8Array(length);
+        let offset = 0;
+        for (const part of parts) { payload.set(part, offset); offset += part.byteLength; }
+        return new Response(payload);
+      } catch (error) {
+        if (signal.aborted || attempt >= downloadRetries) throw error;
+        // Never reuse a complete or unbounded partial representation.
+        if (asset.encodedByteLength === undefined || length >= maximum) { parts = []; length = 0; }
+      }
+    }
+  };
 
   const getCached = (sha256: string): Uint8Array | undefined => {
     const value = cache.get(sha256);
@@ -249,14 +375,14 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
       }
       active++;
       reservedTransientBytes += reservation(task.asset);
-      requests++;
       void (async () => {
         try {
-          const response = await fetcher(task.asset.url, { signal: task.controller.signal });
+          const response = await download(task.asset, task.controller.signal);
           let bytes: Uint8Array;
           try {
             bytes = await canonicalBytes(response, task.asset,
-              (count) => { transferredBytes += count; });
+              () => {}, task.controller.signal, zstdMode,
+              (worker) => { if (worker) workerDecodes++; else mainThreadDecodes++; });
           } catch (error) {
             integrityFailures++;
             throw error;
@@ -264,6 +390,11 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
           if (task.controller.signal.aborted) throw task.controller.signal.reason;
           decodedBytes += bytes.byteLength;
           putCached(task.asset.sha256, bytes);
+          if (options.persistentCache) {
+            try { await options.persistentCache.put(task.asset.sha256, bytes); }
+            catch { persistentFailures++; }
+          }
+          if (task.controller.signal.aborted) throw task.controller.signal.reason;
           task.resolve(bytes.slice());
         } catch (error) {
           task.reject(error);
@@ -300,6 +431,27 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     if (signal?.aborted) throw signal.reason;
     const cached = getCached(asset.sha256);
     if (cached) return cached;
+    if (options.persistentCache) {
+      try {
+        const stored = await options.persistentCache.get(asset.sha256);
+        if (signal?.aborted) throw signal.reason;
+        if (stored && stored.byteLength === asset.byteLength && await digestBytes(stored) === asset.sha256) {
+          persistentHits++;
+          putCached(asset.sha256, stored);
+          return stored.slice();
+        }
+        if (stored) {
+          integrityFailures++;
+          await options.persistentCache.delete(asset.sha256);
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        persistentFailures++;
+      }
+    }
+    if (signal?.aborted) throw signal.reason;
+    const racedCache = getCached(asset.sha256);
+    if (racedCache) return racedCache;
     const existing = inFlight.get(asset.sha256);
     if (existing) return awaitShared(existing, signal);
     const controller = new AbortController();
@@ -330,13 +482,36 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   };
   return {
     load,
+    loadChunks: async (ids, sha256, byteLength, signal) => {
+      if (!Array.isArray(ids) || !/^[0-9a-f]{64}$/.test(sha256) ||
+        !Number.isSafeInteger(byteLength) || byteLength < 0 ||
+        reservedTransientBytes + byteLength + largestReservation > transientBudgetBytes) {
+        throw new RangeError('invalid or over-budget assembled asset');
+      }
+      reservedTransientBytes += byteLength;
+      try {
+        const output = new Uint8Array(byteLength);
+        let offset = 0;
+        for (const id of ids) {
+          const chunk = await load(id, signal);
+          if (offset + chunk.byteLength > byteLength) throw new Error('assembled asset exceeds declared length');
+          output.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        if (offset !== byteLength || await digestBytes(output) !== sha256) throw new Error('assembled asset integrity mismatch');
+        return output;
+      } finally {
+        reservedTransientBytes -= byteLength;
+        pump();
+      }
+    },
     stageRegion,
     activateRegion: async (id, world, signal) => {
       const staged = await stageRegion(id, signal);
       if (world.getRegionResidency(id)?.state !== "STAGED") {
         throw new Error(`M29 region ${id} is not STAGED; provide it through the M29 region provider first`);
       }
-      world.activateRegion(id);
+      await world.activateRegion(id);
       return staged;
     },
     prefetchRegion: async (id, signal) => {
@@ -350,6 +525,6 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     clearCache: () => { cache.clear(); cacheBytes = 0; },
     getTelemetry: () => ({ transferredBytes, decodedBytes, cacheBytes, cacheHits, requests,
       integrityFailures, activeRequests: active, queuedRequests: pending.length,
-      reservedTransientBytes, transientBudgetBytes }),
+      reservedTransientBytes, transientBudgetBytes, persistentHits, persistentFailures, workerDecodes, mainThreadDecodes, resumedDownloads }),
   };
 }

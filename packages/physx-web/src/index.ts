@@ -21,6 +21,7 @@ export type {
   DeliveryAsset, DeliveryRegion, DeliveryManifest, DeliveryOptions,
   DeliveryTelemetry, VerifiedRegion, ProgressiveDelivery,
 } from "./lossless-delivery.js";
+export type { AssetCache, AssetCacheOptions } from "./asset-cache.js";
 
 // OPERATION APEX (M31.A): declarative typed scene configuration. This is a thin
 // front-end over the single existing createPhysics session, not a second manager.

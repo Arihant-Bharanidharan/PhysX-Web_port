@@ -76,6 +76,13 @@ async function createProgressiveDelivery(
   return module.createProgressiveDelivery(manifest, options);
 }
 
+async function createIndexedDBAssetCache(
+  options?: import("./asset-cache.js").AssetCacheOptions,
+): Promise<import("./asset-cache.js").AssetCache> {
+  const module = await import("./asset-cache.js");
+  return module.createIndexedDBAssetCache(options);
+}
+
 /** Lazy upstream module access. No module is evaluated until its loader is
  *  called; every loader is the same cached `loadModule` used by the M31 gates. */
 const rawModules = Object.freeze({
@@ -543,6 +550,7 @@ const acousticsRoutes = Object.freeze({
 const assetsRoutes = Object.freeze({
   createManager: assets.createAssetManager,
   createProgressiveDelivery,
+  createIndexedDBAssetCache,
   /** OPERATION RESONANCE: universal async loader/exporter with progress,
    *  cancel, relative resolution, refcount, lazy load and disposal. */
   createUniversalManager: assets.createUniversalAssetManager,

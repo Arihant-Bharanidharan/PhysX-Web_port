@@ -459,7 +459,11 @@ export const API_INVENTORY_ENTRIES: readonly ApiInventoryEntry[] = Object.freeze
   { id: "assets.createProgressiveDelivery", path: "PhysX.assets.createProgressiveDelivery", namespace: "assets",
     status: "EXPOSED BUT NOT FULLY QUALIFIED", exposure: "PUBLIC FACADE",
     verification: none("src/lossless-delivery.ts#createProgressiveDelivery"),
-    limitation: "Strict SHA-256/gzip canonical-byte delivery with bounded in-memory cache and download queue; persistent cache and browser qualification remain open." },
+    limitation: "Strict SHA-256/gzip canonical-byte delivery with bounded in-memory cache and download queue; optional IndexedDB cache is separately exposed. Full playable streaming qualification remains open." },
+  { id: "assets.createIndexedDBAssetCache", path: "PhysX.assets.createIndexedDBAssetCache", namespace: "assets",
+    status: "EXPOSED BUT NOT FULLY QUALIFIED", exposure: "PUBLIC FACADE",
+    verification: none("src/asset-cache.ts#createIndexedDBAssetCache"),
+    limitation: "Optional IndexedDB chunk cache with transactional byte-budget eviction; delivery revalidates SHA-256 on every persistent read." },
 
   // --------------------------- OPERATION RESONANCE (M31, gate-verified) -------
   // Each entry below was promoted ONLY by its exact terminal marker, emitted by
