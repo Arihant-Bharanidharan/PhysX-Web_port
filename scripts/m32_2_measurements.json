@@ -1,0 +1,37 @@
+{
+  "schema": "physx-m32-2-measurements-v1",
+  "baselineCommit": "4f6cdd7a1f7a4f6b605d897952b71f5ad19d7341",
+  "webgpu": {
+    "adapter": "intel/gen-12lp",
+    "fixture": "examples/m32-2-webgpu-profile",
+    "mode": "fast",
+    "solverIterations": 8,
+    "bodies": 24,
+    "warmupStepsPerRun": 5,
+    "measuredStepsPerRun": 10,
+    "metric": "CPU wall time awaiting production SDK scene.step, includes GPU completion",
+    "baselineRunMediansMs": [97.15, 100.9, 100.6],
+    "optimizedRunMediansMs": [12.05, 11.55, 10.25, 19.3],
+    "baselineReadBodiesMediansMs": [4.75, 5.45, 5.15],
+    "baselineCheckpointMediansMs": [8.25, 8.2, 7.35],
+    "equivalence": "exact sampled body state at frames 5 and 10 in FAST and deterministic mode; M20 25/25 and M25 deterministic/replay pass",
+    "memory": "not measured for this fixture; no solver buffer capacity changed",
+    "renderInterop": "M27 real Intel GPU gate passed 21/21 before and after; direct path 0 host readbacks, 0 GPU copies, 0 uploads over 12 frames; 4472 production bytes and 80 renderer-owned bytes",
+    "renderCombinedP50Ms": { "baseline": 234.1, "optimized": 227.35, "classification": "single runs; inconclusive" },
+    "limitations": "fixture wall time includes synchronization and is not isolated kernel timing; adapter-selection preference is ignored by Chrome on Windows; no throughput claim for larger scenes"
+  },
+  "cuda": {
+    "device": "NVIDIA GeForce MX450, 2048 MiB, compute capability 7.5, driver 617.14",
+    "runtime": "CUDA 11.8, Kokkos::Cuda, TChem 2.2.1",
+    "fixture": "scripts/m32_2_cuda_profile.sh; GRI 3.0; 12 states, 53 species, 325 reactions",
+    "warmupCalls": 3,
+    "runsPerVariant": 3,
+    "callsPerOperationPerRun": 20,
+    "baseline": { "productionMedianMs": 0.7630835, "productionP95Ms": 1.376504, "rateMedianMs": 0.9809185, "rateP95Ms": 1.568444, "stateAllocationsPer40Calls": 80, "allocatedBytesPer40Calls": 430080 },
+    "optimized": { "productionMedianMs": 0.5880185, "productionP95Ms": 1.093007, "rateMedianMs": 0.7511695, "rateP95Ms": 1.279949, "stateAllocationsPer40Calls": 0, "allocatedBytesPer40Calls": 0 },
+    "retainedStateBytesForFixture": { "host": 5376, "device": 5376 },
+    "transfers": "unchanged: one 5376-byte input upload per API call; output downloads unchanged",
+    "equivalence": "all six outputs passed existing Cantera and TChem comparisons; tested batches 6, 12, 257, 12; baseline and optimized both exhibit occasional one-ULP output variation",
+    "limitations": "Kokkos callbacks count state allocations after warmup; timings include host allocation, copies, kernels and synchronization and vary between runs; no GPU utilization or total VRAM usage claimed"
+  }
+}

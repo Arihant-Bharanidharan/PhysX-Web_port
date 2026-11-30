@@ -9701,7 +9701,7 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         if (m28Engine.hasActiveKernels("force-contributions")) await m28Engine.runPhase("force-contributions");
         if (cfg.contactMode === "spheres") {
           await B.m20ConstraintPrep({ resources: m20, contactsBuffer: m24Contacts,
-            contactBodyMapBuffer: m20.contactBodyMapBuffer, constraintCount: cfg.maxContacts });
+            contactBodyMapBuffer: m20.contactBodyMapBuffer, constraintCount: cfg.maxContacts, deferCompletion: true });
         }
         const recordTotal = cfg.maxContacts + reg.joints.length;
         for (let it = 0; it < cfg.solverIterations; it++) {
@@ -9714,7 +9714,7 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         // M28 phase 3/4: post-solve kernels apply instantaneous deltas after
         // the constraint/impulse solve and immediately before integration.
         if (m28Engine.hasActiveKernels("post-solve")) await m28Engine.runPhase("post-solve");
-        await B.m20BodyIntegration({ resources: m20, dt });
+        await B.m20BodyIntegration({ resources: m20, dt, deferCompletion: true });
       } else {
         // ---- FAST path (pre-M25, byte-for-byte unchanged) -------------------
         if (cfg.contactMode === "spheres") {
@@ -9728,18 +9728,18 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         if (m28Engine.hasActiveKernels("force-contributions")) await m28Engine.runPhase("force-contributions");
         if (cfg.contactMode === "spheres") {
           await B.m20ConstraintPrep({ resources: m20, contactsBuffer: m24Contacts,
-            contactBodyMapBuffer: m20.contactBodyMapBuffer, constraintCount: cfg.maxContacts });
+            contactBodyMapBuffer: m20.contactBodyMapBuffer, constraintCount: cfg.maxContacts, deferCompletion: true });
         }
         for (let it = 0; it < cfg.solverIterations; it++) {
-          await B.m20ClearAccums({ resources: m20 });
+          await B.m20ClearAccums({ resources: m20, deferCompletion: true });
           if (reg.joints.length) await m24RunPipeline("m24SolveJoints", Math.ceil(reg.joints.length / 64), rb);
-          if (cfg.contactMode === "spheres") await B.m20IterativeSolver({ resources: m20 });
-          await B.m20ApplyAccums({ resources: m20 });
+          if (cfg.contactMode === "spheres") await B.m20IterativeSolver({ resources: m20, deferCompletion: true });
+          await B.m20ApplyAccums({ resources: m20, deferCompletion: true });
         }
         // M28 phase 3/4: post-solve kernels apply instantaneous deltas after
         // the constraint/impulse solve and immediately before integration.
         if (m28Engine.hasActiveKernels("post-solve")) await m28Engine.runPhase("post-solve");
-        await B.m20BodyIntegration({ resources: m20, dt });
+        await B.m20BodyIntegration({ resources: m20, dt, deferCompletion: true });
       }
       if (m21 && reg.particleParams.some((p) => p.flags & 1)) {
         const particleStep = {
@@ -12733,7 +12733,7 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
 
     /** Internal: create M20 pipeline (lazily), bind group, dispatch. Bindings order:
      *  0=bodies, 1=bodyAccums, 2=constraints, 3=params, 4=m19Contacts, 5=contactBodyMap. */
-    async m20RunPipeline(pipelinePromiseVarName, label, entryPoint, workgroups, resources, contactsBuffer, contactBodyMapBuffer) {
+    async m20RunPipeline(pipelinePromiseVarName, label, entryPoint, workgroups, resources, contactsBuffer, contactBodyMapBuffer, deferCompletion = false) {
       let pipelinePromise;
       switch (pipelinePromiseVarName) {
         case "m20ConstraintPrepPipelinePromise": pipelinePromise = m20ConstraintPrepPipelinePromise; break;
@@ -12786,46 +12786,46 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       pass.dispatchWorkgroups(workgroups);
       pass.end();
       device.queue.submit([encoder.finish()]);
-      await device.queue.onSubmittedWorkDone();
+      if (!deferCompletion) await device.queue.onSubmittedWorkDone();
     },
 
     /** Constraint prep: one dispatch per frame before solver iterations. */
-    async m20ConstraintPrep({ resources, contactsBuffer, contactBodyMapBuffer, constraintCount }) {
+    async m20ConstraintPrep({ resources, contactsBuffer, contactBodyMapBuffer, constraintCount, deferCompletion = false }) {
       if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
       constraintCount = Number(constraintCount);
       if (!Number.isInteger(constraintCount) || constraintCount < 0 || constraintCount > resources.maxContacts) throw new RangeError("invalid constraintCount");
       await this.m20RunPipeline("m20ConstraintPrepPipelinePromise", "physx-web-m20-constraint-prep", "m20ConstraintPrep",
-        Math.ceil(constraintCount / 64), resources, contactsBuffer, contactBodyMapBuffer);
+        Math.ceil(constraintCount / 64), resources, contactsBuffer, contactBodyMapBuffer, deferCompletion);
     },
 
     /** Clear per-body impulse accumulators (start of each solver iteration). */
-    async m20ClearAccums({ resources }) {
+    async m20ClearAccums({ resources, deferCompletion = false }) {
       if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
       await this.m20RunPipeline("m20ClearAccumsPipelinePromise", "physx-web-m20-clear-accums", "m20ClearAccums",
-        Math.ceil(resources.bodyCount / 64), resources, resources.constraintsBuffer, resources.constraintsBuffer);
+        Math.ceil(resources.bodyCount / 64), resources, resources.constraintsBuffer, resources.constraintsBuffer, deferCompletion);
     },
 
     /** One iterative solver iteration: one dispatch per iteration. */
-    async m20IterativeSolver({ resources }) {
+    async m20IterativeSolver({ resources, deferCompletion = false }) {
       if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
       await this.m20RunPipeline("m20IterativeSolverPipelinePromise", "physx-web-m20-iterative-solver", "m20IterativeSolver",
-        Math.ceil(resources.maxContacts / 64), resources, resources.constraintsBuffer, resources.constraintsBuffer);
+        Math.ceil(resources.maxContacts / 64), resources, resources.constraintsBuffer, resources.constraintsBuffer, deferCompletion);
     },
 
     /** Apply accumulated impulses to body velocities (after each iteration). */
-    async m20ApplyAccums({ resources }) {
+    async m20ApplyAccums({ resources, deferCompletion = false }) {
       if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
       await this.m20RunPipeline("m20ApplyAccumsPipelinePromise", "physx-web-m20-apply-accums", "m20ApplyAccums",
-        Math.ceil(resources.bodyCount / 64), resources, resources.constraintsBuffer, resources.constraintsBuffer);
+        Math.ceil(resources.bodyCount / 64), resources, resources.constraintsBuffer, resources.constraintsBuffer, deferCompletion);
     },
 
     /** Integrate body positions/rotations (once per frame, after all iterations). */
-    async m20BodyIntegration({ resources, dt }) {
+    async m20BodyIntegration({ resources, dt, deferCompletion = false }) {
       if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
       dt = Math.fround(dt);
       if (!Number.isFinite(dt) || dt <= 0) throw new RangeError("dt must be finite and positive");
       await this.m20RunPipeline("m20BodyIntegrationPipelinePromise", "physx-web-m20-body-integration", "m20BodyIntegration",
-        Math.ceil(resources.bodyCount / 64), resources, resources.constraintsBuffer, resources.constraintsBuffer);
+        Math.ceil(resources.bodyCount / 64), resources, resources.constraintsBuffer, resources.constraintsBuffer, deferCompletion);
     },
 
     // ========================================================================
