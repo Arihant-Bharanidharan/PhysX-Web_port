@@ -67,6 +67,15 @@ import type { NativeAuthoringHost, PhysicsOptions, PhysicsSession, Vec3 } from "
 
 type AnyRecord = Record<string, any>;
 
+/** Optional delivery code is fetched only when requested through PhysX. */
+async function createProgressiveDelivery(
+  manifest: import("./lossless-delivery.js").DeliveryManifest,
+  options?: import("./lossless-delivery.js").DeliveryOptions,
+): Promise<import("./lossless-delivery.js").ProgressiveDelivery> {
+  const module = await import("./lossless-delivery.js");
+  return module.createProgressiveDelivery(manifest, options);
+}
+
 /** Lazy upstream module access. No module is evaluated until its loader is
  *  called; every loader is the same cached `loadModule` used by the M31 gates. */
 const rawModules = Object.freeze({
@@ -533,6 +542,7 @@ const acousticsRoutes = Object.freeze({
 
 const assetsRoutes = Object.freeze({
   createManager: assets.createAssetManager,
+  createProgressiveDelivery,
   /** OPERATION RESONANCE: universal async loader/exporter with progress,
    *  cancel, relative resolution, refcount, lazy load and disposal. */
   createUniversalManager: assets.createUniversalAssetManager,
@@ -547,6 +557,7 @@ const assetsRoutes = Object.freeze({
 
 const streamingRoutes = Object.freeze({
   createWorld: createStreamingWorld,
+  createProgressiveDelivery,
   networkProvider: (): Promise<AnyRecord> => rawModules.networkProvider(),
   loadRecording,
 });

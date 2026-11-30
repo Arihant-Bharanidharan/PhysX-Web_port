@@ -59,6 +59,6 @@ The targeted `pack` gate recreated `build/npm/physx-web-0.31.0.tgz` during the f
 - `joints` / `vehicles`: `MISSING BINDING` (RAW upstream access only). `destruction`: `BACKEND UNSUPPORTED`. `hardware-ray-tracing` / `native-dlss-ray-reconstruction` / `amd-ray-regeneration`: `V2 DEFERRED`.
 - 66 `pxw*` ABI functions remain unbound; no status was promoted from a marker string, import or constructor.
 
-M31.A: PASS / PARTIAL
+M31.A: PASS within its 12/12 qualified gate scope. The unbound ABI and unqualified routes listed above remain outside that scope; this line does not promote them.
 M32: Existing PARTIAL work preserved.
 M33: NOT STARTED.

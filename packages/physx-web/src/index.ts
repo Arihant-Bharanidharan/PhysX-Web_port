@@ -17,6 +17,10 @@ export { createPhysics } from "./session.js";
 export { PhysX } from "./sdk.js";
 export type { PhysXSDK } from "./sdk.js";
 export type * from "./types.js";
+export type {
+  DeliveryAsset, DeliveryRegion, DeliveryManifest, DeliveryOptions,
+  DeliveryTelemetry, VerifiedRegion, ProgressiveDelivery,
+} from "./lossless-delivery.js";
 
 // OPERATION APEX (M31.A): declarative typed scene configuration. This is a thin
 // front-end over the single existing createPhysics session, not a second manager.

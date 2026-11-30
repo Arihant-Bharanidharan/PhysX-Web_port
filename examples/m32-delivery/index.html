@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><link rel="icon" href="data:,">
+<title>M32 lossless delivery gate</title>
+<pre id="output">running</pre>
+<script type="module">
+import { PhysX } from '../../packages/physx-web/dist/index.js';
+const output = document.getElementById('output');
+try {
+  const manifest = await (await fetch('/build/m32-delivery-fixture/manifest.json', { cache: 'no-store' })).json();
+  const mode = new URL(location.href).searchParams.get('mode');
+  const deliveryModuleLoaded = () => performance.getEntriesByType('resource')
+    .some((entry) => entry.name.endsWith('/dist/lossless-delivery.js'));
+  if (deliveryModuleLoaded()) throw new Error('optional delivery module loaded during root SDK bootstrap');
+  const loader = await PhysX.assets.createProgressiveDelivery(manifest, {
+    maxConcurrent: 2,
+    cacheBudgetBytes: 2 * 1024 * 1024,
+    fetcher: (url, init) => fetch(url, { ...init, cache: 'no-store' }),
+  });
+  if (!deliveryModuleLoaded()) throw new Error('lazy delivery module was not fetched on demand');
+  let activated = false;
+  const stagedWorld = { getRegionResidency() { return { state: 'STAGED' }; },
+    activateRegion() { activated = true; } };
+  const start = performance.now();
+  if (mode === 'eager') {
+    await Promise.all(manifest.assets.map((asset) => loader.load(asset.id)));
+    await loader.activateRegion('a', stagedWorld);
+  } else if (mode === 'progressive') {
+    await loader.activateRegion('a', stagedWorld);
+  } else {
+    throw new Error(`invalid mode ${mode}`);
+  }
+  if (!activated) throw new Error('region was not activated');
+  const prerequisiteReadyMs = performance.now() - start;
+  const resource = performance.getEntriesByType('resource')
+    .filter((entry) => entry.name.endsWith('.gz'));
+  output.textContent = 'PHYSX_M32_BROWSER_DELIVERY_PASS\n' + JSON.stringify({
+    mode, prerequisiteReadyMs, payloadBytes: loader.getTelemetry().transferredBytes,
+    browserTransferBytes: resource.reduce((sum, entry) => sum + entry.transferSize, 0),
+    assetRequests: resource.length,
+    decodedBytes: loader.getTelemetry().decodedBytes,
+    integrityFailures: loader.getTelemetry().integrityFailures,
+  });
+} catch (error) {
+  output.textContent = 'PHYSX_M32_BROWSER_DELIVERY_FAIL\n' + (error?.stack ?? String(error));
+}
+</script>
+</html>

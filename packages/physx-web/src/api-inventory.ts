@@ -456,6 +456,10 @@ export const API_INVENTORY_ENTRIES: readonly ApiInventoryEntry[] = Object.freeze
     status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
     verification: selftest("packages/physx-web/scripts/m31-1-assets-selftest.mjs"),
     limitation: "Co-located Draco/Basis decoders; no mandatory CDN." },
+  { id: "assets.createProgressiveDelivery", path: "PhysX.assets.createProgressiveDelivery", namespace: "assets",
+    status: "EXPOSED BUT NOT FULLY QUALIFIED", exposure: "PUBLIC FACADE",
+    verification: none("src/lossless-delivery.ts#createProgressiveDelivery"),
+    limitation: "Strict SHA-256/gzip canonical-byte delivery with bounded in-memory cache and download queue; persistent cache and browser qualification remain open." },
 
   // --------------------------- OPERATION RESONANCE (M31, gate-verified) -------
   // Each entry below was promoted ONLY by its exact terminal marker, emitted by
@@ -506,6 +510,10 @@ export const API_INVENTORY_ENTRIES: readonly ApiInventoryEntry[] = Object.freeze
     status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
     verification: gate("M29_STREAMING_WORLDS_PASS", "src/sdk.ts#createStreamingWorld"),
     limitation: "Region format v1; provider I/O is generation-checked." },
+  { id: "streaming.createProgressiveDelivery", path: "PhysX.streaming.createProgressiveDelivery", namespace: "streaming",
+    status: "EXPOSED BUT NOT FULLY QUALIFIED", exposure: "PUBLIC FACADE",
+    verification: none("src/lossless-delivery.ts#createProgressiveDelivery"),
+    limitation: "Alias of assets.createProgressiveDelivery; stages verified bytes before calling an existing region activation method." },
   { id: "timeline.checkpoint", path: "PhysX.timeline.checkpoint", namespace: "timeline",
     status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
     verification: gate("M24_WEBGPU_ROLLBACK_PASS", "src/sdk.ts#PhysX.timeline"),
