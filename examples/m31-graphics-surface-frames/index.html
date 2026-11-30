@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PhysX-Web — real-browser graphics surface frames</title>
+  <script type="importmap">
+  {
+    "imports": {
+      "physx-web": "/packages/physx-web/dist/index.js",
+      "physx-web/rendering": "/packages/physx-web/dist/rendering.js",
+      "physx-web/lighting": "/packages/physx-web/dist/lighting.js",
+      "physx-web/materials": "/packages/physx-web/dist/materials.js",
+      "physx-web/graphics-presets": "/packages/physx-web/dist/graphics-presets.js",
+      "physx-web/pathtracing": "/packages/physx-web/dist/pathtracing.js",
+      "physx-web/pathtracing-pipeline": "/packages/physx-web/dist/pathtracing-pipeline.js",
+      "physx-web/effects": "/packages/physx-web/dist/effects.js",
+      "physx-web/reconstruction": "/packages/physx-web/dist/reconstruction.js",
+      "physx-web/cinematic": "/packages/physx-web/dist/cinematic.js",
+      "physx-web/oidn-denoiser": "/packages/physx-web/dist/oidn-denoiser.js",
+      "three": "/packages/physx-web/node_modules/three/build/three.module.js",
+      "three/webgpu": "/packages/physx-web/node_modules/three/build/three.webgpu.js",
+      "three/tsl": "/packages/physx-web/node_modules/three/build/three.tsl.js",
+      "three/": "/packages/physx-web/node_modules/three/",
+      "three/addons/": "/packages/physx-web/node_modules/three/examples/jsm/",
+      "denoiser": "/packages/physx-web/node_modules/denoiser/dist/index.mjs",
+      "denoiser/wgsl": "/packages/physx-web/node_modules/denoiser/dist/wgsl.mjs",
+      "denoiser/three": "/packages/physx-web/node_modules/denoiser/dist/three.mjs",
+      "denoiser/ffx": "/packages/physx-web/node_modules/denoiser/dist/ffx.mjs",
+      "@pmndrs/upscaler": "/packages/physx-web/node_modules/@pmndrs/upscaler/dist/index.js",
+      "three-mesh-bvh": "/packages/physx-web/node_modules/three-mesh-bvh/build/index.module.js",
+      "three-mesh-bvh/webgpu": "/packages/physx-web/node_modules/three-mesh-bvh/src/webgpu/index.js",
+      "three-gpu-pathtracer": "/packages/physx-web/node_modules/three-gpu-pathtracer/src/index.js",
+      "three-gpu-pathtracer/webgpu": "/packages/physx-web/node_modules/three-gpu-pathtracer/src/webgpu/index.js",
+      "oidn-webgpu/": "/packages/physx-web/node_modules/oidn-webgpu/",
+      "xatlas-web": "/packages/physx-web/node_modules/xatlas-web/dist/xatlas-web.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <h1>PhysX-Web — real-browser graphics surface frames</h1>
+  <p>One shared WebGPU device. Real frames through <code>PhysX.cinematic.pass</code> (TSL effect nodes in a real <code>RenderPipeline</code>), cascaded shadows, a PMREM reflection probe and a baked lightmap. Every claim requires a real pixel readback; no prerecorded output.</p>
+  <pre id="fatal"></pre>
+  <pre id="output">running</pre>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

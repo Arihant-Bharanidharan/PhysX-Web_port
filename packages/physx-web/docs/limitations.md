@@ -63,34 +63,61 @@ algorithm. The machine-readable registries are `RESOLVED_GRAPHICS_FEATURES` and
 `UNSUPPORTED_FEATURES` from `physx-web/graphics-presets`, surfaced as
 `PhysX.graphics.resolvedFeatures` / `PhysX.graphics.unsupportedFeatures`.
 
-**Resolved (provenance, not a rendered-frame claim).** Each maps to a real pinned
-upstream export and a Genesis route; `verified` stays `false` until a real browser
-frame drives that specific route:
+**Resolved (provenance, not itself a rendered-frame claim).** Each maps to a real
+pinned upstream export and a Genesis route. The `verified` flag in this registry
+stays `false` by design (the `verify_ultra_graphics` gate asserts it); promotion
+is recorded separately in the machine-readable API inventory, and only for the
+exact routes a real browser frame actually drove:
 
-| Effect | Pinned upstream | Genesis route |
-|---|---|---|
-| `depth-of-field` | `three/addons/tsl/display/DepthOfFieldNode.js#dof` | `PhysX.cinematic.pass('depth-of-field')` |
-| `motion-blur` | `three/addons/tsl/display/MotionBlur.js#motionBlur` | `PhysX.cinematic.pass('motion-blur')` |
-| `cascaded-shadows` | `three/addons/csm/CSM.js#CSM + CSMShadowNode` | `PhysX.cinematic.cascadedShadows()` |
-| `contact-shadows` | `three/addons/tsl/display/GTAONode.js#ao` | `PhysX.cinematic.pass('ao')` |
-| `screen-space-global-illumination` | `three/addons/tsl/display/SSGINode.js#ssgi` | `PhysX.cinematic.pass('ssgi')` |
-| `subsurface-scattering` | `three/addons/tsl/display/SSSNode.js#sss` | `PhysX.cinematic.pass('sss')` |
+| Effect | Pinned upstream | Genesis route | Framed route? |
+|---|---|---|---|
+| `depth-of-field` | `three/addons/tsl/display/DepthOfFieldNode.js#dof` | `PhysX.cinematic.pass('depth-of-field')` | no |
+| `motion-blur` | `three/addons/tsl/display/MotionBlur.js#motionBlur` | `PhysX.cinematic.pass('motion-blur')` | no |
+| `cascaded-shadows` | `three/addons/csm/CSM.js#CSM + CSMShadowNode` | `PhysX.cinematic.cascadedShadows()` | yes (delta informational only) |
+| `screen-space-ambient-occlusion` | `three/addons/tsl/display/GTAONode.js#ao` | `PhysX.cinematic.pass('ao')` | no |
+| `screen-space-global-illumination` | `three/addons/tsl/display/SSGINode.js#ssgi` | `PhysX.cinematic.pass('ssgi')` | no |
+| `subsurface-scattering` | `three/addons/tsl/display/SSSNode.js#sss` | `PhysX.cinematic.pass('sss')` | no |
 
-`PhysX.cinematic`, `PhysX.oidn` (real `OIDNDenoiser` via bundled
-`oidn-webgpu@0.6.1` + vendored `.tza` weights), and
-`PhysX.pathtracing.createPipeline` remain `EXPERIMENTAL` until their own browser
-gates pass. The working `DenoiserPass` under `PhysX.reconstruction` is preserved.
+`PHYSX_GRAPHICS_SURFACE_FRAMES_PASS` drove the sepia, rgb-shift and bloom TSL
+passes (`PhysX.cinematic.pass`), a real upstream CSM instance
+(`cinematic.cascadedShadows`), a PMREM baked probe (`cinematic.reflectionProbe`)
+and a channel-0 lightmap (`cinematic.applyLightmap`) in real browser frames with
+pixel readbacks; those four inventory entries are `VERIFIED CALLABLE`. The CSM
+frame delta is informational only — WebGPURenderer maps `PCFSoftShadowMap` to
+`PCFShadowMap` and the WebGL `onBeforeCompile` patch is not consumed by WebGPU
+NodeMaterials — and GTAO stays screen-space AO, never contact shadows. A probe
+bake contributes to an image; it is not a light-transport claim.
 
-**The only five items that remain unsupported**, each with an exact blocker and
+`PHYSX_OIDN_WEBGPU_FRAME_PASS` separately drove the OIDN wrapper
+(`PhysX.oidn.createDenoiser`: bundled `oidn-webgpu@0.6.1` + vendored `.tza`
+weights, color-only, noise ~0.1714 -> ~0.0117) and the composed
+`PhysX.pathtracing.createPipeline` route (which uses the `DenoiserPass` from
+`src/reconstruction.ts`, **not** the OIDN wrapper) in real browser frames; those
+two inventory entries are `VERIFIED CALLABLE`. Capability/probe and RAW loader
+entries (`cinematic.capabilities`, `oidn.capabilities`, `oidn.raw`,
+`graphics.resolvedFeatures`) stay non-VERIFIED: availability is not evidence.
+The working `DenoiserPass` under `PhysX.reconstruction` is preserved, not replaced.
+
+**The only six items that remain unsupported**, each with an exact blocker and
 never silently enabled:
 
+- **`contact-shadows`** — upstream `GTAONode.js#ao` is Ground Truth Ambient
+  Occlusion, a depth/normal-based **screen-space** ambient-occlusion post-process,
+  **not** dedicated contact shadows (no shadow-map or ray-traced contact-shadow
+  term). Registered separately as `screen-space-ambient-occlusion`; never claimed
+  as contact shadows.
 - **`volumetric-clouds`** — no compatible established upstream ray-marched
-  volumetric-cloud implementation is pinned; upstream `Sky.js` clouds are a
-  procedural sky approximation, not participating media, and are not claimed as
-  such.
-- **`full-atmospheric-transport`** — only the analytic `Sky.js` model is
-  integrated (decorative); no full spectral atmospheric-transport simulation
-  exists in the pinned three.js tree.
+  volumetric-cloud implementation is pinned. `three/addons/objects/Sky.js`
+  exposes only procedural cloud uniforms (`cloudScale`/`cloudSpeed`/
+  `cloudCoverage`/`cloudDensity`/`cloudElevation`) in its analytic sky shader;
+  `SkyMesh.js` is a Preetham analytic skydome; and the path tracer's fog-volume
+  branch is commented out at `PathtracerBVHComputeData.js:670-706`. Not claimed
+  equivalent to ray-marched volumetric clouds.
+- **`full-atmospheric-transport`** — only an analytic sky approximation is
+  integrated: `Sky.js` / `SkyMesh.js` implement the Preetham analytic daylight
+  model, and `three-gpu-pathtracer`'s `medium.wgsl.js` models participating-media
+  subsurface scattering, not spectral atmospheric transport. No full spectral
+  atmospheric-transport simulation exists in the pinned trees or is claimed.
 - **`hardware-ray-tracing`** — V2 exclusion (mission scope): no native DXR /
   Vulkan RT / OptiX backend is permitted, and no WebGPU hardware-RT API exists
   to bind.

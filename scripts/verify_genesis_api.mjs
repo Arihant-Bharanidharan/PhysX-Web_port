@@ -10,8 +10,11 @@
  *        - gate markers are grounded in real repo source (never invented);
  *        - selftest / gate evidence cites a file that exists on disk;
  *        - RAW LOADER and STATUS ONLY entries never claim a passing gate;
- *        - only the two public-wrapper path-tracing entries qualified by
- *          PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS are "VERIFIED CALLABLE"; every
+ *        - VERIFIED CALLABLE is granted only to entries qualified by their OWN
+ *          executed gate: the public path-tracing route, the graphics-surface
+ *          frames route, the OIDN WebGPU frame route, and the existing M31
+ *          showcase/reconstruction gates. The DIRECT upstream
+ *          PHYSX_PATH_TRACING_REAL_FRAME_PASS promotes no public entry; every
  *          other path-tracing / effect entry stays honest and no unsupported
  *          namespace is promoted;
  *   3. the frozen facade exposes every PUBLIC FACADE path plus all access tiers;
@@ -151,22 +154,48 @@ check("honest statuses for deferred / unsupported surfaces", () => {
     assert(e, `missing inventory entry ${id}`);
     assert(e.status === status, `${id}=${e.status}, expected ${status}`);
   };
-  // Only the two public-wrapper entries qualified by a real frame through
-  // PhysX.graphics.pathtracing / PhysX.pathtracing are VERIFIED CALLABLE.
-  // The gate marker must be the one grounded by that public-route frame, never
-  // the DIRECT upstream gate (which drove WebGPUPathTracer without the facade).
+  // Nine entries are VERIFIED CALLABLE, each promoted by its OWN exact real-frame
+  // gate marker. The four distinct routes stay strictly separated:
+  //   - graphics.pathtracing / pathtracing.create / pathtracing.status:
+  //       PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS
+  //   - cinematic.pass / cascadedShadows / reflectionProbe / applyLightmap:
+  //       PHYSX_GRAPHICS_SURFACE_FRAMES_PASS
+  //   - oidn.createDenoiser / pathtracing.createPipeline:
+  //       PHYSX_OIDN_WEBGPU_FRAME_PASS
+  // The DIRECT upstream gate PHYSX_PATH_TRACING_REAL_FRAME_PASS promotes none:
+  // it drove WebGPUPathTracer without the facade.
   const PUBLIC_GATE = "PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS";
-  require("pathtracing.create", "VERIFIED CALLABLE");
-  require("pathtracing.status", "VERIFIED CALLABLE");
-  for (const id of ["pathtracing.create", "pathtracing.status"]) {
+  const SURFACE_GATE = "PHYSX_GRAPHICS_SURFACE_FRAMES_PASS";
+  const OIDN_GATE = "PHYSX_OIDN_WEBGPU_FRAME_PASS";
+  const PROMOTED = {
+    "graphics.pathtracing": PUBLIC_GATE,
+    "pathtracing.create": PUBLIC_GATE,
+    "pathtracing.status": PUBLIC_GATE,
+    "cinematic.pass": SURFACE_GATE,
+    "cinematic.cascadedShadows": SURFACE_GATE,
+    "cinematic.reflectionProbe": SURFACE_GATE,
+    "cinematic.applyLightmap": SURFACE_GATE,
+    "oidn.createDenoiser": OIDN_GATE,
+    "pathtracing.createPipeline": OIDN_GATE,
+  };
+  for (const [id, marker] of Object.entries(PROMOTED)) {
     const e = byId[id];
+    assert(e, `missing promoted entry ${id}`);
+    require(id, "VERIFIED CALLABLE");
     assert(e.verification.kind === "gate", `${id} lacks a gate verification`);
-    assert(e.verification.marker === PUBLIC_GATE,
-      `${id} marker ${e.verification.marker}, expected ${PUBLIC_GATE}`);
+    assert(e.verification.marker === marker,
+      `${id} marker ${e.verification.marker}, expected ${marker}`);
   }
-  require("graphics.pathtracing", "VERIFIED CALLABLE");
-  assert(byId["graphics.pathtracing"].verification.marker === PUBLIC_GATE,
-    `graphics.pathtracing marker ${byId["graphics.pathtracing"].verification.marker}, expected ${PUBLIC_GATE}`);
+  // Capability/probe and RAW loader entries never self-promote merely because a
+  // sibling route was framed; resolution/availability is not a rendered frame.
+  require("cinematic.capabilities", "EXPERIMENTAL");
+  require("oidn.capabilities", "EXPERIMENTAL");
+  require("oidn.raw", "AVAILABLE THROUGH RAW UPSTREAM API");
+  require("graphics.resolvedFeatures", "EXPERIMENTAL");
+  for (const id of ["cinematic.capabilities", "oidn.capabilities", "oidn.raw",
+    "graphics.resolvedFeatures"]) {
+    assert(byId[id].verification.kind !== "gate", `${id} claimed a gate marker`);
+  }
   require("destruction.status", "BACKEND UNSUPPORTED");
   require("effects.hardwareRayTracing", "BACKEND UNSUPPORTED");
   require("joints.status", "MISSING BINDING");
@@ -180,24 +209,13 @@ check("honest statuses for deferred / unsupported surfaces", () => {
     "effects.createDecal", "effects.capabilities"]) {
     require(id, "EXPERIMENTAL");
   }
-  require("pathtracing.createPipeline", "EXPERIMENTAL");
-  // Exactly the three public-wrapper entries may be VERIFIED; every other
-  // pathtracing entry (notably createPipeline) must stay honest.
-  const PROMOTED = new Set(["pathtracing.create", "pathtracing.status", "graphics.pathtracing"]);
-  for (const e of inventory.entries.filter(e => e.namespace === "pathtracing" || e.id === "graphics.pathtracing")) {
-    if (PROMOTED.has(e.id)) {
-      assert(e.status === "VERIFIED CALLABLE", `promoted ${e.id} lost VERIFIED status`);
-    } else {
-      assert(e.status !== "VERIFIED CALLABLE", `pathtracing ${e.id} claimed VERIFIED`);
-    }
-  }
-  // Every promoted effect entry must stay an honest approximation: no VERIFIED
-  // status and no gate marker may be attached to a decorative effect.
+  // Every effect entry stays an honest approximation: no VERIFIED status and no
+  // gate marker may be attached to a decorative effect.
   for (const e of inventory.entries.filter(e => e.namespace === "effects")) {
     assert(e.status !== "VERIFIED CALLABLE", `effects ${e.id} claimed VERIFIED`);
     assert(e.verification.kind !== "gate", `effects ${e.id} claimed a gate marker`);
   }
-  return "public path-tracing route promoted by real frame; effects stay EXPERIMENTAL approximations; unsupported surfaces unchanged";
+  return "nine entries promoted across four distinct real-frame routes; capability/RAW and effect entries stay honest; unsupported surfaces unchanged";
 });
 
 check("all agreed namespaces are inventoried", () => {

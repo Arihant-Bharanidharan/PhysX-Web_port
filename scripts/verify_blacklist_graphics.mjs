@@ -112,7 +112,7 @@ async function run() {
 
   const resolvedNames = RESOLVED_GRAPHICS_FEATURES.map((entry) => entry.name);
   check(resolvedNames.length === 6 &&
-    ["depth-of-field", "motion-blur", "cascaded-shadows", "contact-shadows",
+    ["depth-of-field", "motion-blur", "cascaded-shadows", "screen-space-ambient-occlusion",
       "screen-space-global-illumination", "subsurface-scattering"]
       .every((name) => resolvedNames.includes(name)),
     "six formerly-blacklisted effects are registered as resolved");
@@ -120,8 +120,8 @@ async function run() {
     "resolved effects do not appear in the remaining-blocker blacklist");
   check(UNSUPPORTED_FEATURES.map((f) => f.name).sort().join(",") ===
     ["hardware-ray-tracing", "native-dlss-ray-reconstruction", "amd-ray-regeneration",
-      "volumetric-clouds", "full-atmospheric-transport"].sort().join(","),
-    "only the five exact blockers remain unsupported");
+      "volumetric-clouds", "full-atmospheric-transport", "contact-shadows"].sort().join(","),
+    "only the six exact blockers remain unsupported");
   for (const entry of RESOLVED_GRAPHICS_FEATURES) {
     const feature = entry.api.match(/pass\('([^']+)'\)/)?.[1];
     if (feature && feature in CINEMATIC_DESCRIPTORS) {
@@ -133,24 +133,38 @@ async function run() {
 
   const newIds = ["graphics.resolvedFeatures", "graphics.pathtracing", "cinematic.pass",
     "cinematic.capabilities", "cinematic.cascadedShadows", "cinematic.reflectionProbe",
-    "cinematic.applyLightmap", "oidn.createDenoiser", "oidn.capabilities", "oidn.raw"];
+    "cinematic.applyLightmap", "oidn.createDenoiser", "oidn.capabilities", "oidn.raw",
+    "pathtracing.createPipeline"];
   const inventory = new Map(API_INVENTORY_ENTRIES.map((entry) => [entry.id, entry]));
   check(newIds.every((id) => inventory.has(id)), "all new Genesis API entries are inventoried");
-  // Exactly one new entry is legitimately promoted: graphics.pathtracing is the
-  // same production wrapper qualified by the real public-route browser frame
-  // (PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS). A VERIFIED status is accepted ONLY
-  // for it and ONLY with that exact gate marker — every other new entry must
-  // remain EXPERIMENTAL. This is stricter than a blanket "no VERIFIED" check:
-  // it rejects both false promotions and ungrounded gate citations.
-  const PUBLIC_GATE_MARKER = "PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS";
-  const publicGateVerifiedIds = new Set(["graphics.pathtracing"]);
+  // Seven new entries are legitimately promoted, each by its OWN exact real-frame
+  // gate and never by conflating the four distinct routes:
+  //   - graphics.pathtracing: PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS
+  //   - cinematic.pass / cascadedShadows / reflectionProbe / applyLightmap:
+  //       PHYSX_GRAPHICS_SURFACE_FRAMES_PASS
+  //   - oidn.createDenoiser / pathtracing.createPipeline:
+  //       PHYSX_OIDN_WEBGPU_FRAME_PASS
+  // A VERIFIED status is accepted ONLY for those ids and ONLY with the exact
+  // gate marker that qualified them; every other new entry must stay honest.
+  // This is stricter than a blanket "no VERIFIED" check: it rejects false
+  // promotions, ungrounded gate citations and cross-route marker conflation.
+  const promotedMarkers = {
+    "graphics.pathtracing": "PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS",
+    "cinematic.pass": "PHYSX_GRAPHICS_SURFACE_FRAMES_PASS",
+    "cinematic.cascadedShadows": "PHYSX_GRAPHICS_SURFACE_FRAMES_PASS",
+    "cinematic.reflectionProbe": "PHYSX_GRAPHICS_SURFACE_FRAMES_PASS",
+    "cinematic.applyLightmap": "PHYSX_GRAPHICS_SURFACE_FRAMES_PASS",
+    "oidn.createDenoiser": "PHYSX_OIDN_WEBGPU_FRAME_PASS",
+    "pathtracing.createPipeline": "PHYSX_OIDN_WEBGPU_FRAME_PASS",
+  };
   check(newIds.every((id) => {
     const entry = inventory.get(id);
     if (!entry || typeof entry.limitation !== "string" || entry.limitation.length <= 20) return false;
-    if (publicGateVerifiedIds.has(id)) {
+    const requiredMarker = promotedMarkers[id];
+    if (requiredMarker) {
       return entry.status === "VERIFIED CALLABLE" &&
         entry.verification?.kind === "gate" &&
-        entry.verification?.marker === PUBLIC_GATE_MARKER;
+        entry.verification?.marker === requiredMarker;
     }
     return entry.status !== "VERIFIED CALLABLE";
   }), "new entries are never falsely VERIFIED and state their honest limitation");

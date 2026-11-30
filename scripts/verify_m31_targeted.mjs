@@ -477,6 +477,24 @@ const ALL_GATES = [
       "scripts/lib_gate_runner.mjs", "packages/physx-web/package.json"],
     (r) => r.stdout.includes("PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS") &&
       /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), true),
+  // Graphics surface frames: real GPU framebuffer readbacks through the public
+  // PhysX.cinematic routes (passes, cascaded shadows, reflection probes,
+  // lightmaps). A separate gate marker from path tracing; it never self-promotes.
+  nodeGate("m31-graphics-surface-frames-driver", "Graphics surfaces real-browser frame gate",
+    [path.join(REPO, "scripts", "m31_graphics_surface_frames_gate.mjs")], REPO,
+    [...NEW_SRC, "packages/physx-web/dist", "examples/m31-graphics-surface-frames",
+      "scripts/m31_graphics_surface_frames_gate.mjs", "scripts/m31_browser_gate.mjs",
+      "scripts/lib_gate_runner.mjs", "packages/physx-web/package.json"],
+    (r) => /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), true),
+  // OIDN wrapper + explicit createPathTracingPipeline: two DISTINCT surfaces,
+  // separately evidenced on one shared WebGPU device. Its marker never proves
+  // the other surface and never self-promotes either entry.
+  nodeGate("m31-oidn-webgpu-frame-driver", "OIDN wrapper + pipeline real-browser frame gate",
+    [path.join(REPO, "scripts", "m31_oidn_webgpu_frame_gate.mjs")], REPO,
+    [...NEW_SRC, "packages/physx-web/dist", "examples/m31-oidn-webgpu-frame",
+      "scripts/m31_oidn_webgpu_frame_gate.mjs", "scripts/m31_browser_gate.mjs",
+      "scripts/lib_gate_runner.mjs", "packages/physx-web/package.json"],
+    (r) => /"gatePassed":\s*true/.test(r.stdout) && /"failedAsserts":\s*0/.test(r.stdout), true),
   nodeGate("m31-4-ultra-showcase-driver", "M31.4 PRISM ULTRA real-browser showcase driver",
     [path.join(REPO, "scripts", "m31_4_ultra_showcase_driver.mjs")], REPO,
     [...NEW_SRC, "packages/physx-web/dist", "examples/m31-4-ultra-showcase",

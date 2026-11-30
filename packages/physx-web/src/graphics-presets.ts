@@ -187,7 +187,7 @@ export const RESOLVED_GRAPHICS_FEATURES: readonly ResolvedGraphicsFeature[] = Ob
   { name: "depth-of-field", upstream: "three/addons/tsl/display/DepthOfFieldNode.js#dof", api: "PhysX.cinematic.pass('depth-of-field')", verified: false },
   { name: "motion-blur", upstream: "three/addons/tsl/display/MotionBlur.js#motionBlur", api: "PhysX.cinematic.pass('motion-blur')", verified: false },
   { name: "cascaded-shadows", upstream: "three/addons/csm/CSM.js#CSM + CSMShadowNode", api: "PhysX.cinematic.cascadedShadows()", verified: false },
-  { name: "contact-shadows", upstream: "three/addons/tsl/display/GTAONode.js#ao", api: "PhysX.cinematic.pass('ao')", verified: false },
+  { name: "screen-space-ambient-occlusion", upstream: "three/addons/tsl/display/GTAONode.js#ao", api: "PhysX.cinematic.pass('ao')", verified: false },
   { name: "screen-space-global-illumination", upstream: "three/addons/tsl/display/SSGINode.js#ssgi", api: "PhysX.cinematic.pass('ssgi')", verified: false },
   { name: "subsurface-scattering", upstream: "three/addons/tsl/display/SSSNode.js#sss", api: "PhysX.cinematic.pass('sss')", verified: false },
 ]);
@@ -202,8 +202,9 @@ export interface UnsupportedFeature {
 }
 
 export const UNSUPPORTED_FEATURES: readonly UnsupportedFeature[] = Object.freeze([
-  { name: "volumetric-clouds", reason: "No compatible established upstream volumetric-cloud implementation is pinned. The upstream Sky.js cloud layer is a procedural sky approximation, not ray-marched volumetric clouds, and is not claimed as such." },
-  { name: "full-atmospheric-transport", reason: "Only the upstream analytic Sky.js model is integrated (decorative approximation); no full spectral atmospheric-transport simulation exists in the pinned three.js tree or is claimed." },
+  { name: "contact-shadows", reason: "Upstream three/addons/tsl/display/GTAONode.js is Ground Truth Ambient Occlusion — a depth/normal-based SCREEN-SPACE ambient-occlusion post-process, not dedicated contact shadows (no shadow-map or ray-traced contact-shadow term). Registered independently as screen-space-ambient-occlusion; never claimed as contact shadows." },
+  { name: "volumetric-clouds", reason: "No compatible established upstream ray-marched volumetric-cloud implementation is pinned. three/addons/objects/Sky.js exposes only procedural cloud uniforms (cloudScale/cloudSpeed/cloudCoverage/cloudDensity/cloudElevation) inside its analytic sky shader; SkyMesh.js is a Preetham analytic skydome; and three-gpu-pathtracer's fog-volume branch is commented out at PathtracerBVHComputeData.js:670-706. Not claimed equivalent to ray-marched volumetric clouds." },
+  { name: "full-atmospheric-transport", reason: "Only an analytic sky APPROXIMATION is integrated: Sky.js / SkyMesh.js implement the Preetham analytic daylight model (A Practical Analytic Model for Daylight), and three-gpu-pathtracer's medium.wgsl.js models participating-media subsurface scattering, not spectral atmospheric transport. No full spectral atmospheric-transport simulation exists in the pinned trees or is claimed." },
   { name: "hardware-ray-tracing", reason: "V2 exclusion (mission scope, section 13): no native DXR / Vulkan RT / OptiX backend is permitted at this milestone; no WebGPU hardware RT API exists to bind.", futureBackend: "hardware-rt" },
   { name: "native-dlss-ray-reconstruction", reason: "V2 exclusion (mission scope, section 13): NVIDIA DLSS / DLSS Ray Reconstruction are native-driver features with no open WebGPU upstream implementation; not implemented.", futureBackend: "nvidia" },
   { name: "amd-ray-regeneration", reason: "V2 exclusion (mission scope, section 13): AMD Ray Regeneration is a native-driver feature with no open WebGPU upstream implementation; not implemented.", futureBackend: "amd" },

@@ -290,9 +290,10 @@ async function run() {
   // ---- Honest unsupported-feature list: only EXACT blockers remain ----
   const names = UNSUPPORTED_FEATURES.map((f) => f.name);
   const blockers = ["hardware-ray-tracing", "native-dlss-ray-reconstruction",
-    "amd-ray-regeneration", "volumetric-clouds", "full-atmospheric-transport"];
+    "amd-ray-regeneration", "volumetric-clouds", "full-atmospheric-transport",
+    "contact-shadows"];
   check(blockers.every((n) => names.includes(n)) && names.length === blockers.length,
-    "the blacklist contains ONLY the five exact blockers, nothing else");
+    "the blacklist contains ONLY the six exact blockers, nothing else");
   check(UNSUPPORTED_FEATURES.find((f) => f.name === "hardware-ray-tracing")?.futureBackend === "hardware-rt" &&
     UNSUPPORTED_FEATURES.find((f) => f.name === "native-dlss-ray-reconstruction")?.futureBackend === "nvidia" &&
     UNSUPPORTED_FEATURES.find((f) => f.name === "amd-ray-regeneration")?.futureBackend === "amd",
@@ -303,7 +304,7 @@ async function run() {
   // ---- Resolved effects: pinned upstream provenance, NOT a rendered-frame claim ----
   const resolvedNames = RESOLVED_GRAPHICS_FEATURES.map((f) => f.name);
   const resolvedExpected = ["depth-of-field", "motion-blur", "cascaded-shadows",
-    "contact-shadows", "screen-space-global-illumination", "subsurface-scattering"];
+    "screen-space-ambient-occlusion", "screen-space-global-illumination", "subsurface-scattering"];
   check(resolvedExpected.every((n) => resolvedNames.includes(n)) &&
     resolvedNames.length === resolvedExpected.length,
     "six formerly-blacklisted effects are resolved through pinned upstream implementations");

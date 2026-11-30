@@ -213,7 +213,10 @@ of this operation.
 - No device destruction, no second GPUDevice, no fake shaders, no glTF/solver-state/
   RTX/zero-copy claims.
 - Terminal markers are orchestrator-only and appear only here after genuine evidence.
-- **M32: NOT STARTED. M33: NOT STARTED.**
+- **M32: PARTIAL** — committed hardware-optimization work at `b2f7862`
+  (preceded by `e3c37f4`); native/browser performance tuning is partially
+  landed but not milestone-complete. **M33: NOT STARTED.** (Corrected from an
+  earlier "M32: NOT STARTED" line; the optimization commits are preserved.)
 
 Canonical repacked tarball: `build/npm/physx-web-0.31.0.tgz`, SHA-256
 `FBB9A7FBC03FE250576EE2DC4987A7EB236A8C70346B24AD380FF1F44DB0DFD9`, 1,640,240
