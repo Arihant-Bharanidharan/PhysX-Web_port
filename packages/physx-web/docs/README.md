@@ -8,7 +8,8 @@ only from `physx-web` and its declared export subpaths.
 1. [Installation](installation.md) — requirements, exports, what ships.
 2. [Quickstart](quickstart.md) — first session, stepping, queries, cleanup.
 3. [Examples](examples.md) — small copy-paste recipes.
-4. [API reference](api-reference.md) — complete public surface.
+4. [API reference](api-reference.md) — complete public surface, including the
+   unified `PhysX` facade, canonical flat paths, and the eight honest statuses.
 5. [Backend matrix](backend-matrix.md) — selection policy and capability masks.
 
 ## Backends and native hosts
@@ -31,8 +32,32 @@ only from `physx-web` and its declared export subpaths.
 15. [Migration](migration.md) — from upstream PhysX and raw milestone imports.
 16. [Limitations](limitations.md) — extended, explicit boundaries.
 
+## Clean-consumer demo
+
+[`scripts/m31-a-unified-consumer.mjs`](../scripts/m31-a-unified-consumer.mjs) is a
+Node parent that installs the canonical tarball into a fresh temporary project and
+runs a generated child using a single public import:
+
+```js
+import { PhysX } from "physx-web";
+```
+
+The child uses only that import plus Node builtins; it exercises the flat routes that
+work headlessly (physics/WASM, discovery fail-closed, chemistry masks/refusals,
+manifold, Recast, project store, editor, dispose, raw upstream access) and prints
+`NOT-DEMONSTRABLE` for routes that require a browser GPU, audio device, or native
+host. It is a documented reproduction script, **not** an official gate. Run it with
+`PHYSX_GATE_BELOW_NORMAL=1` set.
+
 ## Honesty note
 
 These documents describe the frozen public API contract and production source. Gate
 names cited here are script-defined markers whose literal presence was verified in
-source; they are not execution results. No gate was run to produce this set.
+source; they are not execution results. Capability claims use the eight canonical
+statuses (`VERIFIED CALLABLE`, `EXPOSED BUT NOT FULLY QUALIFIED`, `RAW UPSTREAM ACCESS`,
+`EXPERIMENTAL`, `MISSING BINDING`, `BACKEND UNSUPPORTED`, `NOT INTEGRATED`,
+`V2 DEFERRED`) defined in `src/types.ts:184-192`; the retired
+`AVAILABLE THROUGH RAW UPSTREAM API` label still present in built `dist/` files is not
+used here. Exposure is kept separate from verification. The clean-consumer demo above
+was executed and its recorded output is in the Lane D handoff report; it is a
+reproduction, not a gate. No official gate was run to produce this documentation set.

@@ -132,6 +132,10 @@
       "types": "./dist/api-inventory.d.ts",
       "default": "./dist/api-inventory.js"
     },
+    "./scene-config": {
+      "types": "./dist/scene-config.d.ts",
+      "default": "./dist/scene-config.js"
+    },
     "./package.json": "./package.json"
   },
   "types": "./dist/index.d.ts",

@@ -93,9 +93,13 @@ check("inventory format and version", () => {
   return `${inventory.entries.length} entries @ ${inventory.version}`;
 });
 
+// OPERATION APEX (M31.A) canonicalises the six Genesis statuses to eight. The
+// legacy raw string is deliberately NOT allowed: every inventory entry must use
+// the new vocabulary so exposure is never confused with qualification.
 const ALLOWED_STATUS = new Set([
-  "VERIFIED CALLABLE", "AVAILABLE THROUGH RAW UPSTREAM API", "EXPERIMENTAL",
-  "MISSING BINDING", "BACKEND UNSUPPORTED", "NOT INTEGRATED",
+  "VERIFIED CALLABLE", "EXPOSED BUT NOT FULLY QUALIFIED", "RAW UPSTREAM ACCESS",
+  "EXPERIMENTAL", "MISSING BINDING", "BACKEND UNSUPPORTED", "NOT INTEGRATED",
+  "V2 DEFERRED",
 ]);
 const ALLOWED_EXPOSURE = new Set(["PUBLIC FACADE", "RAW LOADER", "STATUS ONLY"]);
 const ALLOWED_VERIFICATION = new Set(["gate", "selftest", "none"]);
@@ -111,6 +115,14 @@ check("status / exposure / verification vocabularies are closed", () => {
     assert(typeof e.limitation === "string" && e.limitation.length > 0, `${e.id}: missing limitation`);
   }
   return `${inventory.statuses.length} statuses, ${inventory.entries.length} entries`;
+});
+
+check("M31.A eight-status vocabulary is complete", () => {
+  for (const s of ALLOWED_STATUS) assert(inventory.statuses.includes(s),
+    `inventory.statuses missing ${s}`);
+  assert(inventory.statuses.length === ALLOWED_STATUS.size,
+    `expected ${ALLOWED_STATUS.size} statuses, got ${inventory.statuses.length}`);
+  return `${inventory.statuses.length} declared statuses match the APEX vocabulary`;
 });
 
 check("verification marker is never fabricated or conflated", () => {
@@ -196,7 +208,7 @@ check("honest statuses for deferred / unsupported surfaces", () => {
   // sibling route was framed; resolution/availability is not a rendered frame.
   require("cinematic.capabilities", "EXPERIMENTAL");
   require("oidn.capabilities", "EXPERIMENTAL");
-  require("oidn.raw", "AVAILABLE THROUGH RAW UPSTREAM API");
+  require("oidn.raw", "RAW UPSTREAM ACCESS");
   require("graphics.resolvedFeatures", "EXPERIMENTAL");
   for (const id of ["cinematic.capabilities", "oidn.capabilities", "oidn.raw",
     "graphics.resolvedFeatures"]) {
@@ -313,6 +325,113 @@ check("M31 named exports are preserved", () => {
   }
   assert(primary.createPhysics === facade.simple.createWorld, "createPhysics is not shared with facade");
   return "createPhysics / PhysX / core exports intact";
+});
+
+// ---- OPERATION APEX (M31.A) ------------------------------------------------
+check("native authoring is never promoted by a test-double gate", () => {
+  const byId = Object.fromEntries(inventory.entries.map(e => [e.id, e]));
+  const session = byId["native.createSession"];
+  assert(session, "missing native.createSession entry");
+  assert(session.status === "EXPOSED BUT NOT FULLY QUALIFIED",
+    `native.createSession=${session.status}, expected EXPOSED BUT NOT FULLY QUALIFIED`);
+  assert(session.verification.kind === "selftest" && session.verification.marker === null,
+    "native.createSession must cite the protocol selftest, not a hardware gate");
+  for (const e of inventory.entries) {
+    assert(e.verification.marker !== "PHYSX_TCHEM_NATIVE_GPU_PASS",
+      `${e.id} still claims a native GPU gate this environment cannot execute`);
+    if (e.id.startsWith("native.authoring")) {
+      assert(e.status === "EXPOSED BUT NOT FULLY QUALIFIED",
+        `${e.id}=${e.status} overclaims an optional host protocol`);
+      assert(e.verification.kind === "selftest" && e.verification.marker === null,
+        `${e.id} carries a gate marker`);
+    }
+  }
+  return "native/CUDA routes stay EXPOSED BUT NOT FULLY QUALIFIED; protocol evidence only";
+});
+
+check("legacy raw status string survives only in the compatibility type", () => {
+  const legacy = "AVAILABLE THROUGH RAW UPSTREAM API";
+  const hits = [];
+  for (const file of walk(join(pkgRoot, "src"))) {
+    if (!/\.ts$/.test(file)) continue;
+    const text = readFileSync(file, "utf8");
+    if (text.includes(legacy)) hits.push(file);
+  }
+  assert(hits.length > 0, "LegacyApiStatus compatibility type is missing");
+  for (const file of hits) assert(file.endsWith("types.ts"),
+    `legacy raw status leaked into ${file}`);
+  return `${hits.length} source file(s), all types.ts`;
+});
+
+check("M31.A nested aliases share the same frozen routes", () => {
+  const eq = (a, b, label) => assert(a === b, `${label} is not the same route`);
+  eq(facade.physics.rigid, facade.rigid, "physics.rigid");
+  eq(facade.physics.collision, facade.collision, "physics.collision");
+  eq(facade.physics.scene.validate, primary.validateScene, "physics.scene.validate");
+  eq(facade.physics.scene.build, primary.buildScene, "physics.scene.build");
+  eq(facade.physics.scene.fromConfig, primary.createSceneFromConfig, "physics.scene.fromConfig");
+  eq(facade.graphics.rendering.createRenderer, facade.graphics.createRenderer, "graphics.rendering");
+  eq(facade.graphics.lighting, facade.lighting, "graphics.lighting");
+  eq(facade.graphics.shadows.cascaded, facade.cinematic.cascadedShadows, "graphics.shadows.cascaded");
+  eq(facade.graphics.shadows.contact, facade.contactShadows.create, "graphics.shadows.contact");
+  eq(facade.graphics.atmosphere, facade.atmosphericTransport, "graphics.atmosphere");
+  eq(facade.graphics.clouds, facade.volumetricClouds, "graphics.clouds");
+  eq(facade.graphics.cinematic, facade.cinematic, "graphics.cinematic");
+  eq(facade.graphics.denoising.oidn, facade.oidn, "graphics.denoising.oidn");
+  eq(facade.graphics.denoising.reconstruction, facade.reconstruction, "graphics.denoising.reconstruction");
+  eq(facade.graphics.reconstruction, facade.reconstruction, "graphics.reconstruction");
+  eq(facade.graphics.materials, facade.materials, "graphics.materials");
+  eq(facade.graphics.presets.resolve, facade.graphics.resolvePreset, "graphics.presets");
+  eq(facade.chemistry.cantera.create, facade.chemistry.create, "chemistry.cantera");
+  for (const facet of ["skeleton", "ik", "retargeting", "stateMachine"]) {
+    eq(facade.animation[facet].create, facade.animation.createAdvancedController, `animation.${facet}`);
+  }
+  eq(facade.animation.clip.createController, facade.animation.createController, "animation.clip");
+  eq(facade.audio.spatial.create, facade.audio.createSpatial, "audio.spatial");
+  eq(facade.audio.buses.create, facade.audio.createMixerBus, "audio.buses");
+  eq(facade.editor.entities, facade.entities, "editor.entities");
+  eq(facade.entities.compose, facade.editor.composeEntity, "entities.compose");
+  assert(Array.isArray(facade.native.authoring.methods) && facade.native.authoring.methods.length > 0,
+    "native.authoring.methods is empty");
+  assert(Object.isFrozen(facade.native.authoring.methods), "native.authoring.methods is not frozen");
+  assert(facade.native.authoring.supported({}).length === 0,
+    "native.authoring.supported must fail closed on a host with no methods");
+  const frozenGroups = [facade.physics.rigid, facade.physics.collision, facade.physics.scene,
+    facade.graphics.rendering, facade.graphics.lighting, facade.graphics.shadows,
+    facade.graphics.atmosphere, facade.graphics.clouds, facade.graphics.cinematic,
+    facade.graphics.denoising, facade.graphics.reconstruction, facade.graphics.materials,
+    facade.graphics.presets, facade.chemistry.cantera, facade.animation.skeleton,
+    facade.animation.ik, facade.animation.retargeting, facade.animation.stateMachine,
+    facade.animation.clip, facade.audio.spatial, facade.audio.buses,
+    facade.editor.entities, facade.entities, facade.native.authoring];
+  for (const group of frozenGroups) assert(Object.isFrozen(group), "nested alias group is not frozen");
+  // No empty namespace anywhere in the public object graph (arrays are data).
+  let namespaces = 0;
+  const walkNode = (node, path) => {
+    if (!node || typeof node !== "object" || Array.isArray(node) || ArrayBuffer.isView(node)) return;
+    const keys = Object.keys(node);
+    assert(keys.length > 0, `${path} is an empty namespace`);
+    namespaces += 1;
+    for (const key of keys) walkNode(node[key], `${path}.${key}`);
+  };
+  walkNode(facade, "PhysX");
+  return `${namespaces} non-empty namespaces; every nested alias is the same frozen route`;
+});
+
+check("M31.A scene-config public surface is wired end to end", () => {
+  for (const name of ["validateScene", "buildScene", "createSceneFromConfig"]) {
+    assert(name in primary, `primary entry lost export ${name}`);
+    assert(typeof primary[name] === "function", `${name} is not callable`);
+  }
+  assert(primary.createSceneFromConfig === primary.buildScene, "scene config alias diverged");
+  const pkg = JSON.parse(readFileSync(join(pkgRoot, "package.json"), "utf8"));
+  const entry = pkg.exports["./scene-config"];
+  assert(entry && entry.types === "./dist/scene-config.d.ts"
+    && entry.default === "./dist/scene-config.js", "scene-config export map is missing");
+  assert(existsSync(join(pkgRoot, "dist", "scene-config.js"))
+    && existsSync(join(pkgRoot, "dist", "scene-config.d.ts")),
+    "scene-config build artifacts are missing");
+  return "named exports, alias equality, export map, and dist artifacts all present";
 });
 
 // ---- report -----------------------------------------------------------------

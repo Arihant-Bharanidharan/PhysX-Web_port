@@ -93,27 +93,49 @@ ok("headless sources contain no fetch() or absolute dev paths", () => {
   }
 });
 
+/* The M31.2 additive composition block is now COMMITTED in HEAD (c06e9e7), so
+ * this selftest must not assume it is an uncommitted working-copy append. The
+ * old logic sliced the current file at `HEAD.length`; with head == current the
+ * "appended" suffix was empty and line 107 failed spuriously. Instead, split
+ * BOTH HEAD and the working copy at the stable additive marker, require the
+ * PRE-ADDITIVE base to be byte-for-byte verbatim, and require the current
+ * additive suffix to be an append-only extension of the committed additive
+ * block. All original invariants are preserved and the append-only relation is
+ * now checked against the committed block rather than an empty string. */
+const ADDITIVE_MARKER = "/* ---- Additive M31.2";
 const originalEditor = execFileSync(
   "git", ["-C", repoRoot, "show", "HEAD:packages/physx-web/src/editor.ts"],
   { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 },
 );
 const currentEditor = fs.readFileSync(path.join(srcDir, "editor.ts"), "utf8");
 const nl = (s) => s.replace(/\r\n/g, "\n");
-const head = nl(originalEditor).trimEnd();
-const appended = nl(currentEditor).slice(head.length);
 
-ok("editor.ts existing bytes are verbatim; additions are append-only", () => {
-  assert.ok(nl(currentEditor).startsWith(head), "HEAD editor.ts must be an exact prefix of the working copy");
-  assert.ok(appended.startsWith("\n\n/* ---- Additive M31.2"), "append block must start with the additive marker");
-  assert.ok(!/\bimport\s/.test(appended), "append block must not add imports");
+function splitAtAdditiveMarker(text, label) {
+  const first = text.indexOf(ADDITIVE_MARKER);
+  assert.ok(first >= 0, `${label} must contain the additive marker`);
+  assert.equal(text.indexOf(ADDITIVE_MARKER, first + 1), -1,
+    `${label} must contain the additive marker exactly once`);
+  return { base: text.slice(0, first), additive: text.slice(first) };
+}
+const head = splitAtAdditiveMarker(nl(originalEditor), "HEAD editor.ts");
+const current = splitAtAdditiveMarker(nl(currentEditor), "working-copy editor.ts");
+const committedAdditive = head.additive;
+
+ok("editor.ts pre-additive bytes are verbatim; additive block is append-only", () => {
+  assert.ok(committedAdditive.length > 0, "HEAD must already contain the committed additive block");
+  assert.equal(current.base, head.base, "pre-additive editor.ts bytes drifted from HEAD");
+  assert.ok(current.additive.startsWith(committedAdditive),
+    "working-copy additive block must be an append-only extension of the committed additive block");
+  assert.ok(!/\bimport\s/.test(current.additive), "additive block must not add imports");
 });
 
 ok("all pre-existing editor export lines are unchanged and ordered", () => {
   const exportLines = (text) => text.split("\n").filter((line) => /^export\s/.test(line));
-  const before = exportLines(head);
-  const after = exportLines(nl(currentEditor));
+  const before = exportLines(head.base);
+  const after = exportLines(current.base);
   assert.ok(before.length > 0, "HEAD must contain exports");
-  before.forEach((line, i) => assert.equal(after[i], line, `export line ${i} changed`));
+  assert.equal(before.length, after.length, "pre-additive export count changed");
+  before.forEach((line, i) => assert.equal(after[i], line, `pre-additive export line ${i} changed`));
 });
 
 const addedExports = [
@@ -122,7 +144,7 @@ const addedExports = [
 ];
 ok("new additive editor exports exist at runtime", () => {
   for (const name of addedExports) {
-    assert.ok(new RegExp(`export (interface|type|class|const|function) ${name}\\b`).test(appended), `${name} declaration missing`);
+    assert.ok(new RegExp(`export (interface|type|class|const|function) ${name}\\b`).test(current.additive), `${name} declaration missing`);
     if (name === "createEntityComposer") assert.equal(typeof editor[name], "function", `${name} must be a runtime export`);
   }
 });

@@ -301,7 +301,7 @@ zero. Unmeasured `gpuFrameTimeMs`, `gpuMemoryBytes` and
 
 - Capability probes and RAW loaders (`PhysX.oidn.capabilities`, `PhysX.oidn.raw`,
   `PhysX.cinematic.capabilities`, `PhysX.graphics.resolvedFeatures`) stay
-  `EXPERIMENTAL` / `AVAILABLE THROUGH RAW UPSTREAM API`. Missing modules or
+  `EXPERIMENTAL` / `RAW UPSTREAM ACCESS`. Missing modules or
   missing real inputs still fail closed.
 - The remaining cinematic descriptors (DOF, motion blur, LUT, SSGI, SSR, SSS,
   AO, godrays, AA, grading) and the `RESOLVED_GRAPHICS_FEATURES` provenance
@@ -340,7 +340,7 @@ Targeted commands executed and results:
 - Capability probes and RAW loaders (`PhysX.cinematic.capabilities`,
   `PhysX.oidn.capabilities`, `PhysX.oidn.raw`,
   `PhysX.graphics.resolvedFeatures`) remain `EXPERIMENTAL` /
-  `AVAILABLE THROUGH RAW UPSTREAM API`; only the specific framed routes are
+  `RAW UPSTREAM ACCESS`; only the specific framed routes are
   promoted.
 - Only the **three** exact V2 exclusions in the table above remain unsupported.
   The nine resolved effects are provenance entries in

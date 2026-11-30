@@ -54,6 +54,24 @@ export interface NativePhysicsHost {
   getBodies?(world: number): Promise<BodyState[]> | BodyState[];
 }
 
+/** OPERATION APEX (M31.A) — optional host-side authoring/serialization
+ *  operations backing the standard `PhysicsSession` routes on the native
+ *  backend. Every member is optional so a plain `NativePhysicsHost` stays
+ *  structurally assignable; an absent method fails closed with
+ *  `CapabilityError`. This is an injected protocol contract, NEVER a native
+ *  pointer and NEVER a JavaScript physics fallback. */
+export interface NativeAuthoringHost extends NativePhysicsHost {
+  addBox?(world: number, desc: BodyDesc): Promise<BodyHandle> | BodyHandle;
+  addSphere?(world: number, desc: BodyDesc): Promise<BodyHandle> | BodyHandle;
+  addCapsule?(world: number, desc: BodyDesc): Promise<BodyHandle> | BodyHandle;
+  addGroundPlane?(world: number, desc?: Partial<BodyDesc>): Promise<BodyHandle> | BodyHandle;
+  removeBody?(world: number, handle: BodyHandle): Promise<void> | void;
+  setVelocity?(world: number, handle: BodyHandle, velocity: Vec3): Promise<void> | void;
+  createCheckpoint?(world: number): Promise<CheckpointHandle> | CheckpointHandle;
+  restoreCheckpoint?(world: number, checkpoint: CheckpointHandle): Promise<void> | void;
+  serialize?(world: number): Promise<Uint8Array> | Uint8Array;
+}
+
 export interface PhysicsOptions {
   backend?: BackendSelection;
   gravity?: Vec3;
@@ -151,16 +169,30 @@ export interface CapabilityInventory {
   readonly chemistryWithheldNativeGpu: readonly string[];
 }
 
-/** OPERATION GENESIS — the six honest classifications an exposed API may carry.
- *  A status describes the API contract; it is NEVER inferred from a successful
- *  import or constructor call. Functional verification is a separate field. */
+/** OPERATION APEX (M31.A) — the eight honest classifications an exposed API
+ *  may carry. A status describes the API contract; it is NEVER inferred from a
+ *  successful import or constructor call. Functional verification is a separate
+ *  field. The six Genesis classifications are preserved in meaning; the raw
+ *  string is canonicalised to `RAW UPSTREAM ACCESS`, and two sharper categories
+ *  are added so exposure is never mistaken for qualification:
+ *
+ *   - `EXPOSED BUT NOT FULLY QUALIFIED`: reachable through the public facade,
+ *     but no real-frame/functional gate has qualified that exact route yet.
+ *   - `V2 DEFERRED`: a real upstream surface deliberately postponed to V2; it
+ *     is neither implemented nor silently advertised.
+ */
 export type ApiStatus =
   | "VERIFIED CALLABLE"
-  | "AVAILABLE THROUGH RAW UPSTREAM API"
+  | "EXPOSED BUT NOT FULLY QUALIFIED"
+  | "RAW UPSTREAM ACCESS"
   | "EXPERIMENTAL"
   | "MISSING BINDING"
   | "BACKEND UNSUPPORTED"
-  | "NOT INTEGRATED";
+  | "NOT INTEGRATED"
+  | "V2 DEFERRED";
+
+/** Backward-compatible alias for the pre-M31.A raw-access status string. */
+export type LegacyApiStatus = "AVAILABLE THROUGH RAW UPSTREAM API";
 
 /** How an API is exposed on the unified `PhysX` facade. Kept separate from
  *  verification: a method can be publicly exposed but unverified, or available

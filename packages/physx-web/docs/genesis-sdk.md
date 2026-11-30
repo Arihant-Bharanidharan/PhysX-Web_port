@@ -51,16 +51,21 @@ type ApiInventoryEntry = {
 };
 ```
 
-### Six honest statuses
+### Eight honest statuses
+
+The vocabulary is closed and canonicalized (the old label
+`AVAILABLE THROUGH RAW UPSTREAM API` is retired; use `RAW UPSTREAM ACCESS`).
 
 | Status | Meaning |
 |---|---|
 | `VERIFIED CALLABLE` | A real terminal gate or executed selftest backs the route. |
-| `AVAILABLE THROUGH RAW UPSTREAM API` | Reachable only via a lazy loader to the genuine upstream module. |
+| `EXPOSED BUT NOT FULLY QUALIFIED` | The symbol is reachable on the public facade, but the route has not passed the specific functional gate required to call it fully qualified. Exposure alone never promotes it. |
+| `RAW UPSTREAM ACCESS` | Reachable only via a lazy loader to the genuine upstream module; the caller owns the returned object and no native pointer crosses the boundary. |
 | `EXPERIMENTAL` | Wired to confirmed upstream hooks, but no functional gate has passed for this route (a gate on a different/direct route does not promote it). |
 | `MISSING BINDING` | The capability exists upstream but has no safe browser binding here. |
 | `BACKEND UNSUPPORTED` | No backend implementation exists in this package. |
 | `NOT INTEGRATED` | Exposed as a status/loader only; no verified integration exists. |
+| `V2 DEFERRED` | Deliberately out of scope for the current release line; no implementation or gate is claimed. |
 
 ### Exposure is not verification
 
@@ -95,7 +100,7 @@ These statuses are deliberate and must not be promoted without new evidence:
 | `volumetricClouds.create` | `VERIFIED CALLABLE` (gate) | `PHYSX_VOLUMETRIC_CLOUDS_PASS` drove the real upstream `@yong_three/three-clouds@0.1.3` WebGPU `CloudsNode` raymarch through this production wrapper in a real browser frame (64×64, 7 readbacks, including two genuine throwaway warm-up frames because upstream `CloudsResolveNode` reprojects from the previous frame). Density signature `111225`, sun-illumination delta `86097`, cloud-shadow delta `6342`. A finite-resolution, temporally reprojected upstream raymarch — not an analytic or decorative cloud approximation. |
 | `atmosphericTransport.create` | `VERIFIED CALLABLE` (gate) | `PHYSX_ATMOSPHERIC_TRANSPORT_PASS` drove the real upstream `@takram/three-atmosphere@0.19.1` Bruneton aerial-perspective `RenderPipeline` through this production wrapper in a real browser frame (64×64, 5 readbacks). Altitude-dependent transport delta `1713723`, sunset-coloration delta `16020`, distant-object attenuation `farHalfChange=122.66` vs `nearHalfChange=2`. Finite wavelengths `680/550/440 nm`, `worldToUnit=0.001`, `minCosLight=cos(120°)`, STBN camera→object raymarch: **not** unrestricted spectral atmospheric transport. |
 | `contactShadows.create` | `VERIFIED CALLABLE` (gate) | `PHYSX_CONTACT_SHADOWS_PASS` drove a dedicated depth `RenderTarget` plus upstream `three@0.187.0` `GaussianBlurNode` (`gaussianBlur`, sigma 4 → kernel 11) in a real browser frame (64×64, 5 readbacks). Adding a shadow-casting group changed the framebuffer, a closer blocker darkened pixels, and `setBlur(8)` caused a further measurable change; the shared `GPUDevice` was never destroyed. Depth-target contact shadows only: no GTAO, no SSAO, no CSM quality is claimed. |
-| `oidn.capabilities`, `oidn.raw`, `cinematic.capabilities`, `graphics.resolvedFeatures` | `EXPERIMENTAL` / `AVAILABLE THROUGH RAW UPSTREAM API` | Capability probes, RAW loaders and the provenance registry are exposure, not a rendered frame; they never self-promote just because a sibling route was framed. The `verified` flag in `RESOLVED_GRAPHICS_FEATURES` stays `false` by design, also for the three newly resolved blockers above. |
+| `oidn.capabilities`, `oidn.raw`, `cinematic.capabilities`, `graphics.resolvedFeatures` | `EXPERIMENTAL` / `RAW UPSTREAM ACCESS` | Capability probes, RAW loaders and the provenance registry are exposure, not a rendered frame; they never self-promote just because a sibling route was framed. The `verified` flag in `RESOLVED_GRAPHICS_FEATURES` stays `false` by design, also for the three newly resolved blockers above. |
 | `joints.status`, `vehicles.status` | `MISSING BINDING` | Upstream constructors exist, but no typed browser-safe binding is exposed. Use RAW upstream access. |
 | `destruction.status`, `effects.hardwareRayTracing` | `BACKEND UNSUPPORTED` | Blast is native-only; no RTX/DXR backend is implemented or measured. |
 | `effects.volumetricFog`, `effects.atmosphericScattering`, `effects.decals`, `effects.createSky`, `effects.createFog`, `effects.createVolumetricFog`, `effects.createDecal`, `effects.capabilities` | `EXPERIMENTAL` | Real lazy upstream-backed factories now exist (analytic `SkyMesh`, TSL fog / height-fog / godrays, projected `DecalGeometry`). They are **decorative approximations**, not participating-media ray marching or full spectral atmospheric transport; missing upstream modules return `null`, never a fabricated mesh. Exposure is not proof of a rendered effect, so no gate marker or `VERIFIED` status is attached. |
@@ -280,7 +285,7 @@ const three = await PhysX.raw.modules.three();
   promoting routes are now `VERIFIED CALLABLE` in the inventory; capability
   probes and RAW loaders (`oidn.capabilities`, `oidn.raw`,
   `cinematic.capabilities`, `graphics.resolvedFeatures`) stay `EXPERIMENTAL` /
-  `AVAILABLE THROUGH RAW UPSTREAM API`, and all `RESOLVED_GRAPHICS_FEATURES`
+  `RAW UPSTREAM ACCESS`, and all `RESOLVED_GRAPHICS_FEATURES`
   entries — including the three newly resolved blockers — keep `verified:false`.
   Unmeasured `gpuFrameTimeMs`, `gpuMemoryBytes` and `denoiseReconstructionMs`
   remain `null` for all routes.

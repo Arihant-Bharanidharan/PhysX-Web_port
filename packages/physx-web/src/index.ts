@@ -18,6 +18,16 @@ export { PhysX } from "./sdk.js";
 export type { PhysXSDK } from "./sdk.js";
 export type * from "./types.js";
 
+// OPERATION APEX (M31.A): declarative typed scene configuration. This is a thin
+// front-end over the single existing createPhysics session, not a second manager.
+export {
+  validateScene, buildScene, createSceneFromConfig,
+} from "./scene-config.js";
+export type {
+  BoxShape, SphereShape, CapsuleShape, GroundShape, SceneShape,
+  SceneEntity, DeclarativeScene, BuiltScene,
+} from "./scene-config.js";
+
 // Real upstream cinematic + OIDN routes. Explicit named exports avoid the
 // `LoadFn` type-export collision between the two lazy-injection modules.
 export {

@@ -103,6 +103,8 @@ const required = [
   "dist/sdk.js", "dist/sdk.d.ts",
   "dist/session.js", "dist/session.d.ts",
   "dist/api-inventory.js", "dist/api-inventory.d.ts",
+  // OPERATION APEX (M31.A): declarative typed scene configuration entry.
+  "dist/scene-config.js", "dist/scene-config.d.ts",
   // OPERATION RESONANCE: real Web Audio buses, headless acoustic propagation,
   // universal asset I/O and advanced character animation. These entries only
   // qualify the built artifacts; functional gating is separate (api-inventory).

@@ -77,6 +77,38 @@ const gpu = await createPhysics({ backend: "webgpu" });
 | `physx-web/chemistry` | Chemistry backend masks, capability checks, and the Cantera-backed oracle path |
 | `physx-web/capabilities` | Machine-readable capability inventory, verified masks, withheld bits, gate markers, known limitations |
 
+## One facade, flat paths
+
+All subsystems are also reachable from a single frozen `PhysX` export. Use the flat
+paths present in the published build:
+
+```js
+import { PhysX } from "physx-web";
+
+const session = await PhysX.simple.createWorld({ backend: "auto" });
+const box = await PhysX.rigid.addBox(session, { position: [0, 2, 0], halfExtents: [0.5, 0.5, 0.5] });
+await PhysX.simple.step(session, 1 / 60);
+const hit = await PhysX.collision.raycast(session, [0, 2, 5], [0, 2, -5]);
+const capabilities = PhysX.diagnostics.capabilities();
+await PhysX.simple.dispose(session);
+```
+
+Other flat namespaces include `physics`, `geometry`, `navigation`, `chemistry`,
+`project`, `editor`, `graphics`, `animation`, `audio`, `pathtracing`, `reconstruction`,
+`native`, `raw`, and `access`. See the
+[API reference](docs/api-reference.md#unified-physx-facade-canonical-flat-paths) for the
+full route table and the flat-to-nested alias map. Some source-tree nested aliases
+(for example `physics.rigid`, `graphics.rendering`, `animation.skeleton`) are not in
+the canonical tarball; pinned consumers should use the flat paths.
+
+Capability status uses exactly eight values — `VERIFIED CALLABLE`,
+`EXPOSED BUT NOT FULLY QUALIFIED`, `RAW UPSTREAM ACCESS`, `EXPERIMENTAL`,
+`MISSING BINDING`, `BACKEND UNSUPPORTED`, `NOT INTEGRATED`, `V2 DEFERRED` — defined in
+`src/types.ts:184-192`. Exposure (how a symbol is reached) is separate from
+verification (what evidence backs it); the retired
+`AVAILABLE THROUGH RAW UPSTREAM API` label still found in built `dist/` files is not
+used in this documentation.
+
 See the [documentation index](docs/README.md), and start with
 [installation](docs/installation.md), [quickstart](docs/quickstart.md),
 [API reference](docs/api-reference.md), and
@@ -90,9 +122,13 @@ tree. Capability claims are drawn from production source and script-defined gate
 produced by these docs. Documented run logs predate the audited tree and are cited
 with provenance only. Hardware evidence is limited to a single NVIDIA MX450
 (compute capability 7.5) for native-GPU chemistry; no cross-GPU result is claimed.
-Built `dist/` artifacts and browser verification were not available in the audited
-source tree, so installation and runtime behavior must be confirmed against a real
-published build. **No gate was executed to produce this documentation set.**
+The canonical `0.31.0` tarball was installed into a fresh temporary project by the
+[clean-consumer demo](scripts/m31-a-unified-consumer.mjs), which exercised the headless
+flat routes and recorded its output in the Lane D handoff report. That is a
+reproduction, not an official gate, and it is not browser verification: GPU, audio,
+and native-host routes are reported as `NOT-DEMONSTRABLE`. Built `dist/` files still
+carry a retired status label; the canonical eight-value vocabulary above is the
+source contract. **No official gate was executed to produce this documentation set.**
 
 ## License
 

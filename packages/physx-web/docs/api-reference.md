@@ -14,6 +14,82 @@ type BackendSelection = "auto" | "webgpu" | "wasm" | "native";
 type QueryHit = { hit: boolean; body: number; position: Vec3; normal: Vec3; distance: number };
 ```
 
+## Unified `PhysX` facade (canonical flat paths)
+
+`physx-web` also exports one frozen object, `PhysX` (`src/index.ts:17`, backed by
+`src/sdk.ts:651`). It is a lazy routing layer over the same gated modules — every
+namespace is frozen and resolves its implementation on first use. The table below
+lists the **canonical flat paths present in the published `dist/` build**
+(verified in the `0.31.0` tarball). These are the paths consumer code should use.
+
+| Namespace | Flat public routes |
+|---|---|
+| `simple` | `createWorld`, `addBox`, `addSphere`, `addGround`, `step`, `getBodies`, `raycast`, `dispose`, `render`, `material`, `lighting`, `graphics` |
+| `physics` | `create`, `discoverBackends`, `selectBackend`, `getCapabilities`, `requestBackend`, `createAdvancedScene`, `errors` |
+| `rigid` | `addBox`, `addSphere`, `addCapsule`, `addGround`, `remove`, `setVelocity`, `getBodies`, `step` |
+| `collision` | `raycast`, `broadphaseReference` |
+| `geometry` | `createEngine`, `buildVisualBVH`, `manifold` |
+| `navigation` | `create`, `recast`, `generators` |
+| `chemistry` | `create`, `capabilitiesFor`, `assertCapability`, `status`, `advanced` |
+| `project` | `createStore` |
+| `editor` | `create`, `composeEntity` |
+| `diagnostics` | `capabilities`, `materialTelemetry`, `reconstructionCapabilities`, `pathTracingStatus`, `sharedDeviceGeneration`, `formats` |
+| `native` | `createSession`, `authoring`, `renderInterop` |
+| `raw`, `access` | lazy upstream loaders (`modules`, `call`, …) — caller owns the returned object; no native pointer crosses the boundary |
+| Graphics / FX | `graphics`, `cinematic`, `volumetricClouds`, `atmosphericTransport`, `contactShadows`, `oidn`, `materials`, `lighting`, `effects`, `pathtracing`, `reconstruction` |
+| Authoring / time | `animation`, `audio`, `acoustics`, `assets`, `streaming`, `timeline`, `kernels` |
+| Status-only | `joints`, `vehicles` (`status.classification === "MISSING BINDING"`), `destruction` (`BACKEND UNSUPPORTED`) |
+
+`joints`, `vehicles`, `characters`, `particles`, `deformables`, `fluids` are exposed
+but qualified by their status (below); exposure alone never implies a passing
+functional gate. A single frozen facade means consumer code cannot swap a
+subsystem and invalidate the shared-device/ownership invariants.
+
+### Flat paths vs. source-only nested aliases
+
+The current source tree (`src/sdk.ts`) additionally defines **nested aliases** that
+are *not* in the canonical `0.31.0` tarball. They are aliases to the same frozen
+routes, not new implementations, but a consumer pinned to the published package
+must use the flat paths above:
+
+| Flat (canonical, tarball) | Nested alias (source only) |
+|---|---|
+| `rigid.*` | `physics.rigid.*` |
+| `collision.*` | `physics.collision.*` |
+| — (`createAdvancedScene`) | `physics.scene.build`, `.fromConfig`, `.validate` |
+| `graphics.resolveSharedDevice`, `.createRenderer`, `.perspectiveCamera`, `.orthographicCamera`, `.loadThreeRuntime`, `.getSharedDeviceGeneration` | `graphics.rendering.*` |
+| `lighting.*` | `graphics.lighting.*` |
+| `cinematic.cascadedShadows` / `contactShadows.*` | `graphics.shadows.cascaded` / `.contact` |
+| `atmosphericTransport.*` | `graphics.atmosphere.*` |
+| `volumetricClouds.*` | `graphics.clouds.*` |
+| `oidn.*` / `reconstruction.*` | `graphics.denoising.oidn` / `.reconstruction` |
+| `animation.createAdvancedController`, `.clip.*` | `animation.skeleton.create`, `.ik.create`, `.retargeting.create`, `.stateMachine.create`, `.clip.*` |
+| `audio.createSpatial`, `.createMixerBus` | `audio.spatial.create`, `audio.buses.create` |
+
+### Honest status vocabulary
+
+`src/types.ts:184-192` and `src/api-inventory.ts:46` define exactly eight statuses.
+`exposure` (how a symbol is reachable) is deliberately separate from `verification`
+(what evidence backs it):
+
+| Status | Meaning |
+|---|---|
+| `VERIFIED CALLABLE` | A real terminal gate or executed selftest backs the route. |
+| `EXPOSED BUT NOT FULLY QUALIFIED` | Reachable on the public facade, but no functional gate has passed for this route. |
+| `RAW UPSTREAM ACCESS` | Reachable only via a lazy loader to the genuine upstream module. |
+| `EXPERIMENTAL` | Wired to confirmed upstream hooks; no functional gate has passed for this route. |
+| `MISSING BINDING` | Exists upstream but has no safe browser binding here. |
+| `BACKEND UNSUPPORTED` | No backend implementation exists in this package. |
+| `NOT INTEGRATED` | Exposed as a status/loader only; no verified integration exists. |
+| `V2 DEFERRED` | Deliberately out of scope for the current release line. |
+
+`AVAILABLE THROUGH RAW UPSTREAM API` is **retired** (`types.ts:195` keeps it only as
+a backward-compatible type alias); use `RAW UPSTREAM ACCESS`. The machine-readable
+inventory is available via `getApiInventory` / `API_INVENTORY_ENTRIES` from
+`physx-web/api-inventory`. Note that the published tarball still carries the retired
+label in its built `dist/` files; the eight-value vocabulary above is the canonical
+source contract and must be used in documentation.
+
 ## `physx-web`
 
 ```ts
