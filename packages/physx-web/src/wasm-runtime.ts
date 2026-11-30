@@ -75,6 +75,8 @@ export class WasmSession implements PhysicsSession {
 
   private readonly module: WasmModuleLike;
   private readonly handles = new HandleTable<number>();
+  private handleLookupRevision = -1;
+  private handleLookup = new Map<number, BodyHandle>();
   private readonly checkpoints = new CheckpointTable();
   private readonly world: number;
   private disposed = false;
@@ -295,11 +297,14 @@ export class WasmSession implements PhysicsSession {
    * as the public docs promise.
    */
   private cValueToHandle(): Map<number, BodyHandle> {
+    if (this.handleLookupRevision === this.handles.revision) return this.handleLookup;
     const byCValue = new Map<number, BodyHandle>();
     for (const entry of this.handles.snapshot()) {
       byCValue.set(entry.value, Object.freeze({ id: entry.id, generation: entry.generation, kind: entry.kind }));
     }
-    return byCValue;
+    this.handleLookup = byCValue;
+    this.handleLookupRevision = this.handles.revision;
+    return this.handleLookup;
   }
 
   async getBodies(): Promise<BodyState[]> {
@@ -410,6 +415,7 @@ export class WasmSession implements PhysicsSession {
     this.disposed = true;
     this.checkpoints.clear();
     this.handles.clear();
+    this.handleLookup.clear();
     try {
       this.destroyWorld(this.world);
     } finally {

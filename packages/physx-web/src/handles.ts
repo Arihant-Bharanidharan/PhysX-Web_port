@@ -20,12 +20,16 @@ interface Entry<T> {
 export class HandleTable<T> {
   private readonly entries = new Map<number, Entry<T>>();
   private nextId = 1;
+  private revisionValue = 0;
+
+  get revision(): number { return this.revisionValue; }
 
   /** Create a new handle around an opaque backend value. */
   create(value: T, kind: string): BodyHandle {
     const id = this.nextId++;
     const entry: Entry<T> = { id, generation: 1, kind, value, live: true };
     this.entries.set(id, entry);
+    this.revisionValue++;
     return Object.freeze({ id, generation: entry.generation, kind });
   }
 
@@ -53,6 +57,7 @@ export class HandleTable<T> {
     }
     entry.live = false;
     this.entries.delete(handle.id);
+    this.revisionValue++;
     return entry.value;
   }
 
@@ -73,13 +78,12 @@ export class HandleTable<T> {
   }
 
   get size(): number {
-    let count = 0;
-    for (const entry of this.entries.values()) if (entry.live) count += 1;
-    return count;
+    return this.entries.size;
   }
 
   clear(): void {
     this.entries.clear();
+    this.revisionValue++;
   }
 
   /** Full live-entry snapshot, used by the editor's undo/redo stack. */
@@ -94,6 +98,7 @@ export class HandleTable<T> {
   /** Restore a snapshot exactly (handles keep their ids and generations). */
   restore(entries: Array<{ id: number; generation: number; kind: string; value: T }>): void {
     this.entries.clear();
+    this.revisionValue++;
     for (const entry of entries) {
       this.entries.set(entry.id, {
         id: entry.id, generation: entry.generation, kind: entry.kind, value: entry.value, live: true,
