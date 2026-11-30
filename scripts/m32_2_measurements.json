@@ -13,6 +13,8 @@
     "baselineRunMediansMs": [97.15, 100.9, 100.6],
     "optimizedRunMediansMs": [12.05, 11.55, 10.25, 19.3],
     "baselineReadBodiesMediansMs": [4.75, 5.45, 5.15],
+    "livePrefixReadBodiesMediansMs": [9.6, 5.1, 4.85, 4.75],
+    "readbackComparison": "8 live bodies / capacity 16: 1408 -> 704 copied bytes per read in FAST and deterministic modes, counted at GPUCommandEncoder.copyBufferToBuffer; 24 live bodies: 2112 bytes per read. Timing change inconclusive.",
     "baselineCheckpointMediansMs": [8.25, 8.2, 7.35],
     "equivalence": "exact sampled body state at frames 5 and 10 in FAST and deterministic mode; M20 25/25 and M25 deterministic/replay pass",
     "memory": "not measured for this fixture; no solver buffer capacity changed",

@@ -1,6 +1,12 @@
 import { createPhysics } from '../../packages/physx-web/dist/index.js';
 const out = document.getElementById('output');
 let session;
+let trackCopies = false, readbackBytes = 0;
+const originalCopy = GPUCommandEncoder.prototype.copyBufferToBuffer;
+GPUCommandEncoder.prototype.copyBufferToBuffer = function(source, sourceOffset, destination, destinationOffset, size) {
+  if (trackCopies) readbackBytes += size ?? (source.size - sourceOffset);
+  return originalCopy.call(this, source, sourceOffset, destination, destinationOffset, size);
+};
 try {
   const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'low-power' });
   if (!adapter || adapter.info?.vendor !== 'intel') throw new Error(`Intel adapter unavailable: ${JSON.stringify(adapter?.info)}`);
@@ -13,7 +19,9 @@ try {
     await session.step();
     const stepMs = performance.now() - t;
     t = performance.now();
+    trackCopies = true;
     const state = await session.getBodies();
+    trackCopies = false;
     const readMs = performance.now() - t;
     if (state.length !== bodies.length || state.some((body) => !Number.isFinite(body.position[1]))) throw new Error('invalid body state');
     t = performance.now();
@@ -29,8 +37,9 @@ try {
   await session.removeBody(first);
   if ((await session.getBodies()).length !== 23) throw new Error('body removal failed');
   const info = adapter.info;
+  if (readbackBytes !== 15 * 24 * 88) throw new Error(`unexpected body readback copy bytes ${readbackBytes}`);
   out.textContent = 'M32_2_WEBGPU_PROFILE_PASS\n' + JSON.stringify({ adapter: { vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description }, bodies: 24, warmup: 5, trials: 10,
-    scope: 'CPU wall time awaiting production SDK operations; includes GPU synchronization', step: stats(step), readBodies: stats(read), checkpoint: stats(snapshot) });
+    scope: 'CPU wall time awaiting production SDK operations; includes GPU synchronization', step: stats(step), readBodies: stats(read), checkpoint: stats(snapshot), bodyReadbackBytesPerCall: readbackBytes / 15 });
 } catch (error) {
   out.textContent = 'M32_2_WEBGPU_PROFILE_FAIL\n' + (error?.stack ?? String(error));
 } finally { await session?.dispose(); }

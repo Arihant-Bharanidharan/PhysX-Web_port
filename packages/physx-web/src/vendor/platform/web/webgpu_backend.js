@@ -10332,7 +10332,7 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       // ---- CPU-visible state for verification (never used by the solver) ---
       async getState() {
         assertAlive();
-        const bodies = await B.readM20BodyState(m20);
+        const bodies = await B.readM20BodyState(m20, liveBodies());
         let particles = [];
         if (m21 && reg.particleParams.some((p) => p.flags & 1)) particles = await B.readM21ParticleState(m21);
         let deformables = [];
@@ -12681,23 +12681,25 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     },
 
     /** Read body state back from the M20 bodies buffer. */
-    async readM20BodyState(resources) {
+    async readM20BodyState(resources, count = resources.bodyCount) {
       if (lost) throw new Error(`WebGPU device lost (${lost.reason}): ${lost.message}`);
-      const readback = device.createBuffer({ size: resources.bodyCount * 88, usage: globalThis.GPUBufferUsage.MAP_READ | globalThis.GPUBufferUsage.COPY_DST });
+      if (!Number.isInteger(count) || count < 0 || count > resources.bodyCount) throw new RangeError("invalid M20 body read count");
+      if (count === 0) return [];
+      const mappedBytes = count * 88;
+      const readback = device.createBuffer({ size: mappedBytes, usage: globalThis.GPUBufferUsage.MAP_READ | globalThis.GPUBufferUsage.COPY_DST });
       try {
         await withErrorScopes(device, async () => {
           const encoder = device.createCommandEncoder({ label: "physx-web-m20-read-body-state" });
-          encoder.copyBufferToBuffer(resources.bodiesBuffer, 0, readback, 0, readback.byteLength);
+          encoder.copyBufferToBuffer(resources.bodiesBuffer, 0, readback, 0, mappedBytes);
           device.queue.submit([encoder.finish()]);
           await device.queue.onSubmittedWorkDone();
         });
         await readback.mapAsync(globalThis.GPUMapMode.READ);
-        const mappedBytes = resources.bodyCount * 88; // 22 words * 4 bytes
         const mapped = readback.getMappedRange(0, mappedBytes);
         const f32 = new Float32Array(mapped);
         const u32 = new Uint32Array(mapped);
         const bodies = [];
-        for (let i = 0; i < resources.bodyCount; i++) {
+        for (let i = 0; i < count; i++) {
           const base = i * 22;
           bodies.push({
             posX: f32[base + 0], posY: f32[base + 1], posZ: f32[base + 2],
