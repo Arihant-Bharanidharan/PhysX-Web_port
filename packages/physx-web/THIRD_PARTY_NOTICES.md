@@ -86,6 +86,36 @@ Attribution notes:
   the exact license texts must be obtained from the upstream trees above before
   any publish.
 
+## OPERATION RESONANCE dependencies (optional, lazily loaded)
+
+M31 introduces two optional dependencies. They are declared in
+`optionalDependencies`, are **not** copied into `dist/` by `build.mjs`, and are
+never imported by `physx-web/index.js` at load time. The production audio and
+acoustics paths execute on native Web Audio only; the Steam Audio package is
+detected lazily and its convolution/hybrid reflection effects are reported as
+`unsupported` upstream rather than emulated.
+
+| Component | Version | License field | License file | Role |
+|---|---|---|---|---|
+| `xstate` | `5.33.4` | `MIT` | `LICENSE` | Real actor-based Idle/Walk/Run/Jump/Land character state machine (`animation.ts`, lazily loaded). |
+| `three-steam-audio` | `0.1.0-beta.3` | `Apache-2.0` | `LICENSE` (+ `THIRDPARTY.md`) | Optional Steam Audio capability probe only. React / `@react-three/fiber` peers are intentionally not installed because only the core Three.js-facing API is used. |
+
+`three-steam-audio` declares the following upstream third-party components in
+its own `THIRDPARTY.md` (listed here by name for legal review; license text is
+**not** reproduced here): Intel Integrated Performance Primitives (IPP, Intel
+Simplified Software License), FFTS, PFFFT, MySOFA, Intel Embree, AMD
+RadeonRays, AMD TrueAudio Next, the CIPIC HRTF Database (The Regents of the
+University of California, 2001), and the Google Spherical Harmonics Library
+(Apache License). Its WASM runtime (`phonon_bindings.wasm`), reflection worker
+and AudioWorklet processors remain inside that package; no binary is vendored
+or redistributed by this package. The CIPIC notice requires its copyright
+notice to accompany any reproduction of those materials; no CIPIC data is
+copied into this repository.
+
+`steam-audio` and `algo-acoustics` were evaluated first and are not available
+as installable npm packages; no success marker is derived from dependency
+presence, and no wave-equation solver is claimed.
+
 ## Scope and exclusions
 
 - The acquisition record's earlier "dependency blocker" classification was

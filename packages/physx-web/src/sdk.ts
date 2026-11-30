@@ -44,6 +44,8 @@ import * as bvh from "./bvh.js";
 import * as navigation from "./navigation.js";
 import * as animation from "./animation.js";
 import * as audio from "./audio.js";
+import * as audioBuses from "./audio-buses.js";
+import * as acoustics from "./acoustics.js";
 import * as assets from "./assets.js";
 import * as editor from "./editor.js";
 import * as project from "./project.js";
@@ -83,6 +85,13 @@ const rawModules = Object.freeze({
   meshoptimizer: (): Promise<AnyRecord> => loadModule<AnyRecord>("meshoptimizer"),
   draco: (): Promise<AnyRecord> => loadModule<AnyRecord>("draco3d"),
   ktxParse: (): Promise<AnyRecord> => loadModule<AnyRecord>("ktx-parse"),
+  /** Optional M31 acoustics probe. Only capability detection is attempted by
+   *  the production path; convolution/hybrid reflection effects are reported
+   *  as unsupported upstream and dependency presence is NEVER a PASS. */
+  steamAudio: (): Promise<AnyRecord> => loadModule<AnyRecord>("three-steam-audio"),
+  /** Optional M31 character state-machine runtime (MIT). Loaded only by the
+   *  advanced animation controller, never by the SIMPLE entry point. */
+  xstate: (): Promise<AnyRecord> => loadModule<AnyRecord>("xstate"),
   recastCore: (): Promise<AnyRecord> => loadModule<AnyRecord>("@recast-navigation/core"),
   recastGenerators: (): Promise<AnyRecord> => loadModule<AnyRecord>("@recast-navigation/generators"),
   /** Web Audio is a browser global, not an installable module. Returning the
@@ -235,6 +244,10 @@ export const PhysX = Object.freeze({
 
   characters: Object.freeze({
     navigation: navigation.createNavigation,
+    /** OPERATION RESONANCE: ADVANCED tier. One shared advanced controller with
+     *  IK / XState state machine / retarget / explicit transform ownership; the
+     *  physics body remains authoritative. No separate character app. */
+    createAdvancedController: animation.createAdvancedAnimationController,
     status: Object.freeze({ classification: "AVAILABLE THROUGH RAW UPSTREAM API" as const }),
   }),
 
@@ -473,16 +486,39 @@ export const PhysX = Object.freeze({
   animation: Object.freeze({
     createController: animation.createAnimationController,
     sampleClipDescriptor: animation.sampleClipDescriptor,
+    /** OPERATION RESONANCE: ADVANCED tier — real CCDIKSolver/XState/SkeletonUtils
+     *  controller with measurable IK error, state machine, retarget and explicit
+     *  transform ownership. No separate animation app. */
+    createAdvancedController: animation.createAdvancedAnimationController,
   }),
 
   audio: Object.freeze({
     createSpatial: audio.createSpatialAudio,
+    /** OPERATION RESONANCE: ADVANCED alias of the same real spatial route
+     *  (HRTF/cone/distance-model/rate/pooling). No AudioContext is forced. */
+    advancedSpatial: audio.createSpatialAudio,
+    /** OPERATION RESONANCE: native Web Audio mixer buses (EQ/compressor/
+     *  dry-wet convolver send), no replacement mixer. */
+    createMixerBus: audioBuses.createMixerBus,
     browserContext: (): Promise<AnyRecord> => rawModules.webAudio(),
+  }),
+
+  /** OPERATION RESONANCE: headless geometry-dependent acoustic propagation with
+   *  real OfflineAudioContext ConvolverNode rendering. Every effect is labeled
+   *  physical/approximate/baked/dynamic/unsupported; no wave-equation claim. */
+  acoustics: Object.freeze({
+    createPropagator: acoustics.createAcousticPropagator,
+    materialPresets: acoustics.ACOUSTIC_MATERIAL_PRESETS,
   }),
 
   assets: Object.freeze({
     createManager: assets.createAssetManager,
+    /** OPERATION RESONANCE: universal async loader/exporter with progress,
+     *  cancel, relative resolution, refcount, lazy load and disposal. */
+    createUniversalManager: assets.createUniversalAssetManager,
     exportGLB: assets.exportGLB,
+    exportAsset: assets.exportAsset,
+    cookColliders: assets.cookAssetColliders,
     decoders: assets.ASSET_DECODER_PATHS,
     meshoptimizer: (): Promise<AnyRecord> => rawModules.meshoptimizer(),
     draco: (): Promise<AnyRecord> => rawModules.draco(),

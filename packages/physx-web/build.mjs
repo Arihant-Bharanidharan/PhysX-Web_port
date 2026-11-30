@@ -103,6 +103,11 @@ const required = [
   "dist/sdk.js", "dist/sdk.d.ts",
   "dist/session.js", "dist/session.d.ts",
   "dist/api-inventory.js", "dist/api-inventory.d.ts",
+  // OPERATION RESONANCE: real Web Audio buses, headless acoustic propagation,
+  // universal asset I/O and advanced character animation. These entries only
+  // qualify the built artifacts; functional gating is separate (api-inventory).
+  "dist/audio-buses.js", "dist/audio-buses.d.ts",
+  "dist/acoustics.js", "dist/acoustics.d.ts",
   "dist/vendor/reconstruction/NOTICE.md",
   "dist/vendor/reconstruction/tzas/rt_hdr_calb_cnrm_small.tza",
   "dist/vendor/reconstruction/tzas/rt_hdr_small.tza",

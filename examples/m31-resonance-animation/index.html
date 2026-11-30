@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PhysX-Web — M31 character animation gate</title>
+  <script type="importmap">
+  {
+    "imports": {
+      "physx-web": "/packages/physx-web/dist/index.js",
+      "physx-web/audio": "/packages/physx-web/dist/audio.js",
+      "physx-web/audio-buses": "/packages/physx-web/dist/audio-buses.js",
+      "physx-web/acoustics": "/packages/physx-web/dist/acoustics.js",
+      "physx-web/assets": "/packages/physx-web/dist/assets.js",
+      "physx-web/animation": "/packages/physx-web/dist/animation.js",
+      "three": "/packages/physx-web/node_modules/three/build/three.module.js",
+      "three/": "/packages/physx-web/node_modules/three/",
+      "three/addons/": "/packages/physx-web/node_modules/three/examples/jsm/",
+      "three/webgpu": "/packages/physx-web/node_modules/three/build/three.webgpu.js",
+      "xstate": "/packages/physx-web/node_modules/xstate/dist/xstate.esm.js",
+      "three-steam-audio": "/packages/physx-web/node_modules/three-steam-audio/dist/index.js",
+      "three-steam-audio/": "/packages/physx-web/node_modules/three-steam-audio/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <h1>PhysX-Web — M31 character animation gate</h1>
+  <p>Real <code>AnimationMixer</code> playback on a tiny bone rig, XState character transitions, deterministic clip baking and frame capture. Animation is advisory and never writes a physics-owned transform. Optional bounded 64x64 WebGPU readback is labelled <code>unsupported</code> when unavailable.</p>
+  <pre id="fatal"></pre>
+  <pre id="output">running</pre>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

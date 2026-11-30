@@ -81,3 +81,53 @@ export type {
 export {
   RESOLVED_GRAPHICS_FEATURES, UNSUPPORTED_FEATURES,
 } from "./graphics-presets.js";
+
+// OPERATION RESONANCE (M31): native Web Audio, headless acoustics, universal
+// asset I/O and advanced character animation. Named exports mirror the PhysX
+// facade; namespace routes (`PhysX.audio`, `PhysX.acoustics`, `PhysX.assets`,
+// `PhysX.animation`, `PhysX.characters`, `PhysX.raw`) remain the single source
+// of truth. No dependency presence promotes a gate marker.
+export {
+  createSpatialAudio, AudioCapabilityError, AudioStateError,
+} from "./audio.js";
+export type {
+  AudioVec3, SpatialDistanceModel, SpatialSourceCone, SpatialSourceOrientation,
+  SpatialSourceDesc, SpatialAudioOptions, SpatialAudioStatus, AudioSourceHandle,
+} from "./audio.js";
+
+export {
+  createMixerBus, MixerBusCapabilityError, MixerBusStateError,
+} from "./audio-buses.js";
+export type {
+  BusEQ, BusCompression, BusDryWet, BusOptions, MixerBusStatus, MixerBus,
+} from "./audio-buses.js";
+
+export {
+  createAcousticPropagator, ACOUSTIC_MATERIAL_PRESETS,
+} from "./acoustics.js";
+
+export {
+  createUniversalAssetManager, exportAsset, cookAssetColliders,
+  ASSET_MODULE_SPECIFIERS, ASSET_DECODER_PATHS,
+  AssetLoadCancelledError,
+  // Both `assets.ts` and `animation.ts` export these names; alias the asset
+  // side so direct named imports stay unambiguous.
+  OptionalModuleUnavailableError as AssetModuleUnavailableError,
+  ModuleLoader as AssetModuleLoader,
+} from "./assets.js";
+export type {
+  AssetFormat, ExportFormat, UniversalLoadOptions, UniversalAssetStatus,
+  UniversalAssetManager,
+} from "./assets.js";
+
+export {
+  createAdvancedAnimationController,
+  UnknownClipError, IKConfigurationError,
+  // Aliased counterparts of the shared names exported above from `assets.ts`.
+  OptionalModuleUnavailableError as AnimationModuleUnavailableError,
+  ModuleLoader as AnimationModuleLoader,
+} from "./animation.js";
+export type {
+  TransformOwner, CharacterState, IKChainDesc, IKResult, RetargetResult,
+  IKHandle, CharacterStateMachine, AdvancedAnimationController,
+} from "./animation.js";

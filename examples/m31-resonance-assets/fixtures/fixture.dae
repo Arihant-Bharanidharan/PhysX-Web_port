@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset><contributor><authoring_tool>M31 resonance fixtures</authoring_tool></contributor><unit name="meter" meter="1"/><up_axis>Y_UP</up_axis></asset>
+  <library_geometries>
+    <geometry id="FixtureCube-geometry" name="FixtureCube">
+      <mesh>
+        <source id="FixtureCube-positions">
+          <float_array id="FixtureCube-positions-array" count="24">-1 -1 -1 1 -1 -1 1 1 -1 -1 1 -1 -1 -1 1 1 -1 1 1 1 1 -1 1 1</float_array>
+          <technique_common><accessor source="#FixtureCube-positions-array" count="8" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common>
+        </source>
+        <vertices id="FixtureCube-vertices"><input semantic="POSITION" source="#FixtureCube-positions"/></vertices>
+        <triangles count="12"><input semantic="VERTEX" source="#FixtureCube-vertices" offset="0"/><p>0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 3 7 6 3 6 2 0 4 7 0 7 3 1 2 6 1 6 5</p></triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_visual_scenes><visual_scene id="FixtureScene"><node id="FixtureCube-node"><instance_geometry url="#FixtureCube-geometry"/></node></visual_scene></library_visual_scenes>
+  <scene><instance_visual_scene url="#FixtureScene"/></scene>
+</COLLADA>

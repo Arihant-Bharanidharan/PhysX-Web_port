@@ -9,6 +9,33 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+/** OPERATION RESONANCE: opt-in BelowNormal priority for GPU-heavy gates.
+ *
+ * Set `PHYSX_GATE_BELOW_NORMAL=1` in the environment that launches a gate
+ * driver. Every child spawned through `GateSession.spawn` (the local HTTP
+ * server and the headless browser, including its renderer/GPU children on
+ * Windows which inherit the priority class) is then demoted so verification
+ * never competes with foreground work. The default is unchanged for all
+ * pre-existing gates. Failures are deliberately ignored: priority is a
+ * courtesy, never a gate precondition.
+ */
+const BELOW_NORMAL = process.env.PHYSX_GATE_BELOW_NORMAL === "1";
+
+function lowerPriority(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === "win32") {
+    const script = "$p = Get-Process -Id " + pid +
+      " -ErrorAction SilentlyContinue; if ($p) { try { $p.PriorityClass = 'BelowNormal' } catch {} }";
+    const helper = spawn("powershell",
+      ["-NoProfile", "-NonInteractive", "-Command", script],
+      { stdio: "ignore", windowsHide: true });
+    helper.on("error", () => { /* priority is best-effort */ });
+  } else {
+    const helper = spawn("renice", ["-n", "10", "-p", String(pid)], { stdio: "ignore" });
+    helper.on("error", () => { /* priority is best-effort */ });
+  }
+}
+
 export const CHROME_CANDIDATES = [
   process.env.CHROME_PATH,
   "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
@@ -48,6 +75,11 @@ export class GateSession {
     const child = spawn(command, args, options);
     this.children.add(child);
     child.once("exit", () => this.children.delete(child));
+    if (BELOW_NORMAL) {
+      // The pid exists synchronously after spawn; demotion is fire-and-forget
+      // so a fast-exiting helper never stalls the gate.
+      setImmediate(() => { try { lowerPriority(child.pid); } catch { /* gone */ } });
+    }
     return child;
   }
   async port() {
