@@ -4,7 +4,7 @@
 
 import { loadModule } from './loader.js';
 
-export type LosslessEncoding = "identity" | "gzip" | "zstd";
+export type LosslessEncoding = "identity" | "gzip" | "zstd" | "meshopt";
 const MAX_CHUNK_BYTES = 256 * 1024 * 1024;
 
 export interface DeliveryAsset {
@@ -15,6 +15,8 @@ export interface DeliveryAsset {
   byteLength: number;
   /** Optional compressed size enables byte-range recovery after an interruption. */
   encodedByteLength?: number;
+  /** Vertex record size for lossless Meshoptimizer vertex streams. */
+  meshoptStride?: number;
   encoding: LosslessEncoding;
   dependencies?: readonly string[];
 }
@@ -36,6 +38,8 @@ export interface DeliveryManifest {
 export interface DeliveryOptions {
   fetcher?: (url: string, init: RequestInit) => Promise<Response>;
   maxConcurrent?: number;
+  /** Maximum queued downloads; callers receive a capacity error when full. */
+  maxPending?: number;
   cacheBudgetBytes?: number;
   /** Conservative reservation for simultaneous download/decode/copy buffers. */
   transientBudgetBytes?: number;
@@ -44,6 +48,7 @@ export interface DeliveryOptions {
   persistentCache?: import('./asset-cache.js').AssetCache;
   /** Auto uses a module Worker when supported; main is an explicit fallback. */
   zstdMode?: 'auto' | 'worker' | 'main';
+  meshoptMode?: 'auto' | 'worker' | 'main';
   /** Maximum retries after a network interruption; byte-range resume requires encodedByteLength. */
   downloadRetries?: number;
 }
@@ -57,6 +62,7 @@ export interface DeliveryTelemetry {
   integrityFailures: number;
   activeRequests: number;
   queuedRequests: number;
+  outstandingLoads: number;
   reservedTransientBytes: number;
   transientBudgetBytes: number;
   persistentHits: number;
@@ -64,6 +70,13 @@ export interface DeliveryTelemetry {
   workerDecodes: number;
   mainThreadDecodes: number;
   resumedDownloads: number;
+  /** Sums of per-request elapsed times; concurrent operations can overlap. */
+  networkMs: number;
+  decompressionMs: number;
+  /** Canonical bytes emitted by successful compressed decode operations. */
+  decompressedBytes: number;
+  hashMs: number;
+  persistentCacheMs: number;
 }
 
 export interface VerifiedRegion {
@@ -71,8 +84,15 @@ export interface VerifiedRegion {
   required: ReadonlyMap<string, Uint8Array>;
 }
 
+export interface DeliverySchedule {
+  /** Larger values run first when deadlines are equal. */
+  priority?: number;
+  /** Absolute performance.now() deadline; omitted means no deadline. */
+  deadlineMs?: number;
+}
+
 export interface ProgressiveDelivery {
-  load(id: string, signal?: AbortSignal): Promise<Uint8Array>;
+  load(id: string, signal?: AbortSignal, schedule?: DeliverySchedule): Promise<Uint8Array>;
   /** Assemble ordered, independently verified chunks and verify the whole asset. */
   loadChunks(ids: readonly string[], sha256: string, byteLength: number, signal?: AbortSignal): Promise<Uint8Array>;
   /** Fetches only required assets, including their dependencies. */
@@ -90,6 +110,8 @@ export interface ProgressiveDelivery {
 
 interface Pending {
   asset: DeliveryAsset;
+  priority: number;
+  deadlineMs: number;
   controller: AbortController;
   resolve: (bytes: Uint8Array) => void;
   reject: (error: unknown) => void;
@@ -113,8 +135,10 @@ function assertManifest(manifest: DeliveryManifest): { assets: Map<string, Deliv
       || !Number.isSafeInteger(asset.byteLength) || asset.byteLength < 0 || asset.byteLength > MAX_CHUNK_BYTES
       || (asset.encodedByteLength !== undefined && (!Number.isSafeInteger(asset.encodedByteLength)
         || asset.encodedByteLength < 0 || asset.encodedByteLength > asset.byteLength * 2 + 65536))
-      || (asset.encoding !== "identity" && asset.encoding !== "gzip" && asset.encoding !== "zstd")
+      || (asset.encoding !== "identity" && asset.encoding !== "gzip" && asset.encoding !== "zstd" && asset.encoding !== "meshopt")
       || (asset.encoding === "zstd" && asset.byteLength === 0)
+      || (asset.encoding === "meshopt" && (!Number.isInteger(asset.meshoptStride) || asset.meshoptStride! < 4 ||
+        asset.meshoptStride! > 256 || asset.meshoptStride! % 4 !== 0 || asset.byteLength % asset.meshoptStride! !== 0 || asset.byteLength===0))
       || (asset.dependencies !== undefined && !Array.isArray(asset.dependencies))) {
       throw new TypeError(`invalid or duplicate delivery asset: ${String(asset?.id)}`);
     }
@@ -161,7 +185,8 @@ async function digestBytes(bytes: Uint8Array): Promise<string> {
 }
 
 async function canonicalBytes(response: Response, asset: DeliveryAsset, onPayload: (bytes: number) => void,
-  signal: AbortSignal, mode: 'auto' | 'worker' | 'main', onDecode: (worker: boolean) => void): Promise<Uint8Array> {
+  signal: AbortSignal, zstdMode: 'auto' | 'worker' | 'main', meshoptMode: 'auto' | 'worker' | 'main', onDecode: (worker: boolean) => void,
+  onTiming: (kind: 'decode' | 'hash', ms: number) => void): Promise<Uint8Array> {
   if (!response.ok) throw new Error(`asset ${asset.id} HTTP ${response.status}`);
   // A .gz payload is an asset encoding, not an HTTP Content-Encoding response.
   if (asset.encoding !== "identity" && response.headers.get("content-encoding")) {
@@ -196,18 +221,20 @@ async function canonicalBytes(response: Response, asset: DeliveryAsset, onPayloa
   onPayload(payload.byteLength);
   if (payload.byteLength > asset.byteLength * 2 + 65536) throw new Error(`asset ${asset.id} exceeds declared transfer budget`);
   let bytes = payload;
+  const decodeStart = performance.now();
   if (asset.encoding === "gzip") {
     if (typeof DecompressionStream === "undefined") throw new Error("gzip DecompressionStream unavailable");
     const stream = new Blob([payload]).stream().pipeThrough(new DecompressionStream("gzip"));
     bytes = await readBounded(stream, asset.byteLength);
-  } else if (asset.encoding === "zstd") {
+  } else if (asset.encoding === "zstd" || asset.encoding === "meshopt") {
     // Use the decoder already shipped by the pinned optional Three.js package.
     // The output capacity is the manifest's bounded canonical byte length;
     // exact length and SHA-256 are checked below before anything is cached.
-    const specifier = 'three/examples/jsm/libs/zstddec.module.js';
+    const specifier = asset.encoding === 'meshopt' ? 'meshoptimizer/decoder' : 'three/examples/jsm/libs/zstddec.module.js';
+    const mode=asset.encoding==='meshopt'?meshoptMode:zstdMode;
     const resolver = (import.meta as ImportMeta & { resolve?: (specifier: string) => string }).resolve;
     const canWorker = typeof Worker !== 'undefined' && typeof resolver === 'function';
-    if (mode === 'worker' && !canWorker) throw new Error('Zstandard worker decoding is unavailable');
+    if (mode === 'worker' && !canWorker) throw new Error(`${asset.encoding} worker decoding is unavailable`);
     if (mode !== 'main' && canWorker) {
       const decoderUrl = resolver!(specifier);
       const worker = new Worker(new URL('./zstd-worker.js', import.meta.url), { type: 'module' });
@@ -223,22 +250,33 @@ async function canonicalBytes(response: Response, asset: DeliveryAsset, onPayloa
           worker.onerror = (event) => { signal.removeEventListener('abort', onAbort); reject(new Error(event.message)); };
           if (signal.aborted) { signal.removeEventListener('abort', onAbort); reject(signal.reason); return; }
           const transferable = payload.slice().buffer as ArrayBuffer;
-          worker.postMessage({ decoderUrl, payload: transferable, size: asset.byteLength }, [transferable]);
+          worker.postMessage({ decoderUrl, payload: transferable, size: asset.byteLength,
+            kind:asset.encoding, stride:asset.meshoptStride }, [transferable]);
         });
         onDecode(true);
       } finally { worker.terminate(); }
     } else {
-      const module = await loadModule<{ ZSTDDecoder: new () => {
-        init(): Promise<unknown>; decode(input: Uint8Array, size: number): Uint8Array;
-      } }>(specifier);
-      const decoder = new module.ZSTDDecoder();
-      await decoder.init();
-      bytes = decoder.decode(payload, asset.byteLength);
+      if(asset.encoding==='meshopt') {
+        const module=await loadModule<{MeshoptDecoder:{ready:Promise<void>;decodeVertexBuffer(target:Uint8Array,count:number,stride:number,source:Uint8Array):void}}>(specifier);
+        await module.MeshoptDecoder.ready;
+        bytes=new Uint8Array(asset.byteLength);
+        module.MeshoptDecoder.decodeVertexBuffer(bytes,asset.byteLength/asset.meshoptStride!,asset.meshoptStride!,payload);
+      } else {
+        const module = await loadModule<{ ZSTDDecoder: new () => {
+          init(): Promise<unknown>; decode(input: Uint8Array, size: number): Uint8Array;
+        } }>(specifier);
+        const decoder = new module.ZSTDDecoder();
+        await decoder.init();
+        bytes = decoder.decode(payload, asset.byteLength);
+      }
       onDecode(false);
     }
   }
+  if (asset.encoding !== 'identity') onTiming('decode', performance.now() - decodeStart);
   if (bytes.byteLength !== asset.byteLength) throw new Error(`asset ${asset.id} decoded length mismatch`);
+  const hashStart = performance.now();
   const hash = await digestBytes(bytes);
+  onTiming('hash', performance.now() - hashStart);
   if (hash !== asset.sha256) throw new Error(`asset ${asset.id} SHA-256 mismatch`);
   return bytes;
 }
@@ -250,16 +288,19 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   const { assets, regions } = assertManifest(manifest);
   const fetcher = options.fetcher ?? ((url: string, init: RequestInit) => fetch(url, init));
   const maxConcurrent = options.maxConcurrent ?? 2;
+  const maxPending = options.maxPending ?? 1024;
   const cacheBudgetBytes = options.cacheBudgetBytes ?? 64 * 1024 * 1024;
   const transientBudgetBytes = options.transientBudgetBytes ?? 128 * 1024 * 1024;
   const maxAssetBytes = options.maxAssetBytes ?? 16 * 1024 * 1024;
   const zstdMode = options.zstdMode ?? 'auto';
+  const meshoptMode = options.meshoptMode ?? 'auto';
   const downloadRetries = options.downloadRetries ?? 2;
   if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 4
+    || !Number.isSafeInteger(maxPending) || maxPending < 1 || maxPending > 4096
     || !Number.isSafeInteger(cacheBudgetBytes) || cacheBudgetBytes < 0
     || !Number.isSafeInteger(transientBudgetBytes) || transientBudgetBytes < 65536 || transientBudgetBytes > 1536 * 1024 * 1024
     || !Number.isSafeInteger(maxAssetBytes) || maxAssetBytes < 1 || maxAssetBytes > MAX_CHUNK_BYTES
-    || !['auto', 'worker', 'main'].includes(zstdMode)
+    || !['auto', 'worker', 'main'].includes(zstdMode) || !['auto', 'worker', 'main'].includes(meshoptMode)
     || !Number.isSafeInteger(downloadRetries) || downloadRetries < 0 || downloadRetries > 8) {
     throw new RangeError("invalid delivery concurrency or memory budget");
   }
@@ -286,6 +327,13 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   let persistentFailures = 0;
   let workerDecodes = 0, mainThreadDecodes = 0;
   let resumedDownloads = 0;
+  let outstandingLoads = 0;
+  let networkMs=0, decompressionMs=0, decompressedBytes=0, hashMs=0, persistentCacheMs=0;
+  const timedDigest = async (bytes: Uint8Array): Promise<string> => {
+    const started=performance.now();
+    try { return await digestBytes(bytes); }
+    finally { hashMs+=performance.now()-started; }
+  };
 
   const download = async (asset: DeliveryAsset, signal: AbortSignal): Promise<Response> => {
     const maximum = asset.encodedByteLength ?? asset.byteLength * 2 + 65536;
@@ -365,8 +413,15 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   };
   const pump = (): void => {
     while (active < maxConcurrent && pending.length) {
-      const index = pending.findIndex((task) =>
-        task.controller.signal.aborted || reservedTransientBytes + reservation(task.asset) <= transientBudgetBytes);
+      let index=-1;
+      for(let i=0;i<pending.length;i++) {
+        const task=pending[i];
+        if(!task.controller.signal.aborted && reservedTransientBytes+reservation(task.asset)>transientBudgetBytes) continue;
+        if(index<0 || task.controller.signal.aborted ||
+          task.deadlineMs<pending[index].deadlineMs ||
+          (task.deadlineMs===pending[index].deadlineMs && task.priority>pending[index].priority)) index=i;
+        if(task.controller.signal.aborted) break;
+      }
       if (index < 0) break;
       const task = pending.splice(index, 1)[0];
       if (task.controller.signal.aborted) {
@@ -377,12 +432,16 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
       reservedTransientBytes += reservation(task.asset);
       void (async () => {
         try {
-          const response = await download(task.asset, task.controller.signal);
+          const networkStart=performance.now();
+          let response: Response;
+          try { response = await download(task.asset, task.controller.signal); }
+          finally { networkMs+=performance.now()-networkStart; }
           let bytes: Uint8Array;
           try {
             bytes = await canonicalBytes(response, task.asset,
-              () => {}, task.controller.signal, zstdMode,
-              (worker) => { if (worker) workerDecodes++; else mainThreadDecodes++; });
+              () => {}, task.controller.signal, zstdMode, meshoptMode,
+              (worker) => { if (worker) workerDecodes++; else mainThreadDecodes++; },
+              (kind, ms) => { if(kind==='decode') {decompressionMs+=ms; decompressedBytes+=task.asset.byteLength;} else hashMs+=ms; });
           } catch (error) {
             integrityFailures++;
             throw error;
@@ -391,8 +450,10 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
           decodedBytes += bytes.byteLength;
           putCached(task.asset.sha256, bytes);
           if (options.persistentCache) {
+            const cacheStart=performance.now();
             try { await options.persistentCache.put(task.asset.sha256, bytes); }
             catch { persistentFailures++; }
+            finally { persistentCacheMs+=performance.now()-cacheStart; }
           }
           if (task.controller.signal.aborted) throw task.controller.signal.reason;
           task.resolve(bytes.slice());
@@ -423,19 +484,28 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
       if (entry.waiters === 0) entry.controller.abort();
     }
   };
-  const load = async (id: string, signal?: AbortSignal): Promise<Uint8Array> => {
+  const load = async (id: string, signal?: AbortSignal, schedule: DeliverySchedule = {}): Promise<Uint8Array> => {
+    // Bound cache lookups and shared waiters as well as the network queue.
+    // Callers can retry after an existing request settles.
+    if(outstandingLoads>=maxPending+maxConcurrent) throw new RangeError('delivery queue capacity exceeded');
+    outstandingLoads++;
+    try {
+    const priority=schedule.priority??0, deadlineMs=schedule.deadlineMs??Infinity;
+    if(!Number.isFinite(priority) || (deadlineMs!==Infinity && !Number.isFinite(deadlineMs)))
+      throw new RangeError('invalid delivery schedule');
     const asset = assets.get(id);
     if (!asset) throw new TypeError(`unknown delivery asset: ${id}`);
     if (signal?.aborted) throw signal.reason;
-    for (const dep of asset.dependencies ?? []) await load(dep, signal);
+    for (const dep of asset.dependencies ?? []) await load(dep, signal, schedule);
     if (signal?.aborted) throw signal.reason;
     const cached = getCached(asset.sha256);
     if (cached) return cached;
     if (options.persistentCache) {
+      const cacheStart=performance.now();
       try {
         const stored = await options.persistentCache.get(asset.sha256);
         if (signal?.aborted) throw signal.reason;
-        if (stored && stored.byteLength === asset.byteLength && await digestBytes(stored) === asset.sha256) {
+        if (stored && stored.byteLength === asset.byteLength && await timedDigest(stored) === asset.sha256) {
           persistentHits++;
           putCached(asset.sha256, stored);
           return stored.slice();
@@ -447,13 +517,18 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
       } catch (error) {
         if (signal?.aborted) throw error;
         persistentFailures++;
-      }
+      } finally { persistentCacheMs+=performance.now()-cacheStart; }
     }
     if (signal?.aborted) throw signal.reason;
     const racedCache = getCached(asset.sha256);
     if (racedCache) return racedCache;
     const existing = inFlight.get(asset.sha256);
-    if (existing) return awaitShared(existing, signal);
+    if (existing) {
+      const queued=pending.find(task=>task.controller===existing.controller);
+      if(queued) { queued.priority=Math.max(queued.priority,priority); queued.deadlineMs=Math.min(queued.deadlineMs,deadlineMs); }
+      return await awaitShared(existing, signal);
+    }
+    if(pending.length>=maxPending) throw new RangeError('delivery queue capacity exceeded');
     const controller = new AbortController();
     const promise = new Promise<Uint8Array>((resolve, reject) => {
       controller.signal.addEventListener("abort", () => {
@@ -462,13 +537,14 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
         reject(controller.signal.reason);
         pump();
       }, { once: true });
-      pending.push({ asset, controller, resolve, reject });
+      pending.push({ asset, controller, resolve, reject, priority, deadlineMs });
       pump();
     });
     const entry: InFlight = { promise, controller, waiters: 0 };
     inFlight.set(asset.sha256, entry);
     void promise.then(() => inFlight.delete(asset.sha256), () => inFlight.delete(asset.sha256));
-    return awaitShared(entry, signal);
+    return await awaitShared(entry, signal);
+    } finally { outstandingLoads--; }
   };
   const regionFor = (id: string): DeliveryRegion => {
     const region = regions.get(id);
@@ -477,7 +553,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   };
   const stageRegion = async (id: string, signal?: AbortSignal): Promise<VerifiedRegion> => {
     const region = regionFor(id);
-    const values = await Promise.all(region.required.map((asset) => load(asset, signal)));
+    const values = await Promise.all(region.required.map((asset) => load(asset, signal, {priority:1})));
     return { id, required: new Map(region.required.map((asset, index) => [asset, values[index]])) };
   };
   return {
@@ -498,7 +574,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
           output.set(chunk, offset);
           offset += chunk.byteLength;
         }
-        if (offset !== byteLength || await digestBytes(output) !== sha256) throw new Error('assembled asset integrity mismatch');
+        if (offset !== byteLength || await timedDigest(output) !== sha256) throw new Error('assembled asset integrity mismatch');
         return output;
       } finally {
         reservedTransientBytes -= byteLength;
@@ -516,7 +592,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     },
     prefetchRegion: async (id, signal) => {
       const region = regionFor(id);
-      await Promise.all((region.optional ?? []).map((asset) => load(asset, signal)));
+      await Promise.all((region.optional ?? []).map((asset) => load(asset, signal, {priority:-1})));
     },
     cancel: (id) => {
       if (id === undefined) for (const entry of inFlight.values()) entry.controller.abort();
@@ -524,7 +600,8 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     },
     clearCache: () => { cache.clear(); cacheBytes = 0; },
     getTelemetry: () => ({ transferredBytes, decodedBytes, cacheBytes, cacheHits, requests,
-      integrityFailures, activeRequests: active, queuedRequests: pending.length,
-      reservedTransientBytes, transientBudgetBytes, persistentHits, persistentFailures, workerDecodes, mainThreadDecodes, resumedDownloads }),
+      integrityFailures, activeRequests: active, queuedRequests: pending.length, outstandingLoads,
+      reservedTransientBytes, transientBudgetBytes, persistentHits, persistentFailures, workerDecodes, mainThreadDecodes, resumedDownloads,
+      networkMs, decompressionMs, decompressedBytes, hashMs, persistentCacheMs }),
   };
 }

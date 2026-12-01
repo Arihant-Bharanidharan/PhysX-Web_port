@@ -9,7 +9,6 @@ import { m28CreateKernelEngine, M28_PHASES } from "./m28_kernel_engine.js";
 import { m29CreateStreamingWorld, M29_FORMAT_INFO } from "./m29_streaming_world.js";
 // M30 Navier–Stokes GPU fluid engine. Fluid kernels run in their own pipelines;
 // the backend only owns construction, lifecycle and the simulation hook.
-import { m30CreateFluidWorld, M30_FORMAT_INFO } from "./m30_fluid_engine.js";
 import { m30CreateSparseWorld, M30S_INFO } from "./m30_sparse_fluid.js";
 
 const LIMIT_NAMES = [
@@ -8499,7 +8498,8 @@ const M25_VERTEX_U32_WORDS = new Set([7]);
 const M25_U32_TO_F32 = (u) => { const b = new ArrayBuffer(4); new Uint32Array(b)[0] = u >>> 0; return new Float32Array(b)[0]; };
 const M25_F32_TO_U32 = (f) => { const b = new ArrayBuffer(4); new Float32Array(b)[0] = Math.fround(f); return new Uint32Array(b)[0] >>> 0; };
 
-export async function requestWebGPUBackend({ powerPreference = "high-performance", forceFallbackAdapter = false, requiredLimits: requestedLimits = {} } = {}) {
+export async function requestWebGPUBackend({ powerPreference = "high-performance", forceFallbackAdapter = false, requiredLimits: requestedLimits = {}, deferFluid = false } = {}) {
+  let fluidModule = deferFluid ? null : await import("./m30_fluid_engine.js");
   if (!globalThis.isSecureContext) {
     return { backend: "webgpu", available: false, physicsFeatures: [], supportsWebgpuBroadphase: false, computeFeatures: [], limits: {}, unavailableReason: "WebGPU requires a secure context (HTTPS or localhost)." };
   }
@@ -10779,9 +10779,10 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       /** M30: create a GPU fluid domain owned by this scene. */
       createFluidDomain(options = {}) {
         assertAlive();
+        if (!fluidModule) throw new Error("M30 fluid loading was deferred; await backend.loadFluid() before creating a fluid domain");
         // Strict scenes require the deterministic fluid schedule (fixed PCG
         // iterations, no early exit) — never a silent FAST fallback.
-        const domain = m30CreateFluidWorld(device, scene,
+        const domain = fluidModule.m30CreateFluidWorld(device, scene,
           { deterministic: profile.mode === "deterministic", ...options });
         fluidDomains.push(domain);
         try { activeM26Recorder?.recordFluidEvent?.({ type: "m30:fluid", action: "create", frame, id: options.id ?? "domain" }); } catch { /* best effort */ }
@@ -10835,7 +10836,8 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     supportsStreamingWorlds: true,
     supportsNavierStokesFluids: true,
     m26Format: M26_FORMAT,
-    m30Format: M30_FORMAT_INFO,
+    get m30Format() { return fluidModule?.M30_FORMAT_INFO ?? null; },
+    async loadFluid() { fluidModule ??= await import("./m30_fluid_engine.js"); return fluidModule.M30_FORMAT_INFO; },
     m30SparseFormat: M30S_INFO,
     supportsSparseFluidTiles: true,
     m29Format: M29_FORMAT_INFO,

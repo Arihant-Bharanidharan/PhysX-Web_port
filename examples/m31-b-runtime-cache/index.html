@@ -1,0 +1,12 @@
+<!doctype html><meta charset="utf-8"><title>Runtime cache restart check</title><pre id="output">initializing</pre>
+<script type="module">
+const fixture=new URLSearchParams(location.search).get('fixture');
+try {
+  if(!/^m32-3-play-[A-Za-z0-9]+$/.test(fixture||'')) throw Error('invalid fixture');
+  const sdk=await import(`/build/${fixture}/node_modules/physx-web/dist/index.js`);
+  if(typeof sdk.PhysX.assets.createProgressiveDelivery!=='function') throw Error('packaged SDK missing');
+  const resources=performance.getEntriesByType('resource').filter(x=>x.name.includes('/node_modules/'));
+  document.querySelector('#output').textContent='RUNTIME_CACHE_RESTART_PASS '+JSON.stringify({
+    requests:resources.length,transferBytes:resources.reduce((n,x)=>n+x.transferSize,0),hits:resources.filter(x=>x.transferSize===0).length});
+} catch(error) { document.querySelector('#output').textContent='RUNTIME_CACHE_RESTART_FAIL '+error.message; }
+</script>

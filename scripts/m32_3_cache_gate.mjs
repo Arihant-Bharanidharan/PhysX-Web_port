@@ -1,6 +1,8 @@
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { MeshoptEncoder } from '../packages/physx-web/node_modules/meshoptimizer/meshopt_encoder.js';
 import { runBrowserGate } from './m31_browser_gate.mjs';
 const gen=spawnSync(process.execPath,['scripts/m32_generate_delivery_fixture.mjs'],{stdio:'inherit'});
 if (gen.status !== 0) throw new Error('fixture generation failed');
@@ -12,6 +14,14 @@ writeFileSync(join(dir,'source.bin'),source);
 const update=Buffer.from(source); update[16384+123] ^= 255;
 writeFileSync(join(dir,'updated.bin'),update);
 const fixture=basename(dir);
+await MeshoptEncoder.ready;
+const mesh=Uint8Array.from({length:16*1024},(_,i)=>(i*31+(i>>>4))&255);
+const meshEncoded=MeshoptEncoder.encodeVertexBuffer(mesh,1024,16);
+const meshHash=createHash('sha256').update(mesh).digest('hex');
+writeFileSync(join(dir,'mesh.bin'),mesh); writeFileSync(join(dir,'mesh.meshopt'),meshEncoded);
+writeFileSync(join(dir,'mesh-manifest.json'),JSON.stringify({version:1,regions:[],assets:[{id:'mesh',
+  url:`/build/${fixture}/mesh.meshopt`,sha256:meshHash,byteLength:mesh.length,encodedByteLength:meshEncoded.length,
+  encoding:'meshopt',meshoptStride:16}]}));
 let python='python3', script=resolve('scripts/m32_3_zstd_pack.py'), linuxDir=dir, prefix=[];
 if (process.platform==='win32') {
   const asLinux=(path) => {

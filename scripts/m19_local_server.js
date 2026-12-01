@@ -11,6 +11,7 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const { brotliCompressSync, constants: zlibConstants } = require("zlib");
 
 const root = path.resolve(process.argv[2] || ".");
 const portArg = process.argv[3];
@@ -25,6 +26,7 @@ if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 655
 
 function createServer() {
   const interrupted = new Set();
+  const compressedRuntime = new Map();
   return http.createServer((request, response) => {
     if (process.env.PHYSX_M32_ISOLATE === '1') {
       response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
@@ -55,7 +57,39 @@ function createServer() {
         setTimeout(() => response.destroy(), 50); return;
       }
     }
-    response.writeHead(200, { "Content-Type": mime[path.extname(filename)] || "application/octet-stream", "Cache-Control": "no-store" });
+    const rate = Number(process.env.PHYSX_M31_B_BYTES_PER_SECOND || 0);
+    if (rate > 0 && requestPath.includes('/assets/') && (requestPath.endsWith('.gz') || requestPath.endsWith('.meshopt'))) {
+      // Test-only shaping: two parallel asset streams each receive half of the
+      // specified aggregate rate, with a fixed initial latency.
+      const data=fs.readFileSync(filename), chunkSize=32768;
+      response.writeHead(200,{"Content-Type":"application/octet-stream","Content-Length":data.length,"Cache-Control":"no-store"});
+      let offset=0;
+      const send=()=>{
+        if(response.destroyed) return;
+        const end=Math.min(data.length,offset+chunkSize);
+        response.write(data.subarray(offset,end)); offset=end;
+        if(offset===data.length) { response.end(); return; }
+        setTimeout(send,Math.max(1,Math.ceil(chunkSize*2000/rate)));
+      };
+      setTimeout(send,Number(process.env.PHYSX_M31_B_LATENCY_MS || 0)); return;
+    }
+    // The generated fixture directory is unique to this immutable package.
+    // Opt-in cache headers model a versioned production runtime deployment.
+    const runtimeCache=process.env.PHYSX_M31_B_RUNTIME_CACHE==='1' &&
+      /^\/build\/m32-3-play-[A-Za-z0-9]+\/node_modules\//.test(requestPath) && /\.(?:js|mjs|wasm)$/.test(filename);
+    const cacheControl=runtimeCache?'public, max-age=31536000, immutable':'no-store';
+    if (process.env.PHYSX_M31_B_RUNTIME_BR === '1' && /\.(?:js|mjs)$/.test(filename) &&
+        /(?:^|,)\s*br\s*(?:,|;|$)/i.test(request.headers['accept-encoding'] || '')) {
+      let payload=compressedRuntime.get(filename);
+      if(!payload) {
+        payload=brotliCompressSync(fs.readFileSync(filename),{params:{[zlibConstants.BROTLI_PARAM_QUALITY]:4}});
+        compressedRuntime.set(filename,payload);
+      }
+      response.writeHead(200,{"Content-Type":"text/javascript","Content-Encoding":"br",
+        "Content-Length":payload.length,"Vary":"Accept-Encoding","Cache-Control":cacheControl});
+      response.end(payload); return;
+    }
+    response.writeHead(200, { "Content-Type": mime[path.extname(filename)] || "application/octet-stream", "Cache-Control": cacheControl });
     fs.createReadStream(filename).pipe(response);
   });
 }

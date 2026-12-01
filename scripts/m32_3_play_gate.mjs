@@ -5,17 +5,28 @@ import { runBrowserGate } from './m31_browser_gate.mjs';
 
 const fixture=mkdtempSync(resolve('build/m32-3-play-'));
 const name=basename(fixture);
+const tier=process.argv.includes('--large')?'large':process.argv.includes('--medium')?'medium':'small';
+if(process.argv.includes('--shaped')) {
+  process.env.PHYSX_M31_B_BYTES_PER_SECOND='2000000';
+  process.env.PHYSX_M31_B_LATENCY_MS='40';
+}
+if(process.argv.includes('--runtime-br')) process.env.PHYSX_M31_B_RUNTIME_BR='1';
+if(process.argv.includes('--runtime-cache')) process.env.PHYSX_M31_B_RUNTIME_CACHE='1';
 function run(command,args,options={}) {
   const result=spawnSync(command,args,{stdio:'inherit',shell:process.platform==='win32' && command==='npm',...options});
   if(result.status!==0) throw Error(`${command} failed (${result.status})`);
 }
 run('npm',['run','build'],{cwd:'packages/physx-web'});
-run(process.execPath,['scripts/m32_3_play_fixture.mjs',join(fixture,'assets'),`/build/${name}/assets`]);
+run(process.execPath,['scripts/m32_3_play_fixture.mjs',join(fixture,'assets'),`/build/${name}/assets`,tier]);
 run('npm',['pack','--silent','--ignore-scripts','--cache',resolve('build/npm-cache'),'--pack-destination',fixture],{cwd:'packages/physx-web'});
 run('npm',['install','--prefix',fixture,'--offline','--ignore-scripts','--omit=optional',
   '--no-audit','--no-fund','--cache',resolve('build/npm-cache'),join(fixture,'physx-web-0.31.0.tgz')]);
 mkdirSync(join(fixture,'node_modules'),{recursive:true});
 cpSync(resolve('packages/physx-web/node_modules/three'),join(fixture,'node_modules/three'),{recursive:true});
+cpSync(resolve('packages/physx-web/node_modules/meshoptimizer'),join(fixture,'node_modules/meshoptimizer'),{recursive:true});
+// Freeze the benchmark driver with the package so later workspace edits cannot
+// change a repeated trial halfway through its run.
+cpSync(resolve('examples/m32-3-play'),join(fixture,'example'),{recursive:true});
 process.env.PHYSX_M32_ISOLATE='1';
 // Sample the working sets of this gate's own Chrome process tree. This is a
 // sampled sum, not a GPU-driver allocation or an exact instantaneous peak;
@@ -34,9 +45,9 @@ const sampleProcesses=()=>{
 const timer=setInterval(sampleProcesses,2000);
 let result;
 try {
-  result=await runBrowserGate({tag:'m32-3-play',exampleRelPath:'examples/m32-3-play',
+  result=await runBrowserGate({tag:'m32-3-play',exampleRelPath:`build/${name}/example`,
     passMarker:'M32_3_PLAY_INTEGRATION_PASS',failMarker:'M32_3_PLAY_INTEGRATION_FAIL',
-    timeoutMs:180000,query:`fixture=${name}&test=1`});
+    timeoutMs:180000,query:`fixture=${name}&test=1${process.argv.includes('--runtime-cache')?'&runtimeCache=1':''}${process.argv.includes('--gpu-profile')?'&gpuProfile=1':''}`});
 } finally { clearInterval(timer); }
 if(result.passed) {
   const measurements=JSON.parse(result.text.split('\n').slice(1).join('\n'));

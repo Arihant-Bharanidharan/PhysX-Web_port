@@ -19,9 +19,11 @@ export type { PhysXSDK } from "./sdk.js";
 export type * from "./types.js";
 export type {
   DeliveryAsset, DeliveryRegion, DeliveryManifest, DeliveryOptions,
-  DeliveryTelemetry, VerifiedRegion, ProgressiveDelivery,
+  DeliveryTelemetry, VerifiedRegion, ProgressiveDelivery, DeliverySchedule,
 } from "./lossless-delivery.js";
 export type { AssetCache, AssetCacheOptions } from "./asset-cache.js";
+export type { AdaptiveAsset, AdaptiveDeliveryInputs, AdaptiveDeliveryDecision, LosslessRepresentations } from "./adaptive-delivery.js";
+export type { TextureUploadDevice, TextureUploadOptions, TextureUploadRequest } from "./gpu-upload.js";
 export type { DeliveredRegion, DeliveryRegionProviderOptions } from "./delivery-region-provider.js";
 
 // OPERATION APEX (M31.A): declarative typed scene configuration. This is a thin

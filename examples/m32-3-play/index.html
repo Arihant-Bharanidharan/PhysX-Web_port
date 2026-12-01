@@ -1,12 +1,32 @@
 <!doctype html><html><head><meta charset="utf-8"><title>PhysX streamed world</title>
 <style>body{margin:0;background:#101b22;color:#eee;font:15px system-ui}canvas{width:100vw;height:85vh;display:block}p,pre{margin:8px}</style>
 <script>
+window.__m32LongTasks=[];
+window.__m31GpuCalls=[];
+if(new URLSearchParams(location.search).has('gpuProfile') && globalThis.GPUDevice) {
+  for(const name of ['createShaderModule','createComputePipeline','createRenderPipeline','createComputePipelineAsync','createRenderPipelineAsync']) {
+    const original=GPUDevice.prototype[name];
+    if(typeof original!=='function') continue;
+    GPUDevice.prototype[name]=function(...args) {
+      const start=performance.now(), label=args[0]?.label??'';
+      const result=original.apply(this,args);
+      if(result && typeof result.then==='function') return result.then(value=>{
+        window.__m31GpuCalls.push({name,label,start,duration:performance.now()-start}); return value;
+      });
+      window.__m31GpuCalls.push({name,label,start,duration:performance.now()-start}); return result;
+    };
+  }
+}
+if (globalThis.PerformanceObserver) {
+  try { new PerformanceObserver(list=>window.__m32LongTasks.push(...list.getEntries().map(e=>({start:e.startTime,duration:e.duration})))).observe({type:'longtask',buffered:true}); } catch {}
+}
 const fixture = new URLSearchParams(location.search).get('fixture');
 if (!/^m32-3-play-[A-Za-z0-9]+$/.test(fixture || '')) throw Error('missing fixture');
 const root = `/build/${fixture}/node_modules/`;
 const map = {imports:{'physx-web':root+'physx-web/dist/index.js',
   'three':root+'three/build/three.module.js','three/webgpu':root+'three/build/three.webgpu.js',
-  'three/tsl':root+'three/build/three.tsl.js','three/':root+'three/'}};
+  'three/tsl':root+'three/build/three.tsl.js','three/':root+'three/',
+  'meshoptimizer/decoder':root+'meshoptimizer/meshopt_decoder.mjs'}};
 const script=document.createElement('script'); script.type='importmap'; script.textContent=JSON.stringify(map); document.head.append(script);
 </script></head><body><canvas id="view"></canvas><p>Move with WASD or the arrow keys. Regions stream as you travel.</p><pre id="output">initializing</pre>
 <script type="module" src="./main.js"></script></body></html>

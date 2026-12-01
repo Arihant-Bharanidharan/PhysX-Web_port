@@ -37,6 +37,7 @@ import { createPhysics } from "./session.js";
 import { loadModule, VENDOR } from "./loader.js";
 import { buildScene, validateScene, createSceneFromConfig } from "./scene-config.js";
 import { NATIVE_AUTHORING_METHODS } from "./native-session.js";
+import { chooseAdaptiveDelivery, selectAdaptiveRepresentations } from "./adaptive-delivery.js";
 
 import * as rendering from "./rendering.js";
 import * as graphicsPresets from "./graphics-presets.js";
@@ -81,6 +82,14 @@ async function createIndexedDBAssetCache(
 ): Promise<import("./asset-cache.js").AssetCache> {
   const module = await import("./asset-cache.js");
   return module.createIndexedDBAssetCache(options);
+}
+
+async function createBoundedTextureUploader(
+  device: import('./gpu-upload.js').TextureUploadDevice,
+  options?: import('./gpu-upload.js').TextureUploadOptions,
+) {
+  const module=await import('./gpu-upload.js');
+  return module.createBoundedTextureUploader(device,options);
 }
 
 async function createDeliveryRegionProvider(
@@ -560,6 +569,9 @@ const assetsRoutes = Object.freeze({
   createManager: assets.createAssetManager,
   createProgressiveDelivery,
   createIndexedDBAssetCache,
+  createBoundedTextureUploader,
+  chooseAdaptiveDelivery,
+  selectAdaptiveRepresentations,
   /** OPERATION RESONANCE: universal async loader/exporter with progress,
    *  cancel, relative resolution, refcount, lazy load and disposal. */
   createUniversalManager: assets.createUniversalAssetManager,
@@ -575,6 +587,8 @@ const assetsRoutes = Object.freeze({
 const streamingRoutes = Object.freeze({
   createWorld: createStreamingWorld,
   createProgressiveDelivery,
+  chooseAdaptiveDelivery,
+  selectAdaptiveRepresentations,
   createDeliveryRegionProvider,
   networkProvider: (): Promise<AnyRecord> => rawModules.networkProvider(),
   loadRecording,

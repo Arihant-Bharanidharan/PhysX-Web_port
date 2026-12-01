@@ -126,3 +126,10 @@ presence, and no wave-equation solver is claimed.
   the license files named above at the pinned commits.
 - No gate, build, pack, or publish was performed to produce this notices file.
   No legal determination is implied by its presence.
+# Optional Meshoptimizer decoder
+
+The optional lossless vertex-stream route uses `meshoptimizer` 1.3.0 by Arseny
+Kapoulkine, distributed under the MIT License. Its installed package includes
+`LICENSE.md`; the upstream source is <https://github.com/zeux/meshoptimizer>.
+The encoder/decoder operates on the original vertex bytes without quantization
+or lossy filters in the HYPERSTREAM path.

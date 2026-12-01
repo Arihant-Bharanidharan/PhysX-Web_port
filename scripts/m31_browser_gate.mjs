@@ -155,7 +155,9 @@ export async function runBrowserGate({
     const pageRel = `${exampleRelPath.split(path.sep).join("/")}/index.html?${query}`;
     const pageUrl = `${server.url}/${pageRel}`;
     process.stdout.write(`[${tag}] server: ${server.url}\n[${tag}] chrome: ${chromePath}\n[${tag}] page: ${pageUrl}\n`);
-    const chrome = await startChrome(session, chromePath, pageUrl);
+    // Attach before the first navigation. Opening the target here and then
+    // navigating again could warm HTTP/module/GPU caches before measurement.
+    const chrome = await startChrome(session, chromePath, 'about:blank');
     const target = await findPageTarget(chrome.port);
     const cdp = connectCdp(target.webSocketDebuggerUrl);
     await once(cdp.socket, "open");
