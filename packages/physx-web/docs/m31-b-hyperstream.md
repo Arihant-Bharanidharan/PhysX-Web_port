@@ -54,7 +54,7 @@ SHA-256: `e3177eb9fd1f5268071a6873c098405479ed05eb051befae50d578adb392d02c`.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Small | 50,937 B / 1,304 B | 1.22–6.86 s; median 2.39 s | 0.70–4.02 s; median 2.56 s | 0.73–1.09 s | 452 / 1,304 / 0 B |
 | Medium | 24,060,022 B / 8,030,256 B | 0.73–3.40 s; median 1.99 s | 8.67–16.08 s; median 9.49 s | 0.95–1.29 s | 452 B |
-| Large | 124,723,318 B / 40,610,346 B | 1.20–4.72 s; median 3.00 s | 35.34–41.22 s; median 37.08 s | 1.01–2.02 s | 452 B |
+| Large | 124,723,318 B / 40,610,346 B | 0.56–2.62 s; median 1.54 s | 33.05–33.76 s; median 33.22 s | 0.50–1.09 s; median 0.54 s | 452 B |
 
 Small total network bytes to first playable were 1.177 MB progressive and
 1.179 MB eager. Under the shaped link, the policy estimated progressive lower
@@ -62,8 +62,8 @@ than eager for the small fixture in all four trials; the separate policy
 selftest selects eager for small fixtures under high-bandwidth/low-latency
 inputs. Automatic-mode first-playable was not measured. Medium total network
 bytes to first playable were 1.16 MB progressive versus 9.20 MB eager. Large
-was 1.17 MB versus 41.79 MB. Large progressive startup was 12.4x faster by
-counterbalanced medians. Fixtures are locally generated geometry,
+was 1.17 MB versus 41.79 MB. Large progressive startup was 21.5x faster by
+the completed four-leg counterbalanced medians. Fixtures are locally generated geometry,
 RGBA8 textures, PCM WAV and keyframe records, not third-party media.
 
 Small frame-time p95 was 31.7–46.1 ms progressive and 31.6–41.6 ms eager; its
@@ -134,14 +134,15 @@ with a 100 MB/s, 1 ms estimator input selected and executed eager mode in
 selftest independently selects eager for small high-bandwidth input and
 progressive for a large asset.
 
-Three of four attempted counterbalanced observations completed on the locked
-124,723,318 B generated fixture. Progressive first-playable was 2.511, 0.555,
-and 0.574 s; eager was 33.107, 33.052, and 33.326 s; warm was 0.528, 0.499,
-and 1.091 s. Asset bytes before play were 452 B progressive, 40,610,346 B
-eager, and 0 B warm. The fourth progressive-first leg reached a 4.633 s
-first-playable result but timed out before the browser gate completed, so this
-is an incomplete counterbalanced series, not a qualification result. All nine
-completed mode observations retained render SHA-256
+Four of four counterbalanced observations completed on the locked
+124,723,318 B generated fixture in P/E/E/P order. Progressive first-playable
+was 2.511, 0.555, 0.574, and 2.620 s (median 1.543 s); eager was 33.107,
+33.052, 33.326, and 33.760 s (median 33.217 s); warm was 0.528, 0.499,
+1.091, and 0.554 s (median 0.541 s). Asset bytes before play were 452 B
+progressive, 40,610,346 B eager, and 0 B warm. The completed fourth
+progressive-first leg measured 2.620 s progressive, 33.760 s eager, and
+0.554 s warm under the same 2 MB/s, 40 ms link. All twelve mode observations
+retained render SHA-256
 `e3177eb9fd1f5268071a6873c098405479ed05eb051befae50d578adb392d02c`.
 
 Progressive large-tier frame-work p95 values in the three completed trials were
@@ -157,20 +158,79 @@ GC timing is unavailable in this Chrome build. The generated fixture's
 simulation/readback costs and the remaining upload/network correlation need
 further isolation before claiming a streaming-specific maximum.
 
-The package built with strict TypeScript in a clean isolated worktree; the
-targeted preemption, scheduling, and adaptive tests passed. Fresh package
-creation and offline installation in generated clean consumers passed during
-the browser gates. The base checkout's separate dirty WASM changes currently
-fail TypeScript on `WasmSession` interface mismatches; they were preserved and
-excluded from this M31.B verification. No MX450 was available; only an Intel
+The package built with strict TypeScript; the targeted lossless-delivery,
+preemption, scheduling, and region-provider tests passed. Fresh package
+creation and offline installation in a clean consumer passed. The M31.C WASM
+changes are integrated at the current HEAD and type-check; no separate
+types/runtime conflict remains. No MX450 was available; only an Intel
 gen-12lp adapter was observed. Fixtures remain generated geometry, textures,
 audio, and keyframes; no licensed third-party media or AAA-game performance is
 claimed.
 
-Remaining blockers are the unmet >50 ms interval target and the incomplete
-fourth counterbalanced leg. MX450 and other unobserved adapters remain
-unqualified.
+### Terminal A–D stall isolation (2026-12-01)
 
+The large fixture was replayed in two fresh-profile orders, A/B/C/D and
+D/C/B/A, with one Chrome/WebGPU process at a time. Each condition ran the same
+123-frame trajectory (`f4046face627e7a981395dbf0a60751267b7bb93a346ffbc14edcf311c3d5cf7`)
+and produced the same initial rendered-frame SHA-256 shown above. Conditions:
+A all assets fetched, decoded, parsed, and uploaded before measured frames; B
+33 optional assets downloaded without delivery decode or additional region
+uploads; C those 33 assets loaded and decoded through delivery without GPU
+uploads; D production prefetch, parse, upload, and activation. Collision data
+was staged before measured frames in every condition. A includes full residency
+setup in its 8.05–8.27 s playable time; B/C/D reached play in 2.95–3.85 s
+with 1,083 manager-reported startup bytes. B transferred 40,609,263 encoded
+asset bytes; C and D processed the 40,610,346 B canonical tier through the
+delivery path.
+
+| Condition | RAF p95 | Max RAF gap | Gaps >50 ms (123 frames) | Simulation p95 | State-readback p95 | Peak JS heap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A resident | 33.5–33.6 ms | 917–950 ms | 1–2 | 22.4–22.7 ms | 6.2–6.7 ms | 167–189 MiB |
+| B download | 50.0–66.5 ms | 833–900 ms | 6–9 | 28.3–44.7 ms | 6.3–7.9 ms | 58–58 MiB |
+| C decode | 150 ms | 850–900 ms | 26–33 | 91.4–109.8 ms | 29.2–30.1 ms | 309–313 MiB |
+| D production | 150.1–199.9 ms | 800–867 ms | 31–33 | 84.6–108.5 ms | 61.0–68.3 ms | 410–490 MiB |
+
+A's maximums are cold first-frame events, not streaming regressions: they
+overlapped a 270–326 ms first GPU-completion wait and up to 401 ms simulation
+and 127 ms render-submit work. Post-startup GPU completion fences had 4–6 ms
+p95 latency. B adds a smaller stall count while downloading. C and D add
+substantially more >50 ms gaps, higher simulation/readback times, and much
+larger heaps. This establishes a streaming-workload regression against the
+resident baseline, but not the cause of each gap: many C/D intervals overlap
+slow simulation or state readback, and the GPU-upload preparation windows span
+several yielded frames. The bounded uploader submitted 114 writes per full run,
+capped each write at 1 MiB, and spent 138–148 ms cumulatively in write
+submission. Long-task observation was inconsistent and GC timing unavailable.
+The browser's `measureUserAgentSpecificMemory` API was unavailable; the table
+therefore reports only the sampled `performance.memory` JS heap high-water mark.
+Gzip used browser `DecompressionStream`; `workerDecodes` stayed at zero.
+Aggregate decompression was 1.47–1.67 s in C and 1.04–1.08 s in D. Summed
+persistent-cache operation time overlaps requests and was 2.55–3.71 s in C/D.
+
+A 16 MiB in-memory LRU experiment reduced peak JS heap 18–32% in C/D, but
+failed the existing warm-cache reuse gate and was reverted. A per-asset gzip
+Worker experiment improved decode-only phase p95 in one sample, but the full
+production run recorded more >50 ms intervals and longer main-thread tasks; it
+was removed as an unverified tradeoff.
+
+A single `maxConcurrent:1` production trial lowered RAF p95 to 116.6 ms and the
+maximum to 567 ms, but still had 45 intervals above 50 ms; parsing took longer
+and the result was not repeated. Production concurrency remains 2.
+
+The clean packaged-consumer gate exercises the public streaming facade with
+custom fetch/cache overrides, budgets, explicit decoder modes, priority and
+urgent scheduling, actual transfer preemption and validated Range resumption,
+cache clearing, telemetry, and a `PhysX.streaming` region provider. It passed
+from an offline-installed tarball. Package verification passed 16/16 checks;
+the clean consumer passed 11/11; lossless delivery, scheduling, preemption,
+and provider tests passed. The three protected dirty PhysX files remain
+untouched.
+
+**M31.B remains PARTIAL.** The mandatory zero streaming-induced >50 ms target
+is not met: C/D recorded 26–33 such intervals versus 1–2 resident-only. Gzip
+decoding is not worker-based, and the contribution of decoding, persistent
+cache, simulation, readback, and uploads remains insufficiently isolated to
+claim a fix. MX450 remains unqualified; only Intel gen-12lp was observed.
 Benchmark JSON under `build/m32-3-play-*` is local evidence and is not shipped.
 No lossy setting is enabled; canonical-byte and GPU texture readback checks
 passed.

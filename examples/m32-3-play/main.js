@@ -2,10 +2,13 @@ import { PhysX } from 'physx-web';
 
 const output=document.querySelector('#output'), canvas=document.querySelector('#view');
 const params=new URLSearchParams(location.search), fixture=params.get('fixture'), automated=params.has('test');
+const isolation=params.get('isolation');
+const isolationConcurrency=Number(params.get('isolationConcurrency')??2);
 const base=`/build/${fixture}/assets`, started=0;
 const order=params.get('order')==='eager-first'?['eager','progressive','warm']:['progressive','eager','warm'];
 let mode=params.get('mode') ?? (automated?order[0]:'auto');
-const requestedMode=mode;
+if(isolation) mode='progressive';
+const requestedMode=isolation?`isolation-${isolation}`:mode;
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const assert=(condition,message)=>{ if(!condition) throw Error(message); };
 const startupMarks={moduleGraphReady:performance.now()};
@@ -55,7 +58,17 @@ async function main() {
     ...(asset.identityUrl?{identity:{url:asset.identityUrl}}:{}),
     compressed:{url:asset.url,encoding:asset.encoding,encodedByteLength:asset.encodedByteLength,meshoptStride:asset.meshoptStride}}]));
   const selectedManifest=automatic?PhysX.assets.selectAdaptiveRepresentations(manifest,adaptive,representations):manifest;
-  const delivery=await PhysX.assets.createProgressiveDelivery(selectedManifest,{persistentCache:cache,maxConcurrent:2,
+  const assetsById=new Map(selectedManifest.assets.map(asset=>[asset.id,asset]));
+  const regionVisualAssetIds=key=>{
+    const region=manifest.worldRegions[key]; if(!region) return [];
+    return [...region.visual.chunks,...(region.extraVisuals??[]).flatMap(item=>item.chunks),
+      ...Object.values(region.extras??{}).flatMap(item=>item.chunks)];
+  };
+  const initialVisualIds=new Set(regionVisualAssetIds('0,0,0'));
+  const isolationVisualIds=[...new Set(manifest.regions.filter(region=>region.id!=='0,0,0')
+    .flatMap(region=>region.optional??[]).filter(id=>!initialVisualIds.has(id)))];
+  const delivery=await PhysX.assets.createProgressiveDelivery(selectedManifest,{persistentCache:cache,
+    maxConcurrent:isolation?isolationConcurrency:2,
     cacheBudgetBytes:manifest.tier==='large'?192*1024*1024:64*1024*1024});
   mark('cacheAndDeliveryReady');
   const eagerAssets=mode==='eager'?Promise.all(manifest.assets.map(asset=>delivery.load(asset.id))):Promise.resolve();
@@ -133,10 +146,11 @@ async function main() {
     } finally { worker.terminate(); const end=performance.now(); workerParsingMs+=end-started; recordPreparation(`parse:${kind}`,started,end); }
   }
   let uploadTail=Promise.resolve();
-  const loadVisual=async key=>{
+  const loadVisual=async (key,activate=true)=>{
     if(visualRegions.has(key)) return;
     const descriptor=manifest.worldRegions[key];
     const visuals=[descriptor.visual,...(descriptor.extraVisuals??[])], textures=[];
+    const regionSceneObjects=[];
     for(const visual of visuals) {
       const pixels=await delivery.loadChunks(visual.chunks,visual.sha256,visual.byteLength);
       const upload=uploadTail.then(async()=>{
@@ -172,10 +186,10 @@ async function main() {
     const x=Number(key.split(',')[0])*12, tileWidth=12/textures.length;
     for(let i=0;i<textures.length;i++) {
       const ground=new T.Mesh(new T.BoxGeometry(tileWidth,.15,12),new T.MeshStandardMaterial({map:textures[i]}));
-      ground.position.set(x+(i+.5)*tileWidth,-.1,6); scene.add(ground);
+      ground.position.set(x+(i+.5)*tileWidth,-.1,6); regionSceneObjects.push(ground);
     }
     const obstacle=new T.Mesh(new T.SphereGeometry(1,24,16),new T.MeshStandardMaterial({map:textures[0],roughness:.7}));
-    obstacle.position.set(x+8,1,3); scene.add(obstacle);
+    obstacle.position.set(x+8,1,3); regionSceneObjects.push(obstacle);
     for(const [kind,asset] of Object.entries(descriptor.extras??{})) {
       const bytes=await delivery.loadChunks(asset.chunks,asset.sha256,asset.byteLength);
       const parsed=await parseExtra(kind,bytes);
@@ -184,21 +198,38 @@ async function main() {
         geometry.setAttribute('position',new T.BufferAttribute(new Float32Array(parsed.bytes),3));
         geometry.setAttribute('normal',new T.BufferAttribute(new Float32Array(parsed.normals),3));
         const terrain=new T.Mesh(geometry,new T.MeshStandardMaterial({color:0x5d784b}));
-        terrain.position.x=x; scene.add(terrain);
+        terrain.position.x=x; regionSceneObjects.push(terrain);
         parsedExtras.geometryVertices=parsed.vertices;
       } else if(kind==='audio') parsedExtras.audioSamples=parsed.samples;
       else if(kind==='animation') parsedExtras.animationKeyframes=parsed.keyframes;
     }
+    if(activate) for(const object of regionSceneObjects) scene.add(object);
     visualRegions.add(key);
   };
   await Promise.all([eagerAssets,criticalAssets]); mark('eagerAssetsReady');
   await loadVisual('0,0,0');
+  let residentPreloadMs=0, allAssetsResidentBeforeFrames=false;
+  if(isolation) {
+    const preloadStart=performance.now();
+    // Collision payloads are staged identically before the measured frame
+    // window so the four conditions compare the same physics trajectory.
+    await Promise.all(manifest.regions.filter(region=>region.id!=='0,0,0')
+      .map(region=>delivery.stageRegion(region.id)));
+    if(isolation==='A') {
+      await Promise.all(selectedManifest.assets.map(asset=>delivery.load(asset.id)));
+      await Promise.all(['1,0,0','2,0,0'].map(key=>loadVisual(key,false)));
+      allAssetsResidentBeforeFrames=true;
+      delivery.cancel();
+    }
+    residentPreloadMs=performance.now()-preloadStart;
+  }
   if(pipelinePreparation) await pipelinePreparation;
   mark('pipelinePreparationDone');
   mark('firstVisualUploaded');
   let frameCount=0, spikes=0, maxFrame=0, frameSubmissionWorkMs=0, firstRenderAt=null, firstFrameStarted=null,
     last=performance.now(), lastRafTimestamp=null, peakJsHeap=performance.memory?.usedJSHeapSize ?? null;
-  const frameTimes=[], rafIntervals=[], rafSamples=[], frameTimelines=[], framePhases={simulationMs:[],stateReadbackMs:[],renderSubmitMs:[],gpuCompletionMs:[]};
+  const frameTimes=[], rafIntervals=[], rafSamples=[], frameTimelines=[], trajectorySamples=[], gpuFences=[],
+    framePhases={simulationMs:[],stateReadbackMs:[],renderSubmitMs:[],gpuCompletionMs:[]};
   let agentMemoryBytes=null, memoryMeasurementError=null;
   const sampleMemory=async()=>{
     if(!performance.measureUserAgentSpecificMemory) return;
@@ -225,11 +256,20 @@ async function main() {
     const index=world.scene.getBodyIdentities().findIndex(x=>x.id===player.id);
     assert(index>=0,'player disappeared');
     const p=state.bodies[index];
+    if(isolation) trajectorySamples.push([p.posX,p.posY,p.posZ,p.linVelX,p.linVelY,p.linVelZ]);
     playerMesh.position.set(p.posX,p.posY,p.posZ);
     camera.position.set(p.posX-5,p.posY+6,p.posZ+10); camera.lookAt(p.posX+3,p.posY,p.posZ);
     const renderStart=performance.now(); renderer.render(scene,camera);
     timeline.phases.renderSubmit={start:renderStart,end:performance.now()};
     framePhases.renderSubmitMs.push(timeline.phases.renderSubmit.end-renderStart);
+    if(isolation && frameCount>0 && frameCount%30===0) {
+      const submittedAt=performance.now();
+      const fence={submittedAt,completedAt:null,latencyMs:null};
+      fence.done=device.queue.onSubmittedWorkDone().then(()=>{
+        fence.completedAt=performance.now(); fence.latencyMs=fence.completedAt-fence.submittedAt;
+      });
+      gpuFences.push(fence);
+    }
     if(frameCount===0) mark('firstRenderSubmitted');
     // First-playable measurement requires a completed frame. Later frames can
     // queue in order; the benchmark fences the entire run before reporting.
@@ -266,7 +306,8 @@ async function main() {
     if(!manifest.worldRegions[key] || key==='0,0,0') return Promise.resolve();
     if(!prefetches.has(key)) {
       prefetchOrder.push(key);
-      prefetches.set(key,Promise.all([delivery.stageRegion(key),delivery.prefetchRegion(key)]).then(()=>loadVisual(key)));
+      prefetches.set(key,Promise.all([delivery.stageRegion(key),delivery.prefetchRegion(key)])
+        .then(()=>loadVisual(key,!isolation)));
     }
     return prefetches.get(key);
   };
@@ -276,9 +317,42 @@ async function main() {
     return `${Math.max(0,Math.min(2,region+direction))},0,0`;
   };
   const next=predict(current);
-  const background=prefetch(next).then(()=>Promise.all(['1,0,0','2,0,0'].map(prefetch)));
+  let downloadOnlyMetrics={requests:0,encodedBytes:0,elapsedMs:0};
+  let decodeOnlyMetrics={assetCount:0,elapsedMs:0};
+  const runDownloadOnly=async()=>{
+    const begin=performance.now();
+    for(let offset=0;offset<isolationVisualIds.length;offset+=2) {
+      const batch=isolationVisualIds.slice(offset,offset+2);
+      const values=await Promise.all(batch.map(async id=>{
+        const asset=assetsById.get(id); if(!asset) throw Error(`missing isolation asset ${id}`);
+        const response=await fetch(asset.url,{cache:'no-store'});
+        if(!response.ok) throw Error(`asset fetch ${id} failed: ${response.status}`);
+        return new Uint8Array(await response.arrayBuffer());
+      }));
+      downloadOnlyMetrics.requests+=batch.length;
+      downloadOnlyMetrics.encodedBytes+=values.reduce((sum,bytes)=>sum+bytes.byteLength,0);
+    }
+    downloadOnlyMetrics.elapsedMs=performance.now()-begin;
+  };
+  const runDecodeOnly=async()=>{
+    const begin=performance.now();
+    for(let offset=0;offset<isolationVisualIds.length;offset+=2) {
+      const batch=isolationVisualIds.slice(offset,offset+2);
+      await Promise.all(batch.map(id=>delivery.load(id,undefined,{priority:-1})));
+    }
+    decodeOnlyMetrics={assetCount:isolationVisualIds.length,elapsedMs:performance.now()-begin};
+  };
+  const productionBackground=()=>prefetch(next).then(()=>Promise.all(['1,0,0','2,0,0'].map(prefetch)));
+  const backgroundStart=performance.now();
+  const background=isolation==='A'?Promise.resolve()
+    :isolation==='B'?runDownloadOnly()
+    :isolation==='C'?runDecodeOnly()
+    :productionBackground();
   let backgroundDone=false;
-  void background.then(()=>{backgroundDone=true;},()=>{backgroundDone=true;});
+  let backgroundFinishedAt=null;
+  void background.then(()=>{backgroundDone=true;backgroundFinishedAt=performance.now();},()=>{
+    backgroundDone=true;backgroundFinishedAt=performance.now();
+  });
   if(automated) {
     const verifyTexture=async fixture=>{
       assert(fixture,'missing upload verification texture');
@@ -328,13 +402,15 @@ async function main() {
     assert(world.getRegionResidency('1,0,0').state==='ACTIVE','second collision region did not activate');
     await frame();
     const scenarioFrames=frameCount;
-    while(!backgroundDone) await frame();
+    if(isolation) await background;
+    else while(!backgroundDone) await frame();
     await background;
+    await Promise.all(gpuFences.map(fence=>fence.done));
     await device.queue.onSubmittedWorkDone();
     const completedFrameMs=performance.now()-firstFrameStarted;
-    if(striped) {
+    if(striped && !isolation) {
       await verifyTexture(readbackFixture);
-      if(manifest.tier!=='small') await verifyTexture(largeReadbackFixture);
+      if(manifest.tier!=='small' && !isolation) await verifyTexture(largeReadbackFixture);
     }
     await sampleMemory();
     const entries=mode===order[0]?{}:JSON.parse(sessionStorage.getItem('m32-3-comparison') || '{}');
@@ -385,6 +461,25 @@ async function main() {
     entries[resultKey].regionActivationMs=regionActivationMs;
     entries[resultKey].preparationEvents=preparationEvents;
     sessionStorage.setItem('m32-3-comparison',JSON.stringify(entries));
+    if(isolation) {
+      const trajectoryDigest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',
+        new TextEncoder().encode(JSON.stringify(trajectorySamples)))))
+        .map(value=>value.toString(16).padStart(2,'0')).join('');
+      entries[resultKey]={...entries[resultKey],isolation,isolationConcurrency,allAssetsResidentBeforeFrames,residentPreloadMs,
+        backgroundDurationMs:isolation==='A'?0:backgroundFinishedAt-backgroundStart,
+        backgroundDownload:downloadOnlyMetrics,
+        backgroundDecode:decodeOnlyMetrics,gpuCompletionFenceLatencyMs:gpuFences.map(fence=>fence.latencyMs),
+        gpuCompletionFenceCount:gpuFences.length,trajectoryDigest,trajectorySamples,
+        longTaskSummary:{count:(globalThis.__m32LongTasks??[]).length,
+          totalDurationMs:(globalThis.__m32LongTasks??[]).reduce((sum,task)=>sum+task.duration,0),
+          maximumMs:Math.max(0,...(globalThis.__m32LongTasks??[]).map(task=>task.duration))},
+        assetProcessingSummary:preparationEvents.reduce((result,event)=>{
+          result[event.kind]=(result[event.kind]??0)+event.durationMs; return result;
+        },{}),streamingAssetProcessingSummary:preparationEvents.filter(event=>event.start>=backgroundStart)
+          .reduce((result,event)=>{result[event.kind]=(result[event.kind]??0)+event.durationMs;return result;},{})};
+      output.textContent='M31_B_ISOLATION_PASS\n'+JSON.stringify(entries[resultKey]);
+      await world.destroy(); renderer.dispose(); for(const texture of ownedGpuTextures) texture.destroy(); cache.close(); return;
+    }
     if(params.has('single')) {
       assert(requestedMode==='auto','single mode is reserved for automatic-selection measurements');
       assert(entries.auto.adaptive?.mode===entries.auto.selectedMode,'automatic selection was not applied to execution');
