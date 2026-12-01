@@ -22,6 +22,7 @@ export type * from "./types.js";
 export type {
   DeliveryAsset, DeliveryRegion, DeliveryManifest, DeliveryOptions,
   DeliveryTelemetry, VerifiedRegion, ProgressiveDelivery, DeliverySchedule,
+  DeliveryFrameMetrics, DeliveryResourceProfile,
 } from "./lossless-delivery.js";
 export type { AssetCache, AssetCacheOptions } from "./asset-cache.js";
 export type { AdaptiveAsset, AdaptiveDeliveryInputs, AdaptiveDeliveryDecision, LosslessRepresentations } from "./adaptive-delivery.js";

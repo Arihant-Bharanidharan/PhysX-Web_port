@@ -69,6 +69,10 @@ async function main() {
     .flatMap(region=>region.optional??[]).filter(id=>!initialVisualIds.has(id)))];
   const delivery=await PhysX.assets.createProgressiveDelivery(selectedManifest,{persistentCache:cache,
     maxConcurrent:isolation?isolationConcurrency:2,
+    resourceProfile:params.get('resourceProfile')??'auto',
+    backgroundPolicy:params.get('backgroundPolicy')??'adaptive',
+    maxBackgroundConcurrency:params.has('backgroundConcurrency')?Number(params.get('backgroundConcurrency')):undefined,
+    maxBackgroundBytesInFlight:params.has('backgroundBytes')?Number(params.get('backgroundBytes')):undefined,
     cacheBudgetBytes:manifest.tier==='large'?192*1024*1024:64*1024*1024});
   mark('cacheAndDeliveryReady');
   const eagerAssets=mode==='eager'?Promise.all(manifest.assets.map(asset=>delivery.load(asset.id))):Promise.resolve();
@@ -152,7 +156,7 @@ async function main() {
     const visuals=[descriptor.visual,...(descriptor.extraVisuals??[])], textures=[];
     const regionSceneObjects=[];
     for(const visual of visuals) {
-      const pixels=await delivery.loadChunks(visual.chunks,visual.sha256,visual.byteLength);
+      const pixels=await delivery.loadChunks(visual.chunks,visual.sha256,visual.byteLength,undefined,{priority:-1,background:true});
       const upload=uploadTail.then(async()=>{
       const uploadStart=performance.now();
       const width=visual.width??64, height=visual.height??64;
@@ -163,6 +167,7 @@ async function main() {
         const gpu=device.createTexture({size:[width,height,1],format:'rgba8unorm',
           usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST|GPUTextureUsage.COPY_SRC});
         ownedGpuTextures.push(gpu);
+        await delivery.waitForBackgroundSlack();
         await uploader.upload({texture:gpu,width,height,bytes:pixels});
         const stats=uploader.getStats(); textureUploadSubmitMs=stats.submissionMs;
         maxUploadBytes=stats.maxWriteBytes; uploadCalls=stats.writes;
@@ -191,7 +196,7 @@ async function main() {
     const obstacle=new T.Mesh(new T.SphereGeometry(1,24,16),new T.MeshStandardMaterial({map:textures[0],roughness:.7}));
     obstacle.position.set(x+8,1,3); regionSceneObjects.push(obstacle);
     for(const [kind,asset] of Object.entries(descriptor.extras??{})) {
-      const bytes=await delivery.loadChunks(asset.chunks,asset.sha256,asset.byteLength);
+      const bytes=await delivery.loadChunks(asset.chunks,asset.sha256,asset.byteLength,undefined,{priority:-1,background:true});
       const parsed=await parseExtra(kind,bytes);
       if(kind==='geometry') {
         const geometry=new T.BufferGeometry();
@@ -284,6 +289,12 @@ async function main() {
     last=performance.now(); lastRafTimestamp=rafTimestamp;
     maxFrame=Math.max(maxFrame,elapsed,gap,rafGap??0); if(rafGap!==null&&rafGap>50) spikes++; frameCount++; frameSubmissionWorkMs+=elapsed; frameTimes.push(elapsed);
     if(rafGap!==null) { rafIntervals.push(rafGap); rafSamples.push({start:previousRafTimestamp,end:rafTimestamp,intervalMs:rafGap}); }
+    delivery.reportFrameMetrics({frameIntervalMs:rafGap??elapsed,
+      simulationMs:timeline.phases.simulation.end-timeline.phases.simulation.start,
+      stateReadbackMs:timeline.phases.stateReadback.end-timeline.phases.stateReadback.start,
+      renderSubmitMs:timeline.phases.renderSubmit.end-timeline.phases.renderSubmit.start,
+      memoryUsedBytes:performance.memory?.usedJSHeapSize,
+      memoryLimitBytes:performance.memory?.jsHeapSizeLimit});
     if(peakJsHeap!==null) peakJsHeap=Math.max(peakJsHeap,performance.memory.usedJSHeapSize);
     frameTimelines.push(timeline);
     return p;
@@ -306,7 +317,7 @@ async function main() {
     if(!manifest.worldRegions[key] || key==='0,0,0') return Promise.resolve();
     if(!prefetches.has(key)) {
       prefetchOrder.push(key);
-      prefetches.set(key,Promise.all([delivery.stageRegion(key),delivery.prefetchRegion(key)])
+      prefetches.set(key,Promise.all([delivery.stageRegion(key,undefined,{priority:-1,background:true}),delivery.prefetchRegion(key)])
         .then(()=>loadVisual(key,!isolation)));
     }
     return prefetches.get(key);
@@ -338,20 +349,22 @@ async function main() {
     const begin=performance.now();
     for(let offset=0;offset<isolationVisualIds.length;offset+=2) {
       const batch=isolationVisualIds.slice(offset,offset+2);
-      await Promise.all(batch.map(id=>delivery.load(id,undefined,{priority:-1})));
+      await Promise.all(batch.map(id=>delivery.load(id,undefined,{priority:-1,background:true})));
     }
     decodeOnlyMetrics={assetCount:isolationVisualIds.length,elapsedMs:performance.now()-begin};
   };
   const productionBackground=()=>prefetch(next).then(()=>Promise.all(['1,0,0','2,0,0'].map(prefetch)));
   const backgroundStart=performance.now();
+  const backgroundTelemetryStart=delivery.getTelemetry();
   const background=isolation==='A'?Promise.resolve()
     :isolation==='B'?runDownloadOnly()
     :isolation==='C'?runDecodeOnly()
     :productionBackground();
   let backgroundDone=false;
   let backgroundFinishedAt=null;
-  void background.then(()=>{backgroundDone=true;backgroundFinishedAt=performance.now();},()=>{
-    backgroundDone=true;backgroundFinishedAt=performance.now();
+  let backgroundTelemetryEnd=null;
+  void background.then(()=>{backgroundDone=true;backgroundFinishedAt=performance.now();backgroundTelemetryEnd=delivery.getTelemetry();},()=>{
+    backgroundDone=true;backgroundFinishedAt=performance.now();backgroundTelemetryEnd=delivery.getTelemetry();
   });
   if(automated) {
     const verifyTexture=async fixture=>{
@@ -457,16 +470,27 @@ async function main() {
       wasmInitialization:'not used',physicsCooking:'not performed: serialized region payloads',
       playerStartX:before.posX,playerEndX:current.posX,playerEndZ:current.posZ,collisionVelocity,
       active:world.listResidentRegions(),visualRegions:[...visualRegions],
-      prefetchOrder,parsedExtras,adapter:backend.device,cache:await cache.inspect(),engineMemory:world.getStreamingStats().memory};
+      prefetchOrder,parsedExtras,adapter:backend.device,cache:await cache.inspect(),engineMemory:world.getStreamingStats().memory,
+      runtimeResources:{hardwareConcurrency:navigator.hardwareConcurrency??null,
+        deviceMemoryGiB:navigator.deviceMemory??null,jsHeapLimitBytes:performance.memory?.jsHeapSizeLimit??null}};
     entries[resultKey].regionActivationMs=regionActivationMs;
     entries[resultKey].preparationEvents=preparationEvents;
     sessionStorage.setItem('m32-3-comparison',JSON.stringify(entries));
     if(isolation) {
+      backgroundTelemetryEnd??=delivery.getTelemetry();
+      const backgroundWorkerTelemetry={workerDecodes:backgroundTelemetryEnd.workerDecodes-backgroundTelemetryStart.workerDecodes,
+        workerDecodedBytes:backgroundTelemetryEnd.workerDecodedBytes-backgroundTelemetryStart.workerDecodedBytes,
+        workerBusyMs:backgroundTelemetryEnd.workerBusyMs-backgroundTelemetryStart.workerBusyMs,
+        activePeak:backgroundTelemetryEnd.workerDecodesInFlightPeak,
+        workerBufferBytesPeak:backgroundTelemetryEnd.workerBufferBytesPeak};
       const trajectoryDigest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',
         new TextEncoder().encode(JSON.stringify(trajectorySamples)))))
         .map(value=>value.toString(16).padStart(2,'0')).join('');
       entries[resultKey]={...entries[resultKey],isolation,isolationConcurrency,allAssetsResidentBeforeFrames,residentPreloadMs,
         backgroundDurationMs:isolation==='A'?0:backgroundFinishedAt-backgroundStart,
+        backgroundStartEpochMs:performance.timeOrigin+backgroundStart,
+        backgroundFinishedEpochMs:performance.timeOrigin+(backgroundFinishedAt??backgroundStart),
+        backgroundWorkerTelemetry,
         backgroundDownload:downloadOnlyMetrics,
         backgroundDecode:decodeOnlyMetrics,gpuCompletionFenceLatencyMs:gpuFences.map(fence=>fence.latencyMs),
         gpuCompletionFenceCount:gpuFences.length,trajectoryDigest,trajectorySamples,

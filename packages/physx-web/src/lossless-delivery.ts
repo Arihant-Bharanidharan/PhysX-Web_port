@@ -35,6 +35,17 @@ export interface DeliveryManifest {
   regions: readonly DeliveryRegion[];
 }
 
+export type DeliveryResourceProfile = 'auto' | 'integrated' | 'discrete' | 'desktop';
+
+export interface DeliveryFrameMetrics {
+  frameIntervalMs?: number;
+  simulationMs?: number;
+  stateReadbackMs?: number;
+  renderSubmitMs?: number;
+  memoryUsedBytes?: number;
+  memoryLimitBytes?: number;
+}
+
 export interface DeliveryOptions {
   fetcher?: (url: string, init: RequestInit) => Promise<Response>;
   maxConcurrent?: number;
@@ -46,6 +57,18 @@ export interface DeliveryOptions {
   maxAssetBytes?: number;
   /** Optional caller-owned persistent cache; corrupt entries are discarded. */
   persistentCache?: import('./asset-cache.js').AssetCache;
+  /** Automatic presets; explicit concurrency and memory budgets take precedence. */
+  resourceProfile?: DeliveryResourceProfile;
+  /** Fixed is intended for controlled comparisons; adaptive is the production default. */
+  backgroundPolicy?: 'adaptive' | 'fixed';
+  /** Maximum simultaneous predictive/background assets; urgency keeps a foreground lane. */
+  maxBackgroundConcurrency?: number;
+  /** Bound reserved transfer/decode/cache bytes for predictive/background tasks. */
+  maxBackgroundBytesInFlight?: number;
+  /** Starvation bound for deferred optional work, in milliseconds. */
+  maxBackgroundDeferralMs?: number;
+  /** Frame-time target used by adaptive background scheduling. */
+  frameBudgetMs?: number;
   /** Auto uses a bounded module Worker when supported; main is an explicit fallback. */
   gzipMode?: 'auto' | 'worker' | 'main';
   zstdMode?: 'auto' | 'worker' | 'main';
@@ -75,6 +98,19 @@ export interface DeliveryTelemetry {
   workerBufferBytesInFlight: number;
   /** High-water mark for the in-flight transferred input plus output-buffer reservation. */
   workerBufferBytesPeak: number;
+  workerDecodesInFlight: number;
+  workerDecodesInFlightPeak: number;
+  /** Sum of active worker decode wall time; overlapping workers can exceed wall time. */
+  workerBusyMs: number;
+  resourceProfile: Exclude<DeliveryResourceProfile, 'auto'>;
+  backgroundPolicy: 'adaptive' | 'fixed';
+  backgroundConcurrencyLimit: number;
+  backgroundConcurrencyCeiling: number;
+  backgroundBytesInFlight: number;
+  maxBackgroundBytesInFlight: number;
+  backgroundDeferredChecks: number;
+  backgroundYieldWaiters: number;
+  recentFramePressure: boolean;
   resumedDownloads: number;
   preemptedDownloads: number;
   /** Sums of per-request elapsed times; concurrent operations can overlap. */
@@ -98,20 +134,27 @@ export interface DeliverySchedule {
   deadlineMs?: number;
   /** Allows this request to pause lower-priority range-addressable prefetches. */
   urgent?: boolean;
+  /** Marks predictive/optional work eligible for frame-aware throttling. */
+  background?: boolean;
 }
 
 export interface ProgressiveDelivery {
   load(id: string, signal?: AbortSignal, schedule?: DeliverySchedule): Promise<Uint8Array>;
   /** Assemble ordered, independently verified chunks and verify the whole asset. */
-  loadChunks(ids: readonly string[], sha256: string, byteLength: number, signal?: AbortSignal): Promise<Uint8Array>;
+  loadChunks(ids: readonly string[], sha256: string, byteLength: number, signal?: AbortSignal,
+    schedule?: DeliverySchedule): Promise<Uint8Array>;
   /** Fetches only required assets, including their dependencies. */
-  stageRegion(id: string, signal?: AbortSignal): Promise<VerifiedRegion>;
+  stageRegion(id: string, signal?: AbortSignal, schedule?: DeliverySchedule): Promise<VerifiedRegion>;
   /** Requires an independently STAGED M29 region; never supplies a provider. */
   activateRegion(id: string, world: {
     getRegionResidency(id: string): { state: string };
     activateRegion(id: string): unknown;
   }, signal?: AbortSignal): Promise<VerifiedRegion>;
   prefetchRegion(id: string, signal?: AbortSignal): Promise<void>;
+  /** Feed measured frame costs into the adaptive optional-work scheduler. */
+  reportFrameMetrics(metrics: DeliveryFrameMetrics): void;
+  /** Yield optional parsing/upload work until measured frame slack returns. */
+  waitForBackgroundSlack(signal?: AbortSignal): Promise<void>;
   cancel(id?: string): void;
   clearCache(): void;
   getTelemetry(): DeliveryTelemetry;
@@ -121,6 +164,8 @@ interface Pending {
   asset: DeliveryAsset;
   priority: number;
   deadlineMs: number;
+  queuedAt: number;
+  background: boolean;
   controller: AbortController;
   requestController: AbortController;
   resume?: { parts: Uint8Array[]; length: number };
@@ -227,12 +272,15 @@ async function readExactStream(stream: ReadableStream<Uint8Array>, size: number,
 
 async function decodeInWorker(payload: Uint8Array, asset: DeliveryAsset, signal: AbortSignal,
   kind: 'gzip' | 'zstd' | 'meshopt', decoderUrl: string | undefined,
-  onWorkerBufferDelta: (bytes: number) => void): Promise<Uint8Array> {
+  onWorkerBufferDelta: (bytes: number) => void,
+  onWorkerActivity: (delta: number, elapsedMs?: number) => void): Promise<Uint8Array> {
   const worker = new Worker(new URL('./zstd-worker.js', import.meta.url), { type: 'module' });
   const transferable = payload.byteOffset === 0 && payload.byteLength === payload.buffer.byteLength
     ? payload.buffer as ArrayBuffer : payload.slice().buffer as ArrayBuffer;
   const reservedBytes = transferable.byteLength + asset.byteLength;
+  const workerStart = performance.now();
   onWorkerBufferDelta(reservedBytes);
+  onWorkerActivity(1);
   try {
     return await new Promise<Uint8Array>((resolve, reject) => {
       const onAbort = () => reject(signal.reason);
@@ -253,6 +301,7 @@ async function decodeInWorker(payload: Uint8Array, asset: DeliveryAsset, signal:
   } finally {
     worker.terminate();
     onWorkerBufferDelta(-reservedBytes);
+    onWorkerActivity(-1, performance.now() - workerStart);
   }
 }
 
@@ -260,6 +309,7 @@ async function canonicalBytes(payload: Uint8Array, asset: DeliveryAsset,
   signal: AbortSignal, gzipMode: 'auto' | 'worker' | 'main', zstdMode: 'auto' | 'worker' | 'main',
   meshoptMode: 'auto' | 'worker' | 'main', onDecode: (worker: boolean, bytes: number) => void,
   onWorkerBufferDelta: (bytes: number) => void,
+  onWorkerActivity: (delta: number, elapsedMs?: number) => void,
   onTiming: (kind: 'decode' | 'hash', ms: number) => void): Promise<Uint8Array> {
   if (payload.byteLength > asset.byteLength * 2 + 65536) throw new Error(`asset ${asset.id} exceeds declared transfer budget`);
   let bytes = payload;
@@ -268,7 +318,7 @@ async function canonicalBytes(payload: Uint8Array, asset: DeliveryAsset,
     const canWorker = typeof Worker !== 'undefined' && typeof DecompressionStream !== 'undefined';
     if (gzipMode === 'worker' && !canWorker) throw new Error('gzip worker decoding is unavailable');
     if (gzipMode !== 'main' && canWorker) {
-      bytes = await decodeInWorker(payload, asset, signal, 'gzip', undefined, onWorkerBufferDelta);
+      bytes = await decodeInWorker(payload, asset, signal, 'gzip', undefined, onWorkerBufferDelta, onWorkerActivity);
       onDecode(true, bytes.byteLength);
     } else {
       if (typeof DecompressionStream === 'undefined') throw new Error("gzip DecompressionStream unavailable");
@@ -287,7 +337,7 @@ async function canonicalBytes(payload: Uint8Array, asset: DeliveryAsset,
     if (mode === 'worker' && !canWorker) throw new Error(`${asset.encoding} worker decoding is unavailable`);
     if (mode !== 'main' && canWorker) {
       const decoderUrl = resolver!(specifier);
-      bytes = await decodeInWorker(payload, asset, signal, asset.encoding, decoderUrl, onWorkerBufferDelta);
+      bytes = await decodeInWorker(payload, asset, signal, asset.encoding, decoderUrl, onWorkerBufferDelta, onWorkerActivity);
       onDecode(true, bytes.byteLength);
     } else {
       if(asset.encoding==='meshopt') {
@@ -321,22 +371,44 @@ async function canonicalBytes(payload: Uint8Array, asset: DeliveryAsset,
 export function createProgressiveDelivery(manifest: DeliveryManifest, options: DeliveryOptions = {}): ProgressiveDelivery {
   const { assets, regions } = assertManifest(manifest);
   const fetcher = options.fetcher ?? ((url: string, init: RequestInit) => fetch(url, init));
-  const maxConcurrent = options.maxConcurrent ?? 2;
+  const hardwareConcurrency = typeof navigator !== 'undefined' && Number.isFinite(navigator.hardwareConcurrency)
+    ? Math.max(1, navigator.hardwareConcurrency) : 4;
+  const requestedProfile = options.resourceProfile ?? 'auto';
+  const backgroundPolicy = options.backgroundPolicy ?? 'adaptive';
+  const resourceProfile = requestedProfile === 'auto'
+    ? hardwareConcurrency >= 16 ? 'desktop' : hardwareConcurrency <= 4 ? 'integrated' : 'discrete'
+    : requestedProfile;
+  const profileConcurrency = resourceProfile === 'integrated' ? 2
+    : resourceProfile === 'discrete' ? 4 : Math.max(4, Math.min(32, hardwareConcurrency - 2));
+  const maxConcurrent = options.maxConcurrent ?? profileConcurrency;
   const maxPending = options.maxPending ?? 1024;
-  const cacheBudgetBytes = options.cacheBudgetBytes ?? 64 * 1024 * 1024;
-  const transientBudgetBytes = options.transientBudgetBytes ?? 128 * 1024 * 1024;
-  const maxAssetBytes = options.maxAssetBytes ?? 16 * 1024 * 1024;
+  const cacheBudgetBytes = options.cacheBudgetBytes ??
+    (resourceProfile === 'desktop' ? 512 * 1024 * 1024 : 64 * 1024 * 1024);
+  const transientBudgetBytes = options.transientBudgetBytes ??
+    (resourceProfile === 'desktop' ? 1024 * 1024 * 1024 : 128 * 1024 * 1024);
+  const maxAssetBytes = options.maxAssetBytes ??
+    (resourceProfile === 'desktop' ? 128 * 1024 * 1024 : 16 * 1024 * 1024);
+  const frameBudgetMs = options.frameBudgetMs ?? 1000 / 60;
+  const maxBackgroundDeferralMs = options.maxBackgroundDeferralMs ?? 1000;
   const gzipMode = options.gzipMode ?? 'auto';
   const zstdMode = options.zstdMode ?? 'auto';
   const meshoptMode = options.meshoptMode ?? 'auto';
   const downloadRetries = options.downloadRetries ?? 2;
-  if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 4
+  if (!['auto', 'integrated', 'discrete', 'desktop'].includes(requestedProfile)
+    || !['adaptive', 'fixed'].includes(backgroundPolicy)
+    || !Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 64
     || !Number.isSafeInteger(maxPending) || maxPending < 1 || maxPending > 4096
     || !Number.isSafeInteger(cacheBudgetBytes) || cacheBudgetBytes < 0
     || !Number.isSafeInteger(transientBudgetBytes) || transientBudgetBytes < 65536 || transientBudgetBytes > 1536 * 1024 * 1024
     || !Number.isSafeInteger(maxAssetBytes) || maxAssetBytes < 1 || maxAssetBytes > MAX_CHUNK_BYTES
     || !['auto', 'worker', 'main'].includes(gzipMode) || !['auto', 'worker', 'main'].includes(zstdMode)
     || !['auto', 'worker', 'main'].includes(meshoptMode)
+    || !Number.isFinite(frameBudgetMs) || frameBudgetMs < 8 || frameBudgetMs > 100
+    || !Number.isSafeInteger(maxBackgroundDeferralMs) || maxBackgroundDeferralMs < 100 || maxBackgroundDeferralMs > 30000
+    || (options.maxBackgroundConcurrency !== undefined && (!Number.isSafeInteger(options.maxBackgroundConcurrency)
+      || options.maxBackgroundConcurrency < 1 || options.maxBackgroundConcurrency > 64))
+    || (options.maxBackgroundBytesInFlight !== undefined && (!Number.isSafeInteger(options.maxBackgroundBytesInFlight)
+      || options.maxBackgroundBytesInFlight < 1 || options.maxBackgroundBytesInFlight > transientBudgetBytes))
     || !Number.isSafeInteger(downloadRetries) || downloadRetries < 0 || downloadRetries > 8) {
     throw new RangeError("invalid delivery concurrency or memory budget");
   }
@@ -348,13 +420,34 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     }
     largestReservation = Math.max(largestReservation, reservation(asset));
   }
+  const profileBackgroundCeiling = resourceProfile === 'integrated' ? 1
+    : resourceProfile === 'discrete' ? 2 : Math.max(2, Math.min(16, hardwareConcurrency - 2));
+  const backgroundConcurrencyCeiling = Math.min(options.maxBackgroundConcurrency ?? profileBackgroundCeiling,
+    maxConcurrent > 1 ? maxConcurrent - 1 : 1);
+  const profileBackgroundBudget = resourceProfile === 'integrated' ? Math.floor(transientBudgetBytes * 0.55)
+    : resourceProfile === 'discrete' ? Math.floor(transientBudgetBytes * 0.75) : Math.floor(transientBudgetBytes * 0.9);
+  const maxBackgroundBytesInFlight = options.maxBackgroundBytesInFlight ??
+    Math.min(transientBudgetBytes, Math.max(largestReservation, profileBackgroundBudget));
+  if (maxBackgroundBytesInFlight < largestReservation) {
+    throw new RangeError('background byte budget must fit the largest configured asset reservation');
+  }
   const cache = new Map<string, Uint8Array>(); // key = canonical SHA-256, insertion order = LRU
   const inFlight = new Map<string, InFlight>(); // canonical SHA-256 key
   const pending: Pending[] = [];
   const activeTasks = new Set<Pending>();
+  const backgroundYieldWaiters = new Set<() => void>();
   const maxResumableBytes = Math.min(16 * 1024 * 1024, Math.floor(transientBudgetBytes / 4));
   let cacheBytes = 0;
   let active = 0;
+  let activeBackground = 0, backgroundBytesInFlight = 0, backgroundDeferredChecks = 0;
+  let backgroundPumpTimer: ReturnType<typeof setTimeout> | undefined;
+  let backgroundPumpAt = Infinity;
+  let backgroundReleaseUntil = 0;
+  let backgroundConcurrencyLimit = backgroundConcurrencyCeiling;
+  let recentFramePressure = false, pressureFrames = 0, healthyFrames = 0;
+  let latestFrameSlackMs: number | undefined;
+  let backgroundHoldUntil = 0, lastPolicyChange = -Infinity, hasFrameMetrics = false;
+  let lastFrameMetricsAt = -Infinity;
   let reservedTransientBytes = 0;
   let transferredBytes = 0;
   let decodedBytes = 0;
@@ -365,6 +458,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   let persistentFailures = 0;
   let workerDecodes = 0, mainThreadDecodes = 0;
   let workerDecodedBytes=0, workerBufferBytesInFlight=0, workerBufferBytesPeak=0;
+  let workerDecodesInFlight=0, workerDecodesInFlightPeak=0, workerBusyMs=0;
   let resumedDownloads = 0;
   let preemptedDownloads = 0, resumableBytes = 0;
   let outstandingLoads = 0;
@@ -373,6 +467,105 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     const started=performance.now();
     try { return await digestBytes(bytes); }
     finally { hashMs+=performance.now()-started; }
+  };
+
+  const shouldYieldBackground = (now = performance.now(), queuedAt = now): boolean => {
+    if (backgroundPolicy === 'fixed') return false;
+    // If no frames have been reported for a complete starvation window, there
+    // is no active frame workload to protect (for example, the scene is idle).
+    if (now - lastFrameMetricsAt >= maxBackgroundDeferralMs) return false;
+    // Once a request reaches its starvation bound, admit a short bounded batch
+    // so multi-asset preparation does not pay the full delay for every chunk.
+    if (now < backgroundReleaseUntil) return false;
+    // Bound each queued request independently. A global timer reset whenever
+    // one background task starts can starve the tail of a long asset queue.
+    if (now - queuedAt >= maxBackgroundDeferralMs) return false;
+    return now < backgroundHoldUntil || recentFramePressure;
+  };
+  const scheduleBackgroundRetry = (task: Pending, now: number): void => {
+    if (backgroundPolicy === 'fixed') return;
+    const retryAt = task.queuedAt + maxBackgroundDeferralMs + 1;
+    if (backgroundPumpTimer !== undefined && backgroundPumpAt <= retryAt) return;
+    if (backgroundPumpTimer !== undefined) clearTimeout(backgroundPumpTimer);
+    backgroundPumpAt = retryAt;
+    const delay = Math.max(0, retryAt - now);
+    backgroundPumpTimer = setTimeout(() => {
+      backgroundPumpTimer = undefined;
+      backgroundPumpAt = Infinity;
+      backgroundReleaseUntil = performance.now() + 250;
+      pump();
+    }, delay);
+  };
+  const releaseBackgroundWaiters = (): void => {
+    if (shouldYieldBackground()) return;
+    for (const release of backgroundYieldWaiters) release();
+  };
+  const reportFrameMetrics = (metrics: DeliveryFrameMetrics): void => {
+    const values = Object.entries(metrics);
+    if (values.some(([, value]) => value !== undefined && (!Number.isFinite(value) || value < 0))
+      || ((metrics.memoryUsedBytes !== undefined || metrics.memoryLimitBytes !== undefined) &&
+        !(Number.isFinite(metrics.memoryUsedBytes) && Number.isFinite(metrics.memoryLimitBytes) && metrics.memoryLimitBytes! > 0))) {
+      throw new RangeError('invalid frame-pressure metrics');
+    }
+    const now = performance.now();
+    if (!hasFrameMetrics) hasFrameMetrics = true;
+    lastFrameMetricsAt = now;
+    const simulationCost = (metrics.simulationMs ?? 0) + (metrics.stateReadbackMs ?? 0);
+    const frameCost = simulationCost + (metrics.renderSubmitMs ?? 0);
+    latestFrameSlackMs = frameBudgetMs - frameCost;
+    const memoryRatio = metrics.memoryUsedBytes === undefined ? 0 : metrics.memoryUsedBytes / metrics.memoryLimitBytes!;
+    const severe = (metrics.frameIntervalMs ?? 0) >= 50 || frameCost > frameBudgetMs * 1.5 || memoryRatio >= 0.97;
+    const pressured = severe || (metrics.frameIntervalMs ?? 0) > frameBudgetMs * 1.35 ||
+      frameCost > frameBudgetMs * 0.85 || memoryRatio >= 0.9;
+    recentFramePressure = pressured;
+    if (backgroundPolicy === 'fixed') {
+      releaseBackgroundWaiters();
+      pump();
+      return;
+    }
+    if (pressured) {
+      pressureFrames++;
+      healthyFrames = 0;
+      if ((severe || pressureFrames >= 3) && now - lastPolicyChange >= 200) {
+        backgroundConcurrencyLimit = Math.max(1, backgroundConcurrencyLimit - 1);
+        backgroundHoldUntil = now + (severe ? 100 : 200);
+        lastPolicyChange = now;
+      }
+    } else {
+      pressureFrames = 0;
+      if (latestFrameSlackMs >= frameBudgetMs * 0.2 && memoryRatio < 0.85) healthyFrames++;
+      else healthyFrames = 0;
+      if (healthyFrames >= 12 && now - lastPolicyChange >= 300 &&
+          backgroundConcurrencyLimit < backgroundConcurrencyCeiling) {
+        backgroundConcurrencyLimit++;
+        healthyFrames = 0;
+        backgroundHoldUntil = 0;
+        lastPolicyChange = now;
+      }
+    }
+    releaseBackgroundWaiters();
+    pump();
+  };
+  const waitForBackgroundSlack = (signal?: AbortSignal): Promise<void> => {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (!shouldYieldBackground()) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (error?: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        backgroundYieldWaiters.delete(onRelease);
+        signal?.removeEventListener('abort', onAbort);
+        if (error !== undefined) reject(error); else resolve();
+      };
+      const onRelease = () => finish();
+      const onAbort = () => finish(signal?.reason);
+      const timer = setTimeout(onRelease, maxBackgroundDeferralMs);
+      backgroundYieldWaiters.add(onRelease);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+    });
   };
 
   const download = async (asset: DeliveryAsset, signal: AbortSignal,
@@ -467,6 +660,14 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
         const task=pending[i];
         const reusable = task.resume?.length ?? 0;
         if(!task.controller.signal.aborted && reservedTransientBytes+resumableBytes-reusable+reservation(task.asset)>transientBudgetBytes) continue;
+        const now = performance.now();
+        const frameDeferred = task.background && shouldYieldBackground(now, task.queuedAt);
+        if (task.background && (activeBackground >= backgroundConcurrencyLimit ||
+          backgroundBytesInFlight + reservation(task.asset) > maxBackgroundBytesInFlight || frameDeferred)) {
+          backgroundDeferredChecks++;
+          if (frameDeferred) scheduleBackgroundRetry(task, now);
+          continue;
+        }
         if(index<0 || task.controller.signal.aborted ||
           task.deadlineMs<pending[index].deadlineMs ||
           (task.deadlineMs===pending[index].deadlineMs && task.priority>pending[index].priority)) index=i;
@@ -485,6 +686,14 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
       task.resume = undefined;
       if (task.requestController.signal.aborted) task.requestController = new AbortController();
       active++;
+      if (task.background) {
+        activeBackground++;
+        backgroundBytesInFlight += reservation(task.asset);
+        // Keep consecutive chunks in a finite progress burst; otherwise a
+        // producer that queues assets in small batches pays one full deferral
+        // interval for every batch despite sustained backlog.
+        backgroundReleaseUntil = Math.max(backgroundReleaseUntil, performance.now() + 300);
+      }
       activeTasks.add(task);
       reservedTransientBytes += reservation(task.asset);
       void (async () => {
@@ -499,6 +708,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
               task.controller.signal, gzipMode, zstdMode, meshoptMode,
               (worker, decoded) => { if (worker) workerDecodes++; else mainThreadDecodes++; if(worker) workerDecodedBytes+=decoded; },
               delta => { workerBufferBytesInFlight+=delta; workerBufferBytesPeak=Math.max(workerBufferBytesPeak,workerBufferBytesInFlight); },
+              (delta, elapsedMs) => { workerDecodesInFlight+=delta; workerDecodesInFlightPeak=Math.max(workerDecodesInFlightPeak,workerDecodesInFlight); if(elapsedMs!==undefined)workerBusyMs+=elapsedMs; },
               (kind, ms) => { if(kind==='decode') {decompressionMs+=ms; decompressedBytes+=task.asset.byteLength;} else hashMs+=ms; });
           } catch (error) {
             integrityFailures++;
@@ -531,11 +741,24 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
           }
         } finally {
           active--;
+          if (task.background) {
+            activeBackground--;
+            backgroundBytesInFlight -= reservation(task.asset);
+          }
           activeTasks.delete(task);
           reservedTransientBytes -= reservation(task.asset);
           pump();
         }
       })();
+    }
+  };
+  const promoteForeground = (task: Pending): void => {
+    if (!task.background) return;
+    task.background = false;
+    if (activeTasks.has(task)) {
+      activeBackground--;
+      backgroundBytesInFlight -= reservation(task.asset);
+      pump();
     }
   };
   const preemptForUrgent = (priority: number): void => {
@@ -572,7 +795,9 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     outstandingLoads++;
     try {
     const priority=schedule.priority??0, deadlineMs=schedule.deadlineMs??Infinity;
-    if(!Number.isFinite(priority) || (deadlineMs!==Infinity && !Number.isFinite(deadlineMs)))
+    if(!Number.isFinite(priority) || (deadlineMs!==Infinity && !Number.isFinite(deadlineMs)) ||
+      (schedule.urgent!==undefined && typeof schedule.urgent!=='boolean') ||
+      (schedule.background!==undefined && typeof schedule.background!=='boolean'))
       throw new RangeError('invalid delivery schedule');
     const asset = assets.get(id);
     if (!asset) throw new TypeError(`unknown delivery asset: ${id}`);
@@ -605,6 +830,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     if (racedCache) return racedCache;
     const existing = inFlight.get(asset.sha256);
     if (existing) {
+      if (schedule.urgent) promoteForeground(existing.task);
       existing.priority=Math.max(existing.priority,priority);
       existing.task.priority=Math.max(existing.task.priority,priority);
       const queued=pending.find(task=>task.controller===existing.controller);
@@ -615,8 +841,8 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     const controller = new AbortController();
     let resolveTask!: (bytes: Uint8Array) => void, rejectTask!: (error: unknown) => void;
     const promise = new Promise<Uint8Array>((resolve, reject) => { resolveTask = resolve; rejectTask = reject; });
-    const task: Pending = { asset, controller, requestController: new AbortController(), resolve: resolveTask,
-      reject: rejectTask, priority, deadlineMs };
+    const task: Pending = { asset, controller, requestController: new AbortController(), queuedAt: performance.now(), resolve: resolveTask,
+      reject: rejectTask, priority, deadlineMs, background: schedule.background === true && !schedule.urgent };
     const entry: InFlight = { promise, controller, waiters: 0, priority, task };
     task.entry = entry;
     controller.signal.addEventListener("abort", () => {
@@ -642,14 +868,14 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     if (!region) throw new TypeError(`unknown delivery region: ${id}`);
     return region;
   };
-  const stageRegion = async (id: string, signal?: AbortSignal): Promise<VerifiedRegion> => {
+  const stageRegion = async (id: string, signal?: AbortSignal, schedule: DeliverySchedule = {priority:1,urgent:true}): Promise<VerifiedRegion> => {
     const region = regionFor(id);
-    const values = await Promise.all(region.required.map((asset) => load(asset, signal, {priority:1,urgent:true})));
+    const values = await Promise.all(region.required.map((asset) => load(asset, signal, schedule)));
     return { id, required: new Map(region.required.map((asset, index) => [asset, values[index]])) };
   };
   return {
     load,
-    loadChunks: async (ids, sha256, byteLength, signal) => {
+    loadChunks: async (ids, sha256, byteLength, signal, schedule) => {
       if (!Array.isArray(ids) || !/^[0-9a-f]{64}$/.test(sha256) ||
         !Number.isSafeInteger(byteLength) || byteLength < 0 ||
         reservedTransientBytes + resumableBytes + byteLength + largestReservation > transientBudgetBytes) {
@@ -657,10 +883,11 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
       }
       reservedTransientBytes += byteLength;
       try {
+        if (schedule?.background && !schedule.urgent) await waitForBackgroundSlack(signal);
         const output = new Uint8Array(byteLength);
         let offset = 0;
         for (const id of ids) {
-          const chunk = await load(id, signal);
+          const chunk = await load(id, signal, schedule);
           if (offset + chunk.byteLength > byteLength) throw new Error('assembled asset exceeds declared length');
           output.set(chunk, offset);
           offset += chunk.byteLength;
@@ -683,8 +910,10 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     },
     prefetchRegion: async (id, signal) => {
       const region = regionFor(id);
-      await Promise.all((region.optional ?? []).map((asset) => load(asset, signal, {priority:-1})));
+      await Promise.all((region.optional ?? []).map((asset) => load(asset, signal, {priority:-1,background:true})));
     },
+    reportFrameMetrics,
+    waitForBackgroundSlack,
     cancel: (id) => {
       if (id === undefined) for (const entry of inFlight.values()) entry.controller.abort();
       else inFlight.get(assets.get(id)?.sha256 ?? "")?.controller.abort();
@@ -694,6 +923,9 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
       integrityFailures, activeRequests: active, queuedRequests: pending.length, outstandingLoads,
       reservedTransientBytes: reservedTransientBytes+resumableBytes, transientBudgetBytes, persistentHits, persistentFailures, workerDecodes, mainThreadDecodes, resumedDownloads, preemptedDownloads,
       networkMs, decompressionMs, decompressedBytes, hashMs, persistentCacheMs,
-      workerDecodedBytes,workerBufferBytesInFlight,workerBufferBytesPeak }),
+      workerDecodedBytes,workerBufferBytesInFlight,workerBufferBytesPeak,workerDecodesInFlight,
+      workerDecodesInFlightPeak,workerBusyMs,resourceProfile,backgroundConcurrencyLimit,
+      backgroundPolicy,backgroundConcurrencyCeiling,backgroundBytesInFlight,maxBackgroundBytesInFlight,
+      backgroundDeferredChecks,backgroundYieldWaiters:backgroundYieldWaiters.size,recentFramePressure }),
   };
 }
