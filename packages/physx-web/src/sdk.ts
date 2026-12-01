@@ -83,6 +83,15 @@ async function createIndexedDBAssetCache(
   return module.createIndexedDBAssetCache(options);
 }
 
+async function createDeliveryRegionProvider(
+  delivery: import('./lossless-delivery.js').ProgressiveDelivery,
+  regions: Readonly<Record<string, import('./delivery-region-provider.js').DeliveredRegion>>,
+  options?: import('./delivery-region-provider.js').DeliveryRegionProviderOptions,
+) {
+  const module = await import('./delivery-region-provider.js');
+  return module.createDeliveryRegionProvider(delivery, regions, options);
+}
+
 /** Lazy upstream module access. No module is evaluated until its loader is
  *  called; every loader is the same cached `loadModule` used by the M31 gates. */
 const rawModules = Object.freeze({
@@ -566,6 +575,7 @@ const assetsRoutes = Object.freeze({
 const streamingRoutes = Object.freeze({
   createWorld: createStreamingWorld,
   createProgressiveDelivery,
+  createDeliveryRegionProvider,
   networkProvider: (): Promise<AnyRecord> => rawModules.networkProvider(),
   loadRecording,
 });

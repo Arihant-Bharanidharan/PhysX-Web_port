@@ -18,15 +18,21 @@ async function run(url, mode) {
       shape: { type:'sphere', radius: 0.5 }, restitution:0.2, staticFriction:0.4, dynamicFriction:0.3 });
     const frames=[];
     copiedBytes=0;
-    for (let i=0;i<10;i++) {
+    let completedMs=0;
+    for (let i=0;i<20;i++) {
+      const start=performance.now();
       await scene.simulate();
-      if (i===4 || i===9) {
+      // Include GPU completion explicitly so deferred waits cannot shift work
+      // outside the timing interval. Five warmup steps are excluded.
+      await backend.gpuDevice.queue.onSubmittedWorkDone();
+      if(i>=5) completedMs+=performance.now()-start;
+      if (i===9 || i===19) {
         trackCopies=true;
         frames.push((await scene.getState()).bodies);
         trackCopies=false;
       }
     }
-    return { frames, copiedBytes };
+    return { frames, copiedBytes, completedSteps:15, completedMs, stepsPerSecond:15000/completedMs };
   } finally { await scene.destroy(); await backend.destroy(); }
 }
 try {
@@ -37,7 +43,10 @@ try {
     if (JSON.stringify(before.frames)!==JSON.stringify(after.frames)) throw new Error(`${mode} body state differs between baseline and optimized`);
     if (before.copiedBytes!==2*16*88 || after.copiedBytes!==2*8*88) throw new Error(`unexpected copied bytes: ${JSON.stringify({before:before.copiedBytes,after:after.copiedBytes})}`);
     results[mode]={frames:before.frames.length,bodies:before.frames[0].length,exactBodyStateMatch:true,
-      baselineBytesPerRead:before.copiedBytes/2, optimizedBytesPerRead:after.copiedBytes/2};
+      baselineBytesPerRead:before.copiedBytes/2, optimizedBytesPerRead:after.copiedBytes/2,
+      baselineCompletedMs:before.completedMs,optimizedCompletedMs:after.completedMs,
+      baselineStepsPerSecond:before.stepsPerSecond,optimizedStepsPerSecond:after.stepsPerSecond,
+      completedSteps:before.completedSteps};
   }
   out.textContent='M32_2_WEBGPU_EQUIVALENCE_PASS\n'+JSON.stringify(results);
 } catch(error) { out.textContent='M32_2_WEBGPU_EQUIVALENCE_FAIL\n'+(error?.stack??String(error)); }

@@ -24,12 +24,32 @@ if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 655
 }
 
 function createServer() {
+  const interrupted = new Set();
   return http.createServer((request, response) => {
     let requestPath = decodeURIComponent(request.url.split("?")[0]);
     if (requestPath === "/" || requestPath.endsWith("/")) requestPath += "index.html";
     const filename = path.resolve(root, `.${requestPath}`);
     if (!filename.startsWith(root) || !fs.existsSync(filename)) {
       response.writeHead(404); response.end("not found"); return;
+    }
+    // Opt-in local gate fixture: drop one response after a prefix, then serve a
+    // standards-compliant range. Never enabled by the ordinary static server.
+    if (process.env.PHYSX_M32_INTERRUPT_TEST === '1' && request.url.includes('?m32interrupt=1')) {
+      const bytes = fs.readFileSync(filename);
+      const match = /^bytes=(\d+)-$/.exec(request.headers.range || '');
+      if (match) {
+        const start = Number(match[1]);
+        if (start >= bytes.length) { response.writeHead(416); response.end(); return; }
+        response.writeHead(206, { 'Content-Length': bytes.length-start,
+          'Content-Range': `bytes ${start}-${bytes.length-1}/${bytes.length}`, 'Cache-Control':'no-store' });
+        response.end(bytes.subarray(start)); return;
+      }
+      if (!interrupted.has(filename)) {
+        interrupted.add(filename);
+        response.writeHead(200, { 'Content-Length': bytes.length, 'Cache-Control':'no-store' });
+        response.write(bytes.subarray(0, Math.min(8192, bytes.length)));
+        setTimeout(() => response.destroy(), 50); return;
+      }
     }
     response.writeHead(200, { "Content-Type": mime[path.extname(filename)] || "application/octet-stream", "Cache-Control": "no-store" });
     fs.createReadStream(filename).pipe(response);

@@ -36,9 +36,29 @@ try {
   const canonical = new Uint8Array(await (await fetch(`/build/${fixture}/source.bin`)).arrayBuffer());
   if (canonical.length !== reconstructed.length || !canonical.every((byte,i) => byte === reconstructed[i])) throw new Error('Zstandard reconstruction differs');
   if (zstdLoader.getTelemetry().requests !== 1 || zstdLoader.getTelemetry().workerDecodes !== 1) throw new Error('repeated chunks were not deduplicated or worker was not used');
+  const interrupted = await PhysX.assets.createProgressiveDelivery({version:1,regions:[],assets:[{
+    id:'interrupted',url:`/build/${fixture}/source.bin?m32interrupt=1`,sha256:file.sha256,
+    byteLength:file.byteLength,encodedByteLength:file.byteLength,encoding:'identity'}]});
+  const recovered = await interrupted.load('interrupted');
+  const resume = interrupted.getTelemetry();
+  if (!canonical.every((byte,i)=>byte===recovered[i]) || resume.requests!==2 || resume.resumedDownloads!==1 || resume.transferredBytes!==canonical.length)
+    throw new Error(`browser range recovery failed: ${JSON.stringify(resume)}`);
+  const updateCache = await PhysX.assets.createIndexedDBAssetCache({name:`${name}-update`,budgetBytes:65536});
+  try {
+    const first = await PhysX.assets.createProgressiveDelivery(zstdManifest,{persistentCache:updateCache});
+    await first.loadChunks(file.chunks,file.sha256,file.byteLength);
+    const updatedManifest = await (await fetch(`/build/${fixture}/update/manifest.json`)).json();
+    const updatedFile = updatedManifest.files[0];
+    const second = await PhysX.assets.createProgressiveDelivery(updatedManifest,{persistentCache:updateCache});
+    const updated = await second.loadChunks(updatedFile.chunks,updatedFile.sha256,updatedFile.byteLength);
+    const updatedCanonical = new Uint8Array(await (await fetch(`/build/${fixture}/updated.bin`)).arrayBuffer());
+    if (!updated.every((byte,i)=>byte===updatedCanonical[i])) throw new Error('updated asset reconstruction differs');
+    if (second.getTelemetry().requests !== 1 || second.getTelemetry().persistentHits !== 1) throw new Error('incremental update did not reuse its unchanged chunk');
+    var updateBytes=second.getTelemetry().transferredBytes;
+  } finally { updateCache.close(); indexedDB.deleteDatabase(`${name}-update`); }
   out.textContent = 'M32_3_IDB_CACHE_PASS\n' + JSON.stringify({ offlineHit: true, corruptionRecovery: true, status, requests,
     zstdExact: true, canonicalBytes: canonical.length, zstdRequests: zstdLoader.getTelemetry().requests,
-    workerDecodes: zstdLoader.getTelemetry().workerDecodes });
+    workerDecodes: zstdLoader.getTelemetry().workerDecodes, updateBytes, resumeRequests:resume.requests, resumeBytes:resume.transferredBytes });
 } catch (error) { out.textContent = 'M32_3_IDB_CACHE_FAIL\n' + (error?.stack ?? String(error)); }
 finally {
   cache?.close();

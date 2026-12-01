@@ -1,0 +1,24 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { PhysX } from '../dist/index.js';
+import { m29EncodeRegion, m29DecodeRegion } from '../dist/vendor/platform/web/m29_streaming_world.js';
+
+const canonical=new Uint8Array(m29EncodeRegion({key:'0,0,0',regionSize:12,objects:[]}).bytes);
+const hash=createHash('sha256').update(canonical).digest('hex');
+const manifest={version:1,assets:[{id:hash,url:'region',sha256:hash,byteLength:canonical.length,encoding:'identity'}],regions:[]};
+const delivery=await PhysX.assets.createProgressiveDelivery(manifest,{fetcher:async()=>new Response(canonical)});
+const descriptor={'0,0,0':{chunks:[hash],sha256:hash,byteLength:canonical.length}};
+const provider=await PhysX.streaming.createDeliveryRegionProvider(delivery,descriptor,{snapshotBudgetBytes:canonical.length});
+const loaded=await provider.load('0,0,0');
+assert.equal(m29DecodeRegion(loaded,'0,0,0').record.key,'0,0,0');
+const saved=loaded.slice(0); new Uint8Array(saved)[0]^=1;
+await provider.save('0,0,0',saved);
+new Uint8Array(saved)[0]^=1;
+assert.notDeepEqual(new Uint8Array(await provider.load('0,0,0')),canonical);
+assert.deepEqual(await delivery.load(hash),canonical);
+await assert.rejects(()=>provider.save('0,0,0',new ArrayBuffer(canonical.length+1)),/budget/);
+await assert.rejects(()=>provider.load('1,0,0'),/not in the delivery manifest/);
+const corrupt=await PhysX.assets.createProgressiveDelivery(manifest,{fetcher:async()=>new Response(new Uint8Array(canonical.length))});
+const bad=await PhysX.streaming.createDeliveryRegionProvider(corrupt,descriptor);
+await assert.rejects(()=>bad.load('0,0,0'),/SHA-256/);
+console.log('M32_3_REGION_PROVIDER_SELFTEST_PASS',JSON.stringify(provider.stats));
