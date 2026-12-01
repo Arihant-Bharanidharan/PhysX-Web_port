@@ -35,6 +35,9 @@ try {
     vertices: [-1, -1, 0, 1, -1, 0, 0, 1, 0], indices: [0, 1, 2],
   });
   check("triangle mesh cooks as a real PhysX static collider", triangle.kind === "triangle-mesh");
+  let malformedMeshRejected = false;
+  try { await PhysX.simple.addTriangleMesh(world, { vertices: [0, 0, 0, 1], indices: [0, 1, 2] }); } catch { malformedMeshRejected = true; }
+  check("malformed triangle vertex/index blocks fail before PhysX cooking", malformedMeshRejected);
 
   const fixed = await PhysX.simple.createFixedJoint(world, base, body);
   const revolute = await PhysX.simple.createRevoluteJoint(world, base, body);

@@ -353,6 +353,9 @@ export class WasmSession implements PhysicsSession {
     this.assertAlive();
     const vertices = desc.vertices;
     const indices = desc.indices;
+    if (vertices.length % 3 !== 0 || indices.length % 3 !== 0) {
+      throw new CapabilityError("wasm.addTriangleMesh", "vertices must contain xyz triples and indices complete triangles");
+    }
     const vertexCount = Math.floor(vertices.length / 3);
     const triangleCount = Math.floor(indices.length / 3);
 

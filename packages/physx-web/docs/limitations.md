@@ -187,9 +187,9 @@ never hardcoded. The last M31.B baseline was 142 entries (`VERIFIED CALLABLE`
 81, `EXPOSED BUT NOT FULLY QUALIFIED` 35, `RAW UPSTREAM ACCESS` 11,
 `EXPERIMENTAL` 11, `MISSING BINDING` 2, `BACKEND UNSUPPORTED` 2; verification
 kinds gate 70, selftest 46, none 26). At this M31.C audit the derived inventory
-contains 150 entries (`VERIFIED CALLABLE` 88, `EXPOSED BUT NOT FULLY QUALIFIED`
+contains 151 entries (`VERIFIED CALLABLE` 89, `EXPOSED BUT NOT FULLY QUALIFIED`
 36, `RAW UPSTREAM ACCESS` 11, `EXPERIMENTAL` 11, `MISSING BINDING` 2,
-`BACKEND UNSUPPORTED` 2; verification kinds gate 77, selftest 47, none 26).
+`BACKEND UNSUPPORTED` 2; verification kinds gate 78, selftest 47, none 26).
 These are dated audit observations; runtime counts continue to derive from entries.
 An earlier manual audit tally recorded 65/44/33; those figures were superseded
 by the derived counts and are not used by any runtime API.
