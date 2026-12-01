@@ -108,8 +108,8 @@ if (payload) {
   }
 
   check(results.frame?.width === 64 && results.frame?.height === 64 &&
-    Number.isFinite(results.frame?.readbacks) && results.frame.readbacks >= 5,
-    'at least five genuine 64x64 GPU framebuffer readbacks were performed');
+    Number.isFinite(results.frame?.readbacks) && results.frame.readbacks >= 8,
+    'at least eight genuine 64x64 GPU framebuffer readbacks were performed');
 
   const baseline = results.baseline;
   check(baseline?.pixelCount === 64 * 64 && baseline?.channels === baseline.pixelCount * 4 &&
@@ -138,6 +138,16 @@ if (payload) {
     results.attenuation.farHalfChange > 0 &&
     results.attenuation.farHalfChange >= results.attenuation.nearHalfChange,
     'distant object was measurably more attenuated than the near object');
+
+  check(results.lut?.initialResolution?.transmittance?.[0] > 0 &&
+    results.lut?.reducedResolution?.transmittance?.[0] > 0,
+    'public LUT dimension readback reports upstream storage dimensions');
+  check(Number.isFinite(results.lut?.numericalControlDelta?.signatureAbs) &&
+    results.lut.numericalControlDelta.signatureAbs > 0,
+    'supported Bruneton coefficient updates changed a GPU-completed framebuffer');
+  check(Number.isFinite(results.lut?.resolutionDelta?.signatureAbs) &&
+    results.lut.resolutionDelta.signatureAbs > 0,
+    'regenerated LUT resolution changed a GPU-completed framebuffer');
 }
 
 const gatePassed = problems.length === 0;

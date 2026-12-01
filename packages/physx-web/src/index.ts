@@ -88,6 +88,7 @@ export {
 } from "./atmospheric-transport.js";
 export type {
   AtmosphericTransportDeps, AtmosphericTransportOptions, AtmosphericTransportHandle,
+  AtmosphereDensityLayer, AtmosphericNumericalParameters, AtmosphericLutResolution,
 } from "./atmospheric-transport.js";
 
 export {

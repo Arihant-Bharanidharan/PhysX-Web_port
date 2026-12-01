@@ -14,7 +14,7 @@ const FAIL = 'PHYSX_ATMOSPHERIC_TRANSPORT_FAIL';
 const output = document.getElementById('output');
 const fatal = document.getElementById('fatal');
 const lines = [];
-const results = {};
+const results = { lut: {} };
 const W = 64, H = 64;
 
 function note(line) { lines.push(String(line)); }
@@ -327,6 +327,59 @@ async function run() {
     'fifth genuine 64x64 GPU readback produced a full RGBA image');
 
   assert(results.frame.readbacks >= 5, 'at least five genuine 64x64 GPU readbacks completed');
+
+  // 7. Supported numerical controls and resolution are applied to upstream
+  // parameters, followed by an explicit allocation resize and real LUT bake.
+  // This deliberately runs after the historical atmosphere assertions so
+  // their baseline uses the pinned library defaults above.
+  const initialResolution = atm.getLutResolution();
+  results.lut.initialResolution = initialResolution;
+  assert(initialResolution.transmittance[0] > 0 && initialResolution.scattering.radius > 0,
+    'public facade reports the actual upstream LUT dimensions');
+  const beforeNumericalControl = await renderReadback('atmosphere');
+  const priorAbsorption = atm.parameters.absorptionExtinction;
+  atm.updateNumericalParameters({
+    absorptionExtinction: [priorAbsorption.x + 0.04, priorAbsorption.y + 0.04, priorAbsorption.z + 0.04],
+    groundAlbedo: [0.8, 0.7, 0.6],
+  });
+  assert(Math.abs(atm.parameters.groundAlbedo.x - 0.8) < 1e-6 &&
+    atm.parameters.absorptionExtinction.x > priorAbsorption.x,
+    'public numerical controls update genuine upstream Bruneton parameters');
+  await atm.regenerateLUT(renderer);
+  const afterNumericalControl = await renderReadback('atmosphere');
+  const numericalControlDelta = delta(beforeNumericalControl, afterNumericalControl);
+  results.lut.numericalControlDelta = numericalControlDelta;
+  assert(numericalControlDelta && numericalControlDelta.signatureAbs > 0,
+    'regenerated numerical parameters changed a real GPU framebuffer');
+
+  const reducedResolution = {
+    transmittance: [Math.max(16, initialResolution.transmittance[0] >> 1), Math.max(8, initialResolution.transmittance[1] >> 1)],
+    irradiance: [Math.max(8, initialResolution.irradiance[0] >> 1), Math.max(4, initialResolution.irradiance[1] >> 1)],
+    multipleScattering: [Math.max(8, initialResolution.multipleScattering[0] >> 1), Math.max(4, initialResolution.multipleScattering[1] >> 1)],
+    scattering: {
+      radius: Math.max(4, initialResolution.scattering.radius >> 1),
+      cosView: Math.max(4, initialResolution.scattering.cosView >> 1),
+      cosLight: Math.max(4, initialResolution.scattering.cosLight >> 1),
+      cosViewLight: Math.max(2, initialResolution.scattering.cosViewLight >> 1),
+    },
+  };
+  atm.setLutResolution(reducedResolution);
+  await atm.regenerateLUT(renderer);
+  const reducedActual = atm.getLutResolution();
+  results.lut.reducedResolution = reducedActual;
+  assert(reducedActual.transmittance[0] === reducedResolution.transmittance[0] &&
+    reducedActual.scattering.radius === reducedResolution.scattering.radius,
+    'changed LUT dimensions are reported after upstream storage texture reallocation');
+  const reducedFrame = await renderReadback('atmosphere');
+  const resolutionDelta = delta(afterNumericalControl, reducedFrame);
+  results.lut.resolutionDelta = resolutionDelta;
+  assert(resolutionDelta && resolutionDelta.signatureAbs > 0,
+    'resized and regenerated upstream LUTs changed the real GPU framebuffer');
+
+  atm.setScatteringSampleCount(8, 20);
+  assert(atm.context.scatteringSampleCount.value.x === 8 &&
+    atm.context.scatteringSampleCount.value.y === 20,
+    'public ray-scattering sample controls update the upstream uniform');
   assert(results.gpuFrameTimeMs === null && results.gpuMemoryBytes === null &&
     results.denoiseReconstructionMs === null, 'unmeasured metrics remain null in final result');
 

@@ -29,6 +29,41 @@ export interface AtmosphericTransportDeps {
   load?: LoadFn;
 }
 
+export interface AtmosphereDensityLayer {
+  readonly width: number;
+  readonly expTerm: number;
+  readonly expScale: number;
+  readonly linearTerm: number;
+  readonly constantTerm: number;
+}
+
+/** Supported numeric fields of the pinned upstream AtmosphereParameters API. */
+export interface AtmosphericNumericalParameters {
+  readonly solarIrradiance?: Vec3Tuple;
+  readonly sunAngularRadius?: number;
+  readonly bottomRadius?: number;
+  readonly topRadius?: number;
+  readonly rayleighDensity?: readonly [AtmosphereDensityLayer, AtmosphereDensityLayer];
+  readonly rayleighScattering?: Vec3Tuple;
+  readonly mieDensity?: readonly [AtmosphereDensityLayer, AtmosphereDensityLayer];
+  readonly mieScattering?: Vec3Tuple;
+  readonly mieExtinction?: Vec3Tuple;
+  readonly miePhaseFunctionG?: number;
+  readonly absorptionDensity?: readonly [AtmosphereDensityLayer, AtmosphereDensityLayer];
+  readonly absorptionExtinction?: Vec3Tuple;
+  readonly groundAlbedo?: Vec3Tuple;
+  readonly minCosLight?: number;
+}
+
+export interface AtmosphericLutResolution {
+  readonly transmittance?: readonly [number, number];
+  readonly irradiance?: readonly [number, number];
+  readonly multipleScattering?: readonly [number, number];
+  readonly scattering?: Readonly<{ radius: number; cosView: number; cosLight: number; cosViewLight: number }>;
+}
+
+type Vec3Tuple = readonly [number, number, number];
+
 /** Pinned upstream specifiers + exact export names. Drift is surfaced. */
 export const ATMOSPHERE_WEBGPU = "@takram/three-atmosphere/webgpu";
 export const GEOSPATIAL = "@takram/three-geospatial";
@@ -87,6 +122,12 @@ export interface AtmosphericTransportOptions {
   raymarchScattering?: boolean;
   /** Higher-order scattering LUT (upstream default true). */
   higherOrderScatteringTexture?: boolean;
+  /** Apply supported physical atmosphere fields before constructing the LUT context. */
+  numericalParameters?: AtmosphericNumericalParameters;
+  /** Runtime Bruneton ray-scattering sample counts (upstream default [4, 14]). */
+  scatteringSampleCount?: readonly [number, number];
+  /** Upstream LUT dimensions. Omitted dimensions retain pinned-library defaults. */
+  lutResolution?: AtmosphericLutResolution;
 }
 
 export interface AtmosphericTransportHandle {
@@ -104,18 +145,144 @@ export interface AtmosphericTransportHandle {
   gpuFrameTimeMs: null;
   gpuMemoryBytes: null;
   denoiseReconstructionMs: null;
+  getLutResolution(): Required<AtmosphericLutResolution>;
+  /** Update supported LUT dimensions. Call regenerateLUT to rebuild allocated textures. */
+  setLutResolution(resolution: AtmosphericLutResolution): void;
   /** Set the sun direction in ECEF on the real context uniform. */
   setSunDirectionECEF(x: number, y: number, z: number): void;
   /** Set the sun direction from a Date through upstream getSunDirectionECEF. */
   setSunDate(date: Date): void;
   /** Place the camera frame from a geodetic position (metres). */
   setCameraGeodetic(longitudeRad: number, latitudeRad: number, heightM: number): void;
+  /** Update upstream Bruneton coefficients. Call regenerateLUT to recompute dependent LUTs. */
+  updateNumericalParameters(parameters: AtmosphericNumericalParameters): void;
+  /** Reallocate upstream LUT textures for current dimensions and recompute all LUTs. */
+  regenerateLUT(renderer: unknown): Promise<void>;
+  /** Update ray-scattering samples; this is independent of LUT dimensions. */
+  setScatteringSampleCount(x: number, y: number): void;
   /** Build a real upstream aerialPerspective() node. `shadowLengthNode`, when
    *  supplied, is the cloud-shadow hook consumed by the upstream node. */
   aerialPerspective(colorNode: any, depthNode: any, shadowLengthNode?: any): any | null;
   /** Build a real upstream sky node for the same context. */
   skyNode(): any | null;
   dispose(): void;
+}
+
+function requireFinite(value: number, key: string): void {
+  if (!Number.isFinite(value)) throw new TypeError(`${key} must be finite`);
+}
+
+function setVector(target: any, value: Vec3Tuple, key: string, nonnegative = false): void {
+  if (!Array.isArray(value) || value.length !== 3) throw new TypeError(`${key} must be an xyz triple`);
+  value.forEach((component, index) => {
+    requireFinite(component, `${key}[${index}]`);
+    if (nonnegative && component < 0) throw new RangeError(`${key}[${index}] must be nonnegative`);
+  });
+  if (typeof target?.set !== "function") throw new TypeError(`upstream ${key} vector is unavailable`);
+  target.set(value[0], value[1], value[2]);
+}
+
+function setDensityProfile(target: any, value: AtmosphericNumericalParameters[keyof AtmosphericNumericalParameters], key: string): void {
+  if (!Array.isArray(value) || value.length !== 2 || !Array.isArray(target?.layers) || target.layers.length !== 2) {
+    throw new TypeError(`${key} must contain exactly two upstream density layers`);
+  }
+  const keys = ["width", "expTerm", "expScale", "linearTerm", "constantTerm"] as const;
+  for (let layer = 0; layer < 2; layer += 1) {
+    const next = value[layer] as AtmosphereDensityLayer;
+    for (const field of keys) {
+      const component = next[field];
+      requireFinite(component, `${key}[${layer}].${field}`);
+      if (field === "width" && component < 0) throw new RangeError(`${key}[${layer}].width must be nonnegative`);
+      target.layers[layer][field === "expTerm" ? "expTerm" : field] = component;
+    }
+  }
+}
+
+function setTextureSize(target: any, value: readonly number[], key: string): void {
+  if (!Array.isArray(value) || value.length !== 2 ||
+      value.some((dimension) => !Number.isInteger(dimension) || dimension < 1 || dimension > 8192)) {
+    throw new RangeError(`${key} must be two integer dimensions in [1, 8192]`);
+  }
+  if (typeof target?.set !== "function") throw new TypeError(`upstream ${key} is unavailable`);
+  target.set(value[0], value[1]);
+}
+
+function applyLutResolution(parameters: any, resolution: AtmosphericLutResolution = {}): void {
+  if (resolution.transmittance) setTextureSize(parameters.transmittanceTextureSize, resolution.transmittance, "transmittance LUT");
+  if (resolution.irradiance) setTextureSize(parameters.irradianceTextureSize, resolution.irradiance, "irradiance LUT");
+  if (resolution.multipleScattering) setTextureSize(parameters.multipleScatteringTextureSize, resolution.multipleScattering, "multiple-scattering LUT");
+  if (resolution.scattering) {
+    const fields = [
+      ["radius", "scatteringTextureRadiusSize"],
+      ["cosView", "scatteringTextureCosViewSize"],
+      ["cosLight", "scatteringTextureCosLightSize"],
+      ["cosViewLight", "scatteringTextureCosViewLightSize"],
+    ] as const;
+    for (const [publicName, upstreamName] of fields) {
+      const dimension = resolution.scattering[publicName];
+      if (!Number.isInteger(dimension) || dimension < 1 || dimension > 2048) {
+        throw new RangeError(`scattering LUT ${publicName} size must be an integer in [1, 2048]`);
+      }
+      parameters[upstreamName] = dimension;
+    }
+  }
+}
+
+function readLutResolution(parameters: any): Required<AtmosphericLutResolution> {
+  const vector2 = (v: any): readonly [number, number] => [v.x, v.y];
+  return Object.freeze({
+    transmittance: vector2(parameters.transmittanceTextureSize),
+    irradiance: vector2(parameters.irradianceTextureSize),
+    multipleScattering: vector2(parameters.multipleScatteringTextureSize),
+    scattering: Object.freeze({
+      radius: parameters.scatteringTextureRadiusSize,
+      cosView: parameters.scatteringTextureCosViewSize,
+      cosLight: parameters.scatteringTextureCosLightSize,
+      cosViewLight: parameters.scatteringTextureCosViewLightSize,
+    }),
+  });
+}
+
+function applyNumericalParameters(parameters: any, overrides: AtmosphericNumericalParameters): void {
+  const vectorFields = [
+    ["solarIrradiance", true], ["rayleighScattering", true], ["mieScattering", true],
+    ["mieExtinction", true], ["absorptionExtinction", true], ["groundAlbedo", true],
+  ] as const;
+  for (const [key, nonnegative] of vectorFields) {
+    const value = overrides[key];
+    if (value !== undefined) {
+      setVector(parameters[key], value, key, nonnegative);
+      if (key === "groundAlbedo" && value.some((component) => component > 1)) {
+        throw new RangeError("groundAlbedo components must be in [0, 1]");
+      }
+    }
+  }
+  const scalarFields = [
+    "sunAngularRadius", "bottomRadius", "topRadius", "miePhaseFunctionG", "minCosLight",
+  ] as const;
+  for (const key of scalarFields) {
+    const value = overrides[key];
+    if (value !== undefined) { requireFinite(value, key); parameters[key] = value; }
+  }
+  if (parameters.sunAngularRadius <= 0 || parameters.bottomRadius <= 0 || parameters.topRadius <= parameters.bottomRadius) {
+    throw new RangeError("sunAngularRadius and bottomRadius must be positive, and topRadius must exceed bottomRadius");
+  }
+  if (parameters.miePhaseFunctionG < -1 || parameters.miePhaseFunctionG > 1 ||
+      parameters.minCosLight < -1 || parameters.minCosLight > 1) {
+    throw new RangeError("miePhaseFunctionG and minCosLight must be in [-1, 1]");
+  }
+  const densityFields = ["rayleighDensity", "mieDensity", "absorptionDensity"] as const;
+  for (const key of densityFields) {
+    const value = overrides[key];
+    if (value !== undefined) setDensityProfile(parameters[key], value, key);
+  }
+  parameters.update?.();
+}
+
+function validateScatteringSampleCount(x: number, y: number): void {
+  if (![x, y].every((v) => Number.isInteger(v) && v >= 1 && v <= 512)) {
+    throw new RangeError("scattering sample counts must be integers in [1, 512]");
+  }
 }
 
 /** Create the real upstream atmospheric-transport rig. Returns null when a
@@ -128,10 +295,14 @@ export async function createAtmosphericTransport(
 
   let atmosphere: any;
   let geospatial: any;
+  let geospatialWebGPU: any;
+  let threeWebGPU: any;
   try {
-    [atmosphere, geospatial] = await Promise.all([
+    [atmosphere, geospatial, geospatialWebGPU, threeWebGPU] = await Promise.all([
       load<any>(ATMOSPHERE_WEBGPU),
       load<any>(GEOSPATIAL),
+      load<any>(GEOSPATIAL_WEBGPU),
+      load<any>(THREE_WEBGPU),
     ]);
   } catch {
     return null;
@@ -147,16 +318,32 @@ export async function createAtmosphericTransport(
     typeof aerialPerspectiveFactory !== "function" ||
     typeof skyFactory !== "function" ||
     typeof geospatial?.Ellipsoid !== "function" ||
-    typeof geospatial?.Geodetic !== "function"
+    typeof geospatial?.Geodetic !== "function" ||
+    typeof geospatialWebGPU?.isFloatLinearSupported !== "function" ||
+    typeof threeWebGPU?.FloatType !== "number" ||
+    typeof threeWebGPU?.HalfFloatType !== "number"
   ) return null;
 
   let parameters: any;
   let context: any;
   try {
     parameters = new AtmosphereParametersCtor();
-    context = new AtmosphereContextCtor(parameters);
   } catch {
     return null;
+  }
+  if (options.numericalParameters) applyNumericalParameters(parameters, options.numericalParameters);
+  applyLutResolution(parameters, options.lutResolution);
+  if (options.higherOrderScatteringTexture !== undefined &&
+      parameters.higherOrderScatteringTexture !== undefined) {
+    parameters.higherOrderScatteringTexture = options.higherOrderScatteringTexture;
+  }
+  parameters.update?.();
+  if (options.scatteringSampleCount) validateScatteringSampleCount(...options.scatteringSampleCount);
+  try { context = new AtmosphereContextCtor(parameters); } catch { return null; }
+  if (options.scatteringSampleCount) {
+    const uniform = context.scatteringSampleCount?.value;
+    if (!uniform || typeof uniform.set !== "function") throw new Error("upstream scattering sample uniform is unavailable");
+    uniform.set(...options.scatteringSampleCount);
   }
 
   if (options.correctAltitude !== undefined) {
@@ -165,11 +352,6 @@ export async function createAtmosphericTransport(
   if (options.raymarchScattering !== undefined) {
     context.raymarchScattering = options.raymarchScattering;
   }
-  if (options.higherOrderScatteringTexture !== undefined &&
-      parameters.higherOrderScatteringTexture !== undefined) {
-    parameters.higherOrderScatteringTexture = options.higherOrderScatteringTexture;
-  }
-
   const ellipsoid = geospatial.Ellipsoid.WGS84;
   const applyGeodetic = (longitudeRad: number, latitudeRad: number, heightM: number): void => {
     try {
@@ -219,6 +401,15 @@ export async function createAtmosphericTransport(
     gpuMemoryBytes: null,
     denoiseReconstructionMs: null,
 
+    getLutResolution(): Required<AtmosphericLutResolution> {
+      return readLutResolution(parameters);
+    },
+    setLutResolution(resolution: AtmosphericLutResolution): void {
+      if (disposed) return;
+      applyLutResolution(parameters, resolution);
+      parameters.update?.();
+    },
+
     setSunDirectionECEF(x: number, y: number, z: number): void {
       if (!disposed) applySun(x, y, z);
     },
@@ -232,6 +423,33 @@ export async function createAtmosphericTransport(
     },
     setCameraGeodetic(longitudeRad: number, latitudeRad: number, heightM: number): void {
       if (!disposed) applyGeodetic(longitudeRad, latitudeRad, heightM);
+    },
+    updateNumericalParameters(next: AtmosphericNumericalParameters): void {
+      if (disposed) return;
+      applyNumericalParameters(parameters, next);
+    },
+    async regenerateLUT(renderer: unknown): Promise<void> {
+      if (disposed) throw new Error("atmospheric transport handle is disposed");
+      const lut = context.lutNode;
+      if (!lut || typeof lut.updateTextures !== "function" || !lut.textures) {
+        throw new Error("render the atmosphere once before requesting upstream LUT regeneration");
+      }
+      parameters.update?.();
+      const textureType = geospatialWebGPU.isFloatLinearSupported(renderer)
+        ? (lut.textureType ?? threeWebGPU.FloatType)
+        : threeWebGPU.HalfFloatType;
+      // The upstream setup path is normally called from NodeBuilder.setup.
+      // Re-run it here so changed dimensions resize/recreate the real textures
+      // before the canonical upstream compute passes are dispatched.
+      lut.textures.setup(parameters, textureType);
+      await lut.updateTextures(renderer);
+    },
+    setScatteringSampleCount(x: number, y: number): void {
+      if (disposed) return;
+      validateScatteringSampleCount(x, y);
+      const uniform = context.scatteringSampleCount?.value;
+      if (!uniform || typeof uniform.set !== "function") throw new Error("upstream scattering sample uniform is unavailable");
+      uniform.set(x, y);
     },
     aerialPerspective(colorNode: any, depthNode: any, shadowLengthNode?: any): any | null {
       if (disposed || colorNode == null || depthNode == null) return null;
