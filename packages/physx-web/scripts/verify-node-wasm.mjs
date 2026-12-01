@@ -49,11 +49,92 @@ function run(cmd, args, cwd, env) {
 
 const CHILD_TEST = `
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { PhysX } from "physx-web";
 
 // Honesty guard: no environment override may be present in the clean consumer.
 assert.equal(process.env.PHYSX_WASM_PATH, undefined,
   "PHYSX_WASM_PATH must be unset for the automatic-WASM claim");
+const adaptiveBase = {bandwidthBytesPerSecond:1_000_000,latencyMs:20,
+  availableMemoryBytes:100_000_000,maxConcurrent:2};
+const adaptiveSmall = PhysX.assets.chooseAdaptiveDelivery({...adaptiveBase,assets:[
+  {id:"start",canonicalBytes:1000,requiredForStart:true},{id:"later",canonicalBytes:1000}]});
+const adaptiveLarge = PhysX.streaming.chooseAdaptiveDelivery({...adaptiveBase,assets:[
+  {id:"start",canonicalBytes:1000,requiredForStart:true},
+  {id:"large",canonicalBytes:20_000_000,compressedBytes:10_000_000,decodeBytesPerSecond:100_000_000}]});
+assert.equal(adaptiveSmall.mode,"eager");
+assert.equal(adaptiveLarge.mode,"progressive");
+const workerOnly = await PhysX.assets.createProgressiveDelivery({version:1,regions:[],assets:[{
+  id:"worker-only",url:"worker-only",sha256:"0".repeat(64),byteLength:1,encodedByteLength:1,encoding:"zstd"}]},
+  {fetcher:async()=>new Response(new Uint8Array([0])),zstdMode:"worker"});
+await assert.rejects(()=>workerOnly.load("worker-only"),/zstd worker decoding is unavailable/);
+
+// Exercise developer delivery controls through the installed public facade.
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+const encodedHold = Uint8Array.from({length:512}, (_,i) => (i*17)&255);
+const payloads = { hold: encodedHold, low: new TextEncoder().encode("low-priority"),
+  high: new TextEncoder().encode("urgent-priority") };
+const assets = Object.entries(payloads).map(([id,bytes]) => ({ id, url:id, sha256:digest(bytes),
+  byteLength:bytes.length, encoding:"identity", ...(id==="hold"?{encodedByteLength:bytes.length}:{}) }));
+const manifest = {version:1,assets,regions:[]};
+const cacheRows = new Map();
+const persistentCache = {
+  async get(hash) { return cacheRows.get(hash)?.slice() ?? null; },
+  async has(hash) { return cacheRows.has(hash); },
+  async put(hash,bytes) { cacheRows.set(hash,bytes.slice()); },
+  async delete(hash) { cacheRows.delete(hash); },
+  async clear() { cacheRows.clear(); },
+  async inspect() { return {entries:cacheRows.size,bytes:[...cacheRows.values()].reduce((n,b)=>n+b.length,0),budgetBytes:4096}; },
+  close() {},
+};
+let releaseHold, holdStarted;
+const holdRunning = new Promise(resolve => { holdStarted=resolve; });
+const fetchOrder = [];
+const fetcher = async (url,init) => {
+  fetchOrder.push(init.headers?.Range ? url + ":range" : url);
+  if(url==="hold" && !init.headers?.Range) {
+    holdStarted();
+    return new Response(new ReadableStream({start(controller) {
+      controller.enqueue(encodedHold.subarray(0,64));
+      releaseHold=()=>controller.error(init.signal.reason);
+      init.signal.addEventListener("abort",releaseHold,{once:true});
+    }}));
+  }
+  if(url==="hold") {
+    const start=Number(init.headers.Range.match(/bytes=(\\d+)-/)[1]);
+    return new Response(encodedHold.subarray(start),{status:206,headers:{"Content-Range":"bytes "+start+"-"+(encodedHold.length-1)+"/"+encodedHold.length}});
+  }
+  return new Response(payloads[url]);
+};
+const configured = await PhysX.assets.createProgressiveDelivery(manifest,{fetcher,maxConcurrent:1,maxPending:4,
+  cacheBudgetBytes:4096,transientBudgetBytes:1<<20,maxAssetBytes:4096,persistentCache,
+  zstdMode:"main",meshoptMode:"main",downloadRetries:2});
+const holdLoad = configured.load("hold",undefined,{priority:0});
+await holdRunning;
+const lowLoad = configured.load("low",undefined,{priority:1});
+const urgentLoad = configured.load("high",undefined,{priority:10,urgent:true});
+await Promise.all([holdLoad,lowLoad,urgentLoad]);
+assert.deepEqual(fetchOrder,["hold","high","low","hold:range"]);
+const controlsTelemetry = configured.getTelemetry();
+assert.equal(controlsTelemetry.preemptedDownloads,1);
+assert.equal(controlsTelemetry.resumedDownloads,1);
+assert.equal(controlsTelemetry.integrityFailures,0);
+assert.equal(controlsTelemetry.transientBudgetBytes,1<<20);
+const regionProvider = await PhysX.streaming.createDeliveryRegionProvider(configured,{
+  "r":{chunks:["hold"],sha256:assets[0].sha256,byteLength:encodedHold.length}},
+  {id:"public-controls",snapshotBudgetBytes:2048});
+assert.deepEqual(new Uint8Array(await regionProvider.load("r")),encodedHold);
+let forbiddenFetches=0;
+const warm = await PhysX.streaming.createProgressiveDelivery(manifest,{fetcher:async()=>{
+  forbiddenFetches++; throw new Error("persistent cache should satisfy the request");
+},persistentCache,cacheBudgetBytes:4096,transientBudgetBytes:1<<20,maxAssetBytes:4096});
+assert.deepEqual(await warm.load("hold"),encodedHold);
+assert.equal(forbiddenFetches,0);
+assert.equal(warm.getTelemetry().persistentHits,1);
+warm.clearCache();
+assert.equal(warm.getTelemetry().cacheBytes,0);
+await persistentCache.clear();
+assert.equal((await persistentCache.inspect()).entries,0);
 
 const session = await PhysX.simple.createWorld({}); // default options: auto backend
 const nativeDiscovery = await PhysX.native.discover();
@@ -119,6 +200,9 @@ process.stdout.write("RESULT_JSON:" + JSON.stringify({
   simple: { supportedControls, transform, mass, gravityScale, gravityScaleTransform, impulseVelocity, ccd, sceneCcd, sleeping, woke,
     kinematicTransform, removedAbsent },
   nativeDiscovery,
+  streamingControls: {fetchOrder, telemetry:controlsTelemetry, regionProvider:regionProvider.id,
+    warmPersistentHits:warm.getTelemetry().persistentHits, cacheEntriesAfterClear:(await persistentCache.inspect()).entries,
+    adaptiveModes:[adaptiveSmall.mode,adaptiveLarge.mode],workerOverrideRejectedWithoutWorker:true},
 }) + "\\n");
 `;
 
@@ -157,6 +241,20 @@ check("consumer ran real physics with no overrides", () => {
   assert(line, `no RESULT_JSON in consumer output:\n${consumerOut}`);
   observations = JSON.parse(line.slice("RESULT_JSON:".length));
   return "observations captured";
+});
+
+check("public streaming controls work through the installed package", () => {
+  const controls=observations?.streamingControls;
+  assert(controls, "streaming controls were not reported by the clean consumer");
+  assert(controls.telemetry.preemptedDownloads===1 && controls.telemetry.resumedDownloads===1,
+    `preemption/resume=${controls.telemetry.preemptedDownloads}/${controls.telemetry.resumedDownloads}`);
+  assert(controls.warmPersistentHits===1 && controls.cacheEntriesAfterClear===0,
+    `persistent cache hit/entries=${controls.warmPersistentHits}/${controls.cacheEntriesAfterClear}`);
+  assert(controls.regionProvider==="public-controls", `provider=${controls.regionProvider}`);
+  assert(JSON.stringify(controls.adaptiveModes)==JSON.stringify(["eager","progressive"]),
+    `adaptive=${JSON.stringify(controls.adaptiveModes)}`);
+  assert(controls.workerOverrideRejectedWithoutWorker===true, "explicit worker override did not fail closed");
+  return `urgent preemption and Range resume; adaptive=${controls.adaptiveModes.join("/")}; telemetry/cache/provider verified`;
 });
 
 check("auto backend selected WASM on Node", () => {
