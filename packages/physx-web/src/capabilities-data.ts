@@ -6,7 +6,9 @@
  * reports are never evidence; they are not cited here.
  */
 
-import type { CapabilityEntry } from "./types.js";
+import type {
+  CapabilityEntry, CapabilityMilestones, ExecutedVerification,
+} from "./types.js";
 
 export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.freeze([
   // ---- scalar WASM / upstream PhysX C ABI ---------------------------------
@@ -203,6 +205,255 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
     backend: "multi", source: "scripts/verify_chem_closure.mjs:104", gate: "OPERATION_CHEM_CLOSURE_PASS",
     limitation: "Seven required markers; re-verified against clean committed source before M31.", verified: true, chemistry: true,
   },
+
+  // ---- M31.A OPERATION APEX -------------------------------------------------
+  // The only new entry backed by a gate freshly re-executed for this audit.
+  {
+    id: "m31.a-apex", label: "M31.A host-side authoring/serialization gate (APEX)",
+    backend: "native-cuda", source: "scripts/m31-a-apex-driver.mjs:5,120",
+    gate: "PHYSX_M31_A_APEX_SDK_PASS",
+    limitation: "12/12 qualified gate contract re-executed for this audit; one in-process injected host. No full legacy regression is implied.",
+    verified: true,
+  },
+
+  // ---- M31 graphics / reconstruction markers (KNOWN, not re-executed) -------
+  {
+    id: "m31.rendering-integration", label: "M31.1 rendering integration (marker only)",
+    backend: "webgpu", source: "scripts/m31_1_rendering_integration_driver.mjs:7",
+    gate: "PHYSX_M31_1_RENDERING_INTEGRATION_PASS",
+    limitation: "Script-defined terminal contract; not re-executed by this audit. Adds no frame or timing claim.",
+    verified: false,
+  },
+  {
+    id: "m31.auxiliary-engine", label: "M31.2 auxiliary engine integration (marker only)",
+    backend: "webgpu", source: "scripts/m31_2_auxiliary_engine_driver.mjs:7",
+    gate: "PHYSX_M31_2_AUXILIARY_ENGINE_PASS",
+    limitation: "Script-defined terminal contract; not re-executed by this audit.",
+    verified: false,
+  },
+  {
+    id: "m31.ultra-showcase", label: "M31.4 ultra showcase (marker only)",
+    backend: "webgpu", source: "scripts/m31_4_ultra_showcase_driver.mjs:7",
+    gate: "PHYSX_M31_4_ULTRA_SHOWCASE_PASS",
+    limitation: "Script-defined terminal contract; not re-executed by this audit.",
+    verified: false,
+  },
+  {
+    id: "m31.reconstruction", label: "M31 reconstruction pipeline (marker only)",
+    backend: "webgpu", source: "scripts/m31_reconstruction_driver.mjs:7",
+    gate: "PHYSX_M31_RECONSTRUCTION_PASS",
+    limitation: "Script-defined terminal contract; the working DenoiserPass is exposed as EXPERIMENTAL, not promoted here.",
+    verified: false,
+  },
+  {
+    id: "m31.pathtracing-direct", label: "Direct upstream path tracing (marker only)",
+    backend: "webgpu", source: "scripts/m31_pathtracing_gate.mjs:22",
+    gate: "PHYSX_PATH_TRACING_REAL_FRAME_PASS",
+    limitation: "Drove WebGPUPathTracer without the facade; promotes no public inventory entry by itself.",
+    verified: false,
+  },
+  {
+    id: "m31.blacklist-graphics", label: "Graphics blacklist closure (marker only)",
+    backend: "webgpu", source: "scripts/verify_blacklist_graphics.mjs:29",
+    gate: "PHYSX_BLACKLIST_GRAPHICS_PASS",
+    limitation: "Structural blacklist check; not a rendered-frame or physics claim.",
+    verified: false,
+  },
+  {
+    id: "m31.ultra-graphics", label: "Ultra graphics closure (marker only)",
+    backend: "webgpu", source: "scripts/verify_ultra_graphics.mjs:24",
+    gate: "PHYSX_ULTRA_GRAPHICS_PASS",
+    limitation: "Structural ultra-graphics check; provenance flags stay false by design.",
+    verified: false,
+  },
+
+  // ---- M31.RESONANCE markers (KNOWN, not re-executed) -----------------------
+  {
+    id: "m31.resonance", label: "RESONANCE aggregate gate (marker only)",
+    backend: "webgpu", source: "scripts/m31_resonance_driver.mjs:317",
+    gate: "PHYSX_M31_RESONANCE_PASS",
+    limitation: "Aggregate marker emitted only after its five sub-gates; not re-executed by this audit.",
+    verified: false,
+  },
+  {
+    id: "m31.advanced-audio", label: "Advanced audio (marker only)",
+    backend: "webgpu", source: "scripts/m31_resonance_driver.mjs:39",
+    gate: "PHYSX_ADVANCED_AUDIO_PASS",
+    limitation: "Script-defined terminal contract; no browser-audio re-execution is claimed.",
+    verified: false,
+  },
+  {
+    id: "m31.acoustic-propagation", label: "Acoustic propagation (marker only)",
+    backend: "webgpu", source: "scripts/m31_resonance_driver.mjs:82",
+    gate: "PHYSX_ACOUSTIC_PROPAGATION_PASS",
+    limitation: "Script-defined terminal contract; approximation only, no full wave solver claim.",
+    verified: false,
+  },
+  {
+    id: "m31.asset-formats", label: "Asset format support (marker only)",
+    backend: "webgpu", source: "scripts/m31_resonance_driver.mjs:123",
+    gate: "PHYSX_ASSET_FORMATS_PASS",
+    limitation: "Script-defined terminal contract; supported-format detection is not a load guarantee.",
+    verified: false,
+  },
+  {
+    id: "m31.character-animation", label: "Character animation (marker only)",
+    backend: "webgpu", source: "scripts/m31_resonance_driver.mjs:161",
+    gate: "PHYSX_CHARACTER_ANIMATION_PASS",
+    limitation: "Script-defined terminal contract; no independent animation-quality claim.",
+    verified: false,
+  },
+  {
+    id: "m31.animation-ik-retarget", label: "Animation IK / retargeting (marker only)",
+    backend: "webgpu", source: "scripts/m31_resonance_driver.mjs:195",
+    gate: "PHYSX_ANIMATION_IK_RETARGET_PASS",
+    limitation: "Script-defined terminal contract; controller aliases are thin facades over existing managers.",
+    verified: false,
+  },
+
+  // ---- M31.B HYPERSTREAM (targeted gates and selftests executed) -------------
+  {
+    id: "m31.b.adaptive-policy", label: "Adaptive delivery policy selftest (marker only)",
+    backend: "cpu-wasm", source: "packages/physx-web/scripts/m31-b-adaptive-selftest.mjs:30",
+    gate: "M31_B_ADAPTIVE_POLICY_SELFTEST_PASS",
+    limitation: "Returns an inspectable estimate, not a transfer manager; no HTTP bundling.",
+    verified: true,
+  },
+  {
+    id: "m31.b.lossless-meshopt", label: "Meshoptimizer lossless decode selftest (marker only)",
+    backend: "cpu-wasm", source: "packages/physx-web/scripts/m31-b-meshopt-selftest.mjs:17",
+    gate: "M31_B_MESHOPT_LOSSLESS_SELFTEST_PASS",
+    limitation: "Decodes without quantization/filters using canonical-byte verification.",
+    verified: true,
+  },
+  {
+    id: "m31.b.deadline-scheduling", label: "Deadline scheduling selftest (marker only)",
+    backend: "cpu-wasm", source: "packages/physx-web/scripts/m31-b-scheduling-selftest.mjs:35",
+    gate: "M31_B_DEADLINE_SCHEDULING_SELFTEST_PASS",
+    limitation: "Prioritizes queued work only; active downloads are not preempted.",
+    verified: true,
+  },
+  {
+    id: "m31.b.bounded-upload", label: "Bounded texture upload selftest (marker only)",
+    backend: "webgpu", source: "packages/physx-web/scripts/m31-b-upload-selftest.mjs:25",
+    gate: "M31_B_BOUNDED_UPLOAD_SELFTEST_PASS",
+    limitation: "Bounded writes and browser GPU readback were verified on the reported Intel gen-12lp adapter only.",
+    verified: true,
+  },
+  {
+    id: "m31.b.runtime-cache-restart", label: "Runtime cache restart (marker only)",
+    backend: "cpu-wasm", source: "scripts/m31_b_runtime_cache_restart.mjs:29",
+    gate: "M31_B_RUNTIME_RESTART_CACHE_PASS",
+    limitation: "Two Chrome processes reused 43 immutable runtime modules; production cache headers remain host-configured.",
+    verified: true,
+  },
+  {
+    id: "m31.b.deferred-fluid", label: "Deferred fluid regression (marker only)",
+    backend: "webgpu", source: "scripts/m31_b_fluid_gate.mjs:3",
+    gate: "M31_B_DEFERRED_FLUID_REGRESSION_PASS",
+    limitation: "Defers an optional module only; regression gate preserved default behavior and actual M30 fluid stepping.",
+    verified: true,
+  },
+
+  // ---- M32 (PARTIAL; markers known, not promoted) ---------------------------
+  {
+    id: "m32.lossless-delivery", label: "M32 lossless delivery (marker only)",
+    backend: "cpu-wasm", source: "scripts/m32_3_acceptance.mjs:20",
+    gate: "PHYSX_M32_LOSSLESS_DELIVERY_PASS",
+    limitation: "Delivery-path contract only; not a physics or rendering qualification.",
+    verified: false,
+  },
+  {
+    id: "m32.progressive-streaming", label: "M32 progressive streaming (marker only)",
+    backend: "cpu-wasm", source: "scripts/m32_3_acceptance.mjs:21",
+    gate: "PHYSX_M32_PROGRESSIVE_STREAMING_PASS",
+    limitation: "Progressive-loader telemetry sums are per-operation and non-additive.",
+    verified: false,
+  },
+  {
+    id: "m32.browser-delivery", label: "M32 browser delivery (marker only)",
+    backend: "cpu-wasm", source: "scripts/m32_delivery_browser_gate.mjs:17",
+    gate: "PHYSX_M32_BROWSER_DELIVERY_PASS",
+    limitation: "Browser delivery path marker; not re-executed by this audit.",
+    verified: false,
+  },
+  {
+    id: "m32.browser-delivery-comparison", label: "M32 browser delivery comparison (marker only)",
+    backend: "cpu-wasm", source: "scripts/m32_delivery_browser_gate.mjs:38",
+    gate: "PHYSX_M32_BROWSER_DELIVERY_COMPARISON_PASS",
+    limitation: "Comparison marker; small localhost fixture does not establish large-scene targets.",
+    verified: false,
+  },
+  {
+    id: "m32.2.webgpu-profile", label: "M32.2 WebGPU profile (marker only)",
+    backend: "webgpu", source: "scripts/m32_2_webgpu_profile.mjs:3",
+    gate: "M32_2_WEBGPU_PROFILE_PASS",
+    limitation: "Profiling marker; no timing value is promoted or fabricated.",
+    verified: false,
+  },
+  {
+    id: "m32.2.webgpu-equivalence", label: "M32.2 WebGPU equivalence (marker only)",
+    backend: "webgpu", source: "scripts/m32_2_webgpu_equivalence.mjs:10",
+    gate: "M32_2_WEBGPU_EQUIVALENCE_PASS",
+    limitation: "Equivalence claim is NOT upgraded in this registry; marker only.",
+    verified: false,
+  },
+  {
+    id: "m32.2.correctness", label: "M32.2 correctness (marker only)",
+    backend: "webgpu", source: "packages/physx-web/scripts/m32-2-correctness-test.mjs:34",
+    gate: "M32_2_CORRECTNESS_PASS",
+    limitation: "Correctness claim is NOT upgraded here; marker only.",
+    verified: false,
+  },
+  {
+    id: "m32.2.restored-handle-ownership", label: "M32.2 restored handle ownership (marker only)",
+    backend: "webgpu", source: "packages/physx-web/scripts/m32-2-correctness-test.mjs:78",
+    gate: "M32_2_RESTORED_HANDLE_OWNERSHIP_PASS",
+    limitation: "Handle-ownership contract marker; no new ownership claim is promoted.",
+    verified: false,
+  },
+  {
+    id: "m32.2.webgpu-handle-contract", label: "M32.2 WebGPU handle contract (marker only)",
+    backend: "webgpu", source: "packages/physx-web/scripts/m32-2-correctness-test.mjs:65",
+    gate: "M32_2_WEBGPU_HANDLE_CONTRACT_PASS",
+    limitation: "Handle-contract marker; ownership rules are unchanged.",
+    verified: false,
+  },
+  {
+    id: "m32.3.idb-cache", label: "M32.3 IndexedDB cache (marker only)",
+    backend: "cpu-wasm", source: "scripts/m32_3_cache_gate.mjs:43",
+    gate: "M32_3_IDB_CACHE_PASS",
+    limitation: "Cache recency is eventually consistent; marker not re-executed by this audit.",
+    verified: false,
+  },
+  {
+    id: "m32.3.play-integration", label: "M32.3 play integration (marker only)",
+    backend: "cpu-wasm", source: "scripts/m32_3_play_gate.mjs:49",
+    gate: "M32_3_PLAY_INTEGRATION_PASS",
+    limitation: "Fixture-based integration marker; not a full application acceptance result.",
+    verified: false,
+  },
+  {
+    id: "m32.linux.native-cpu", label: "Linux native CPU gate (marker only)",
+    backend: "native-cuda", source: "scripts/m32_linux_verify.sh:24",
+    gate: "M32_LINUX_NATIVE_CPU_PASS",
+    limitation: "Linux shell marker; no cross-platform result is asserted here.",
+    verified: false,
+  },
+  {
+    id: "m32.linux.package", label: "Linux package gate (marker only)",
+    backend: "native-cuda", source: "scripts/m32_linux_verify.sh:34",
+    gate: "M32_LINUX_PACKAGE_PASS",
+    limitation: "Linux shell marker; no published-package claim is made by this edit.",
+    verified: false,
+  },
+  {
+    id: "m32.linux.wasm-build", label: "Linux WASM build gate (marker only)",
+    backend: "cpu-wasm", source: "scripts/m32_linux_verify.sh:41",
+    gate: "M32_LINUX_WASM_BUILD_PASS",
+    limitation: "Linux shell marker; this edit rebuilt dist only on the audited host.",
+    verified: false,
+  },
 ]);
 
 export const CHEMISTRY_VERIFIED_MASKS: Readonly<Record<string, number>> = Object.freeze({
@@ -227,6 +478,41 @@ export const CHEMISTRY_WITHHELD_NATIVE_GPU: readonly string[] = Object.freeze([
   "DEVICE_BUFFER_ABI",  // 0x2000 — proposed bit, NOT defined in header and NOT implemented
 ]);
 
+/** Audited milestone boundaries from the Full Limitations Audit. Every PASS
+ *  claim is scope-qualified and never implies a full legacy regression. */
+export const CAPABILITY_MILESTONES: CapabilityMilestones = Object.freeze({
+  m31A: "PASS within qualified scope",
+  m31B: "PARTIAL: constrained-network startup improved; streaming frame-stall target remains open",
+  m32: "PARTIAL",
+  m33: "Deferred to V1.1",
+  fullLegacyRegression: "NOT RUN",
+});
+
+/** Gates freshly re-executed for the current M31.B closure work. */
+export const FRESHLY_EXECUTED_GATES: readonly ExecutedVerification[] = Object.freeze([
+  {
+    kind: "gate",
+    marker: "PHYSX_M31_A_APEX_SDK_PASS",
+    evidence: "scripts/m31-a-apex-driver.mjs#PHYSX_M31_A_APEX_SDK_PASS",
+  },
+  {
+    kind: "gate",
+    marker: "M31_B_RUNTIME_RESTART_CACHE_PASS",
+    evidence: "scripts/m31_b_runtime_cache_restart.mjs#M31_B_RUNTIME_RESTART_CACHE_PASS",
+  },
+  {
+    kind: "gate",
+    marker: "M31_B_DEFERRED_FLUID_REGRESSION_PASS",
+    evidence: "scripts/m31_b_fluid_gate.mjs#M31_B_DEFERRED_FLUID_REGRESSION_PASS",
+  },
+]);
+
+export const VERIFICATION_POSTURE_NOTE: string =
+  "Terminal _PASS strings in drivers are KNOWN script-defined contracts, not " +
+  "execution results. API-inventory gate/selftest evidence and the named " +
+  "freshly re-run M31.B gates are recorded. The streaming frame-stall target " +
+  "remains open, and no full legacy regression was run.";
+
 export const KNOWN_LIMITATIONS: readonly string[] = Object.freeze([
   "Native CUDA chemistry evidence is a single NVIDIA MX450 (compute capability 7.5) with GRI-Mech 3.0; cross-GPU verification is an open limitation.",
   "SURFACE_KINETICS (0x20) is unclaimed on every backend, including CANTERA_ORACLE.",
@@ -239,6 +525,28 @@ export const KNOWN_LIMITATIONS: readonly string[] = Object.freeze([
   "M27 hardware timing rejects fallback/software adapters; zero-copy interop requires a registered device and fails closed for foreign devices.",
   "SIMD WASM remains opt-in and is not part of the validated release; only the scalar build is shipped.",
   "Forward-only WebGPU rewind without a checkpoint throws CapabilityError; no implicit state reconstruction is performed.",
+
+  // ---- Full Limitations Audit: milestone scope ----------------------------
+  "M31.A PASS is scoped to its 12/12 qualified gate contract only; no full legacy regression was executed or implied by that marker.",
+  "The built dist/ tree and the 0.31.0 npm tarball are present on disk; earlier claims that dist/ is absent are stale.",
+  "M31.B HYPERSTREAM is PARTIAL: constrained-network startup improved, but the streaming frame-stall target and cross-device qualification remain open.",
+  "M31.B adaptive representation selection applies only to caller-supplied identity/gzip/Zstd URLs while retaining canonical digests.",
+  "M31.B progressive-loader telemetry reports sums per operation; overlapping operations make those sums non-additive wall-clock startup time.",
+  "M31.B adaptive delivery returns an inspectable estimate and is not a transfer manager; it does not bundle HTTP requests.",
+  "M31.B cold compute-pipeline creation took 908 ms summed API time in one profiled progressive sample; per-phase steady streaming stalls remain unresolved.",
+  "M32 is PARTIAL: lossless delivery, browser-delivery comparison and Linux package paths are recorded; WebGPU equivalence/correctness claims are not upgraded here.",
+  "M33 is deferred to V1.1; no M33 capability is advertised in this inventory.",
+  "Full legacy regression: NOT RUN. No unqualified PASS is inferred from a public symbol resolving.",
+
+  // ---- Full Limitations Audit: individually recorded unresolved routes ----
+  "joints.status is MISSING BINDING on cpu-wasm: upstream joint construction exists but no safe browser binding is exposed.",
+  "vehicles.status is MISSING BINDING on cpu-wasm: no typed vehicle controller binding is exposed in the browser package.",
+  "destruction.status is BACKEND UNSUPPORTED on native-cuda: Blast is a native SDK with no verified browser gate.",
+  "effects.hardwareRayTracing is BACKEND UNSUPPORTED on webgpu: no RTX/DXR backend is implemented or measured; symbol resolution alone is not evidence.",
+
+  // ---- Full Limitations Audit: verification honesty ----------------------
+  "A terminal _PASS string found in a driver is a script-defined contract (a KNOWN marker), not proof that the gate executed; only real gate/selftest evidence counts as executed.",
+  "No measured GPU frame time, GPU memory or denoise timing is fabricated; unmeasured values remain null in the API inventory.",
 ]);
 
 /** Exact terminal markers defined by real gate scripts (quoted, not invented). */
@@ -271,4 +579,49 @@ export const GATE_MARKERS: readonly string[] = Object.freeze([
   "PHYSX_TCHEM_NATIVE_GPU_PASS",
   "PXW_CHEM_PUBLIC_API_CUDA_PASS",
   "OPERATION_CHEM_CLOSURE_PASS",
+
+  // ---- M31.A / M31 graphics / RESONANCE / M31.B / M32 ----------------------
+  // These are script-defined terminal contracts. Their presence here means the
+  // literal marker is real and grounded in a driver, NOT that the gate ran.
+  "PHYSX_M31_A_APEX_SDK_PASS",
+  "PHYSX_M31_1_RENDERING_INTEGRATION_PASS",
+  "PHYSX_M31_2_AUXILIARY_ENGINE_PASS",
+  "PHYSX_M31_4_ULTRA_SHOWCASE_PASS",
+  "PHYSX_M31_RECONSTRUCTION_PASS",
+  "PHYSX_PATH_TRACING_REAL_FRAME_PASS",
+  "PHYSX_PATH_TRACING_PUBLIC_ROUTE_PASS",
+  "PHYSX_GRAPHICS_SURFACE_FRAMES_PASS",
+  "PHYSX_OIDN_WEBGPU_FRAME_PASS",
+  "PHYSX_VOLUMETRIC_CLOUDS_PASS",
+  "PHYSX_ATMOSPHERIC_TRANSPORT_PASS",
+  "PHYSX_CONTACT_SHADOWS_PASS",
+  "PHYSX_ULTRA_GRAPHICS_PASS",
+  "PHYSX_BLACKLIST_GRAPHICS_PASS",
+  "PHYSX_M31_RESONANCE_PASS",
+  "PHYSX_ADVANCED_AUDIO_PASS",
+  "PHYSX_ACOUSTIC_PROPAGATION_PASS",
+  "PHYSX_ASSET_FORMATS_PASS",
+  "PHYSX_CHARACTER_ANIMATION_PASS",
+  "PHYSX_ANIMATION_IK_RETARGET_PASS",
+  "M31_B_ADAPTIVE_POLICY_SELFTEST_PASS",
+  "M31_B_MESHOPT_LOSSLESS_SELFTEST_PASS",
+  "M31_B_DEADLINE_SCHEDULING_SELFTEST_PASS",
+  "M31_B_BOUNDED_UPLOAD_SELFTEST_PASS",
+  "M31_B_RUNTIME_RESTART_CACHE_PASS",
+  "M31_B_DEFERRED_FLUID_REGRESSION_PASS",
+  "RUNTIME_CACHE_RESTART_PASS",
+  "PHYSX_M32_LOSSLESS_DELIVERY_PASS",
+  "PHYSX_M32_PROGRESSIVE_STREAMING_PASS",
+  "PHYSX_M32_BROWSER_DELIVERY_PASS",
+  "PHYSX_M32_BROWSER_DELIVERY_COMPARISON_PASS",
+  "M32_2_WEBGPU_PROFILE_PASS",
+  "M32_2_WEBGPU_EQUIVALENCE_PASS",
+  "M32_2_CORRECTNESS_PASS",
+  "M32_2_RESTORED_HANDLE_OWNERSHIP_PASS",
+  "M32_2_WEBGPU_HANDLE_CONTRACT_PASS",
+  "M32_3_IDB_CACHE_PASS",
+  "M32_3_PLAY_INTEGRATION_PASS",
+  "M32_LINUX_NATIVE_CPU_PASS",
+  "M32_LINUX_PACKAGE_PASS",
+  "M32_LINUX_WASM_BUILD_PASS",
 ]);

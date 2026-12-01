@@ -50,10 +50,13 @@ listed here as supported should be treated as unverified.
 - **Distinct code paths must not be conflated.** The synchronous native/WASM C
   ABI, the TypeScript cwrap facade, and the WebGPU backend are separate; none
   is a wrapper around another.
-- **The built `dist/` directory was absent at the audited tree** (HEAD
-  `95e9d53aedc9872a3938901d239c9b46d7798681`). The declared export subpaths
-  point into `dist/`, so runtime behavior must be confirmed against a real
-  published build.
+- **The built `dist/` tree is present on disk** at the audited tree (HEAD
+  `6d0c5b3352c908130bf95b2bc5a829415b08860d`): 143 files, including
+  `dist/index.js`, `dist/api-inventory.js` and generated `.d.ts` output. The
+  `0.31.0` npm tarball is also present at `build/npm/physx-web-0.31.0.tgz`.
+  Earlier claims that `dist/` was absent are stale. Presence is still not a
+  published-build or browser-runtime guarantee: export subpaths resolve only
+  after a real build, and this edit re-ran the build and structural verifiers.
 
 ## Graphics (OPERATION GRAPHICS CLOSURE)
 
@@ -162,17 +165,77 @@ than hidden, and none of them supports an unrestricted accuracy claim:
 For all three gates, `gpuFrameTimeMs`, `gpuMemoryBytes` and
 `denoiseReconstructionMs` stay `null`; no timing or memory value was fabricated.
 
-Scope boundaries: M32 performance/hardware tuning and M33 cross-platform
-qualification plus full legacy regression have not started. Graphics presets
-never mutate physics or chemistry; every preset is `simulationUntouched: true`
-with an empty `physicsParameterKeys`.
+Scope boundaries (Full Limitations Audit): `M31.A` is **PASS within qualified
+scope**, `M31.B` is **PARTIAL** (streaming-stall goal open), `M32` is **PARTIAL**, `M33` is **Deferred to
+V1.1**, and the **full legacy regression was NOT RUN**. Graphics presets never
+mutate physics or chemistry; every preset is `simulationUntouched: true` with an
+empty `physicsParameterKeys`.
+
+## Milestone status (Full Limitations Audit)
+
+These are the exact values in `getCapabilities().milestones`. A PASS claim is
+always scope-qualified and never implies a full legacy regression:
+
+| Milestone | Status | Meaning |
+|---|---|---|
+| M31.A | PASS within qualified scope | The 12/12 APEX gate contract was re-executed (`PHYSX_M31_A_APEX_SDK_PASS`). No full legacy regression is implied. |
+| M31.B | PARTIAL | Medium/large constrained-network first-playable gains verified; frame-stall goal, locked pre-change comparison, licensed representative assets and MX450 qualification remain open. |
+| M32 | PARTIAL | Lossless delivery, browser-delivery comparison and Linux package paths are recorded; WebGPU equivalence/correctness claims are not promoted here. |
+| M33 | Deferred to V1.1 | No M33 capability is advertised in this inventory. |
+| Full legacy regression | NOT RUN | No unqualified PASS is inferred from a public symbol resolving. |
+
+API inventory counts are derived directly from the entries and exposed as
+`getApiInventory().stats` (mirrored in `getCapabilities().stats`) — they are
+never hardcoded. At this audited tree the 142 entries break down as
+`VERIFIED CALLABLE` 81, `EXPOSED BUT NOT FULLY QUALIFIED` 35,
+`RAW UPSTREAM ACCESS` 11, `EXPERIMENTAL` 11, `MISSING BINDING` 2 and
+`BACKEND UNSUPPORTED` 2; verification kinds are gate 70, selftest 46, none 26.
+An earlier manual audit tally recorded 65/44/33; those figures were superseded
+by the derived counts and are not used by any runtime API.
+All eight declared statuses and all three exposure values are present even
+where an individual count is zero.
+
+## M31.B HYPERSTREAM (Partial)
+
+- `assets.chooseAdaptiveDelivery` and `assets.selectAdaptiveRepresentations`
+  return an inspectable estimate and rewrite only caller-supplied identity,
+  gzip or Zstandard URLs while retaining canonical digests. They are **not** a
+  transfer manager and do not bundle HTTP requests.
+- `assets.createBoundedTextureUploader`, `assets.createIndexedDBAssetCache`,
+  `assets.createProgressiveDelivery` and `streaming.createProgressiveDelivery`
+  remain `EXPOSED BUT NOT FULLY QUALIFIED`, with narrowly scoped gate evidence
+  in the API inventory. IndexedDB recency touches are eventually consistent,
+  and overlapping progressive-loader operations make telemetry sums
+  non-additive wall-clock startup time.
+- Adaptive-policy, Meshoptimizer, scheduling, uploader, persistent-cache,
+  interrupted-download, runtime-restart and deferred-fluid checks were executed
+  in this continuation. The browser benchmark, timing and remaining limitations
+  are recorded in `m31-b-hyperstream.md`. No full legacy regression was run.
+
+## Unresolved routes (recorded individually)
+
+Every missing binding and unsupported route is recorded individually, with its
+applicable backend and reason, in `getCapabilities().unsupportedRoutes` and in
+`getApiInventory().unsupportedRoutes`:
+
+| Route | Status | Backend | Reason |
+|---|---|---|---|
+| `PhysX.joints.status` | MISSING BINDING | `cpu-wasm` | Upstream joint construction exists but no safe browser binding is exposed. |
+| `PhysX.vehicles.status` | MISSING BINDING | `cpu-wasm` | No typed vehicle controller binding is exposed in the browser package. |
+| `PhysX.destruction.status` | BACKEND UNSUPPORTED | `native-cuda` | Blast is a native SDK with no verified browser gate. |
+| `PhysX.effects.hardwareRayTracing` | BACKEND UNSUPPORTED | `webgpu` | No hardware ray tracing (RTX/DXR) backend is implemented or measured; symbol resolution alone is not evidence. |
 
 ## Evidence honesty
 
 - Gate names cited throughout these docs (for example `M27_RENDER_INTEROP_PASS`,
   `M28_USER_WGSL_PHYSICS_PASS`, `PHYSX_CHEMISTRY_JACOBIAN_PASS`) are
   **script-defined terminal markers** whose literal presence was verified in
-  source. They are not execution results.
+  source. They are not execution results. `GATE_MARKERS` lists known markers
+  only; `getCapabilities().verificationPosture` separates `knownGateMarkers`
+  from `executedGates` and `executedSelftests`.
+- The APEX gate and named M31.B cache-restart, deferred-fluid, browser-cache and
+  streaming checks were executed. M31 graphics/reconstruction, RESONANCE and
+  unrelated M32 markers remain **KNOWN contracts**, not recorded runs.
 - Documented run logs predate the audited HEAD and are cited with provenance
   only; no hardware result beyond the single MX450 record is asserted.
 - The three newly resolved blocker gates were executed by their own driver
@@ -186,8 +249,14 @@ The machine-readable form of these boundaries is available as
 `KNOWN_LIMITATIONS` from `physx-web/capabilities`.
 
 ```js
-import { KNOWN_LIMITATIONS, GATE_MARKERS } from "physx-web/capabilities";
+import { KNOWN_LIMITATIONS, GATE_MARKERS, getCapabilities } from "physx-web/capabilities";
 
 console.log(KNOWN_LIMITATIONS); // explicit, extended boundaries
 console.log(GATE_MARKERS);      // script-defined markers, not results
+
+const caps = getCapabilities();
+console.log(caps.milestones);          // scope-qualified statuses
+console.log(caps.verificationPosture); // known markers vs executed evidence
+console.log(caps.stats);               // derived inventory counts
+console.log(caps.unsupportedRoutes);   // every unresolved route, individually
 ```

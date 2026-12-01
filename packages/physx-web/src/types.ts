@@ -167,6 +167,14 @@ export interface CapabilityInventory {
   readonly gateMarkers: readonly string[];
   readonly chemistryMasks: Readonly<Record<string, number>>;
   readonly chemistryWithheldNativeGpu: readonly string[];
+  /** Derived from the API inventory, never hardcoded. */
+  readonly stats: ApiInventoryStats;
+  /** Audited milestone boundaries; PASS is always scope-qualified. */
+  readonly milestones: CapabilityMilestones;
+  /** Separates script-defined marker contracts from recorded execution. */
+  readonly verificationPosture: VerificationPosture;
+  /** Every missing binding / unsupported route, individually, with backend + reason. */
+  readonly unsupportedRoutes: readonly UnsupportedRoute[];
 }
 
 /** OPERATION APEX (M31.A) — the eight honest classifications an exposed API
@@ -224,6 +232,59 @@ export interface ApiInventory {
   readonly version: string;
   readonly statuses: readonly ApiStatus[];
   readonly entries: readonly ApiInventoryEntry[];
+  /** Computed from `entries` at call time; totals cannot go stale. */
+  readonly stats: ApiInventoryStats;
+  /** Individually recorded unresolved routes with backend + reason. */
+  readonly unsupportedRoutes: readonly UnsupportedRoute[];
+}
+
+/** Counts computed directly from API inventory entries. All declared statuses,
+ *  exposures and verification kinds are present (zero when unused). */
+export interface ApiInventoryStats {
+  readonly total: number;
+  readonly byStatus: Readonly<Record<ApiStatus, number>>;
+  readonly byExposure: Readonly<Record<ApiExposure, number>>;
+  readonly byVerification: Readonly<Record<ApiVerification["kind"], number>>;
+}
+
+/** A route that cannot be qualified: either upstream exists without a safe
+ *  binding, or no backend implementation is available. */
+export interface UnsupportedRoute {
+  readonly id: string;
+  readonly path: string;
+  readonly namespace: string;
+  readonly status: "MISSING BINDING" | "BACKEND UNSUPPORTED";
+  readonly backend: BackendKind | "multi" | "none";
+  readonly reason: string;
+  readonly evidence: string;
+}
+
+/** One item of genuinely recorded verification. `marker` is non-null only for
+ *  a gate; selftests cite their script and carry no gate marker. */
+export interface ExecutedVerification {
+  readonly kind: "gate" | "selftest";
+  readonly marker: string | null;
+  readonly evidence: string;
+}
+
+/** Honesty boundary: a terminal `_PASS` string found in a driver is a KNOWN
+ *  marker (a contract), not proof that the gate ran. Only entries carrying
+ *  real gate/selftest evidence count as executed. */
+export interface VerificationPosture {
+  readonly knownGateMarkers: readonly string[];
+  readonly executedGates: readonly ExecutedVerification[];
+  readonly executedSelftests: readonly ExecutedVerification[];
+  readonly note: string;
+}
+
+/** Audited milestones. `PASS` claims are explicitly scoped and never imply a
+ *  full legacy regression. */
+export interface CapabilityMilestones {
+  readonly m31A: string;
+  readonly m31B: string;
+  readonly m32: string;
+  readonly m33: string;
+  readonly fullLegacyRegression: string;
 }
 
 /** Structural type for the advanced editor document (versioned serialization). */

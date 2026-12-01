@@ -75,3 +75,101 @@ and heat output are zero on the device, so those bits are deliberately clear.
 Jacobian, reactor, and sensitivity capability, and it is not available in the
 browser by default. `BROWSER_GPU` and `WASM_HOST` run the same generated mechanism;
 there is no distinct browser WASM-GPU chemistry route.
+
+## Capability and API-inventory route coverage
+
+Two machine-readable registries describe what is actually reachable and what is
+verified. They are separate subpath exports — do not conflate them:
+
+- `getCapabilities()` from `physx-web/capabilities` (also exported from the root
+  `physx-web` entry point) returns scope-qualified milestones, derived stats, the
+  verification posture and every unresolved route.
+- `getApiInventory()` from `physx-web/api-inventory` returns the per-route
+  exposure and verification evidence. It is **not** re-exported from
+  `physx-web` or `physx-web/capabilities`; import it from the `api-inventory`
+  subpath.
+
+```js
+import { getCapabilities } from "physx-web/capabilities";
+import { getApiInventory } from "physx-web/api-inventory";
+
+const caps = getCapabilities();
+const inventory = getApiInventory();
+console.log(caps.milestones);        // M31.A PASS (qualified), M31.B PARTIAL, M32 PARTIAL, M33 Deferred, regression NOT RUN
+console.log(inventory.stats);        // totals computed from entries, never hardcoded
+console.log(caps.unsupportedRoutes); // one row per missing binding / unsupported route
+```
+
+### Exposure is not verification
+
+A status describes the API contract and never follows from a successful import
+or constructor call:
+
+- `VERIFIED CALLABLE` — the exact public route is qualified by its own executed
+  gate or selftest in the inventory. This is a narrow, per-route claim.
+- `EXPOSED BUT NOT FULLY QUALIFIED` — the symbol is reachable on the public
+  facade, but no real-frame gate has qualified that exact route. Aliases and
+  thin declarative front-ends stay here even though they resolve at runtime.
+- `RAW UPSTREAM ACCESS` — reachable only through the lazy upstream loader; not
+  a production, qualified route.
+- `EXPERIMENTAL`, `MISSING BINDING`, `BACKEND UNSUPPORTED`, `NOT INTEGRATED` and
+  `V2 DEFERRED` are recorded honestly and are never promoted by symbol presence.
+
+`getCapabilities().verificationPosture` keeps `knownGateMarkers` (script-defined
+terminal strings that exist in source) separate from `executedGates` and
+`executedSelftests` (recorded evidence). A `_PASS` string in a driver is a
+contract, not proof that the gate ran. Freshly executed evidence includes
+`PHYSX_M31_A_APEX_SDK_PASS`, the M31.B cache-restart and deferred-fluid gates,
+the packaged cache/recovery gate, and the packaged browser-streaming gate. The
+full legacy regression was **NOT RUN**.
+
+Milestone status is scope-qualified: `M31.A` PASS within qualified scope,
+`M31.B` PARTIAL (startup gain verified; frame-stall acceptance open), `M32` PARTIAL, `M33` Deferred to V1.1, full legacy regression
+NOT RUN. All counts in `stats` are derived from the inventory entries themselves
+(142 entries: `VERIFIED CALLABLE` 81, `EXPOSED BUT NOT FULLY QUALIFIED` 35,
+`RAW UPSTREAM ACCESS` 11, `EXPERIMENTAL` 11, `MISSING BINDING` 2,
+`BACKEND UNSUPPORTED` 2; verification kinds gate 70, selftest 46, none 26).
+An earlier manual audit tally recorded 65/44/33; those figures were superseded
+by the counts derived from the authoritative machine-readable entries and are
+not used by any runtime API.
+
+### Unresolved routes by backend
+
+Every missing binding and unsupported route is recorded individually, with its
+applicable backend and reason, in `getCapabilities().unsupportedRoutes` and in
+`getApiInventory().unsupportedRoutes`:
+
+| Route | Status | Backend | Reason |
+|---|---|---|---|
+| `PhysX.joints.status` | `MISSING BINDING` | `cpu-wasm` | Upstream joint construction exists but no safe browser binding is exposed. |
+| `PhysX.vehicles.status` | `MISSING BINDING` | `cpu-wasm` | No typed vehicle controller binding is exposed in the browser package. |
+| `PhysX.destruction.status` | `BACKEND UNSUPPORTED` | `native-cuda` | Blast is a native SDK with no verified browser gate. |
+| `PhysX.effects.hardwareRayTracing` | `BACKEND UNSUPPORTED` | `webgpu` | No hardware ray tracing (RTX/DXR) backend is implemented or measured; symbol resolution alone is not evidence. |
+
+### M31.B HYPERSTREAM (Partial)
+
+The adaptive-delivery routes remain `EXPOSED BUT NOT FULLY QUALIFIED`; the
+individual policy, integrity, cache, upload and browser-streaming paths now cite
+their executed selftests or gates in the API inventory. Full performance closure
+is still open because streaming frame-time spikes remain:
+
+- `PhysX.assets.chooseAdaptiveDelivery` and
+  `PhysX.assets.selectAdaptiveRepresentations` return an inspectable estimate and
+  rewrite only caller-supplied identity, gzip or Zstandard URLs while retaining
+  canonical digests. They are not a transfer manager and do not bundle HTTP
+  requests.
+- `PhysX.assets.createBoundedTextureUploader`,
+  `PhysX.assets.createIndexedDBAssetCache`,
+  `PhysX.assets.createProgressiveDelivery` and
+  `PhysX.streaming.createProgressiveDelivery` remain scoped claims, not an
+  end-to-end performance guarantee. IndexedDB recency touches are eventually
+  consistent, and overlapping
+  progressive-loader operations make telemetry sums non-additive wall-clock
+  startup time.
+
+Measured startup, frame-time, memory and hardware limits are recorded in
+`m31-b-hyperstream.md`.
+
+HYPERSTREAM selftest markers (`M31_B_*_SELFTEST_PASS`) are known script
+contracts, not recorded executions; no timing, memory or denoise value was
+fabricated for them.

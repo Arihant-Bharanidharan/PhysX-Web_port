@@ -40,7 +40,8 @@
 
 import { VERSION } from "./version.js";
 import type {
-  ApiExposure, ApiInventory, ApiInventoryEntry, ApiStatus, ApiVerification,
+  ApiExposure, ApiInventory, ApiInventoryEntry, ApiInventoryStats, ApiStatus,
+  ApiVerification, BackendKind, UnsupportedRoute,
 } from "./types.js";
 
 export const API_STATUSES: readonly ApiStatus[] = Object.freeze([
@@ -684,11 +685,67 @@ export const API_INVENTORY_ENTRIES: readonly ApiInventoryEntry[] = Object.freeze
     limitation: "SIMPLE/ADVANCED/RAW entry aliases; no separate implementation is hidden here." },
 ]);
 
+const API_EXPOSURES: readonly ApiExposure[] = Object.freeze([
+  "PUBLIC FACADE", "RAW LOADER", "STATUS ONLY",
+] as const);
+
+const VERIFICATION_KINDS: readonly ApiVerification["kind"][] = Object.freeze([
+  "gate", "selftest", "none",
+] as const);
+
+/** Explicit backend classification for each unresolved route. A missing binding
+ *  means upstream exists but no safe browser binding is exposed; a backend
+ *  unsupported route means no implementation exists on the named backend. */
+const UNSUPPORTED_ROUTE_BACKENDS: Readonly<Record<string, BackendKind>> = Object.freeze({
+  "joints.status": "cpu-wasm",
+  "vehicles.status": "cpu-wasm",
+  "destruction.status": "native-cuda",
+  "effects.hardwareRayTracing": "webgpu",
+});
+
+/** All counts are computed directly from `API_INVENTORY_ENTRIES` so totals can
+ *  never drift from the entries they describe. */
+export function computeApiInventoryStats(): ApiInventoryStats {
+  const byStatus = Object.fromEntries(API_STATUSES.map(s => [s, 0])) as Record<ApiStatus, number>;
+  const byExposure = Object.fromEntries(API_EXPOSURES.map(e => [e, 0])) as Record<ApiExposure, number>;
+  const byVerification = Object.fromEntries(
+    VERIFICATION_KINDS.map(k => [k, 0]),
+  ) as Record<ApiVerification["kind"], number>;
+
+  for (const entry of API_INVENTORY_ENTRIES) {
+    byStatus[entry.status] += 1;
+    byExposure[entry.exposure] += 1;
+    byVerification[entry.verification.kind] += 1;
+  }
+  return { total: API_INVENTORY_ENTRIES.length, byStatus, byExposure, byVerification };
+}
+
+/** One record per unresolved route, with its applicable backend and reason.
+ *  Derived from the inventory entries; the backend is an explicit classification
+ *  because the entry itself records only status + evidence. */
+export function collectUnsupportedRoutes(): readonly UnsupportedRoute[] {
+  return Object.freeze(
+    API_INVENTORY_ENTRIES
+      .filter(e => e.status === "MISSING BINDING" || e.status === "BACKEND UNSUPPORTED")
+      .map(e => ({
+        id: e.id,
+        path: e.path,
+        namespace: e.namespace,
+        status: e.status as "MISSING BINDING" | "BACKEND UNSUPPORTED",
+        backend: UNSUPPORTED_ROUTE_BACKENDS[e.id] ?? "none",
+        reason: e.limitation,
+        evidence: e.verification.evidence,
+      })),
+  );
+}
+
 export function getApiInventory(): ApiInventory {
   return {
     format: "physx-web-api-inventory-v1",
     version: VERSION,
     statuses: API_STATUSES,
     entries: API_INVENTORY_ENTRIES,
+    stats: computeApiInventoryStats(),
+    unsupportedRoutes: collectUnsupportedRoutes(),
   };
 }

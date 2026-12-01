@@ -254,17 +254,22 @@ if (caps) {
     return `${caps.GATE_MARKERS.length} gate markers`;
   });
 
-  check("every inventory entry cites production evidence", () => {
+  check("capability inventory evidence and verification status are explicit", () => {
     const inventory = caps.getCapabilities();
     assert(inventory.entries.length > 0, "empty inventory");
+    let verified = 0;
     for (const entry of inventory.entries) {
       assert(/^[\w./-]+\.(?:h|js|mjs|py|c|cpp|sh|ts):\d+(?:[,\-]\d+)*$/.test(entry.source),
         `entry ${entry.id} has non-production source: ${entry.source}`);
       assert(entry.gate && entry.limitation && typeof entry.verified === "boolean",
         `entry ${entry.id} is incomplete`);
-      assert(entry.verified === true, `entry ${entry.id} is not verified`);
+      if (entry.verified) verified++;
     }
-    return `${inventory.entries.length} entries, all verified with file:line citations`;
+    assert(inventory.stats.total > 0 && inventory.unsupportedRoutes.length > 0,
+      "derived API inventory counts or unsupported routes are missing");
+    assert(inventory.verificationPosture.knownGateMarkers.length === caps.GATE_MARKERS.length,
+      "known gate marker posture is incomplete");
+    return `${inventory.entries.length} entries cited; ${verified} marked verified, ${inventory.entries.length-verified} explicitly unverified`;
   });
 }
 
