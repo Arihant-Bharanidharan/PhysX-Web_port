@@ -46,12 +46,16 @@ export async function discoverBackends(): Promise<BackendReport[]> {
 
   // 2. WASM — real upstream PhysX WASM runtime presence (scalar build).
   const wasmAvailable = typeof WebAssembly !== "undefined";
+  const scope = globalThis as { process?: { versions?: { node?: string } } };
+  const onNode = typeof scope.process?.versions?.node === "string";
   reports.push({
     kind: "cpu-wasm",
     selection: "wasm",
     available: wasmAvailable,
     reason: wasmAvailable
-      ? "Scalar WASM runtime present; Node consumers must inject wasmFactory (fetch(file://) is unusable)."
+      ? onNode
+        ? "Scalar WASM runtime present; Node loads the packaged binary automatically via fs (override: wasmBinary / wasmFactory / PHYSX_WASM_PATH)."
+        : "Scalar WASM runtime present with its co-located binary."
       : "WebAssembly is not available in this runtime.",
     capabilities: { backend: "cpu-wasm", available: wasmAvailable },
   });

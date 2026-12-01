@@ -103,6 +103,9 @@ const required = [
   "dist/sdk.js", "dist/sdk.d.ts",
   "dist/session.js", "dist/session.d.ts",
   "dist/api-inventory.js", "dist/api-inventory.d.ts",
+  // Node automatic WASM initialization: a Node-ONLY helper loaded dynamically
+  // by wasm-runtime.js. Kept out of browser frontends and package browser maps.
+  "dist/node-wasm.js", "dist/node-wasm.d.ts",
   // OPERATION APEX (M31.A): declarative typed scene configuration entry.
   "dist/scene-config.js", "dist/scene-config.d.ts",
   // OPERATION RESONANCE: real Web Audio buses, headless acoustic propagation,

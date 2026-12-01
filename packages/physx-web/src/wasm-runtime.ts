@@ -44,18 +44,38 @@ function bind(module: WasmModuleLike, name: string, signature: string[]): Native
   throw new CapabilityError("wasm.abi", `C ABI export pxw${name} is missing from the WASM module`);
 }
 
-/** Instantiate the real WASM module. In browsers the glue resolves the
- *  co-located binary via import.meta.url; Node consumers must inject a factory
- *  that reads the binary with fs and passes `wasmBinary` (fetch(file://) fails). */
+function isNodeRuntime(): boolean {
+  const scope = globalThis as { process?: { versions?: { node?: string } } };
+  return typeof scope.process?.versions?.node === "string";
+}
+
+/** Instantiate the real WASM module.
+ *  - Advanced override: an injected `wasmFactory` always wins.
+ *  - Node: the co-located binary is read with fs by the dynamically imported
+ *    `node-wasm.js` helper and passed to the SAME upstream glue as `wasmBinary`
+ *    (fetch(file://) is unusable there). No factory injection is required.
+ *  - Browser: the glue resolves the binary via import.meta.url as before. */
 export async function instantiateWasm(options: PhysicsOptions): Promise<WasmModuleLike> {
   if (options.wasmFactory) return options.wasmFactory();
+  if (isNodeRuntime()) {
+    try {
+      const { createNodeWasmFactory } = await import("./node-wasm.js");
+      return await createNodeWasmFactory(options.wasmBinary)();
+    } catch (error) {
+      throw new BackendUnavailableError(
+        "wasm",
+        `automatic Node WASM initialization failed: ${describe(error)}. ` +
+        `Set PHYSX_WASM_PATH or pass wasmBinary / wasmFactory to createPhysics().`,
+      );
+    }
+  }
   try {
     const glue = await loadModule<WasmGlueModule>(VENDOR.wasmGlue);
     return await glue.default({});
   } catch (error) {
     throw new BackendUnavailableError(
       "wasm",
-      `real WASM module could not be instantiated; inject wasmFactory reading the binary via fs: ${describe(error)}`,
+      `real WASM module could not be instantiated: ${describe(error)}`,
     );
   }
 }

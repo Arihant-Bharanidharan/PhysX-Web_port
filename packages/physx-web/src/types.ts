@@ -79,8 +79,13 @@ export interface PhysicsOptions {
   device?: object;
   /** REQUIRED when backend === "native". */
   nativeHost?: NativePhysicsHost;
-  /** Optional injected real WASM module factory (required for Node WASM path). */
+  /** Advanced override: injected real WASM module factory. Takes precedence
+   *  over automatic browser/Node discovery when present. */
   wasmFactory?: () => Promise<WasmModuleLike>;
+  /** Advanced override: explicit real WASM binary bytes. On Node the packaged
+   *  binary is read automatically when this is omitted (PHYSX_WASM_PATH can
+   *  redirect that read); browsers keep using the glue's import.meta.url. */
+  wasmBinary?: Uint8Array;
 }
 
 export interface BackendReport {

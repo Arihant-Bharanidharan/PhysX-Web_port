@@ -161,6 +161,36 @@ check("browser entries have no Node builtins or absolute paths", () => {
   return `${BROWSER_FILES.length} files clean`;
 });
 
+check("Node WASM helper is emitted and Node-only", () => {
+  for (const file of ["dist/node-wasm.js", "dist/node-wasm.d.ts"]) {
+    assert(existsSync(join(root, file)), `missing ${file}`);
+  }
+  const nodeText = readFileSync(join(root, "dist/node-wasm.js"), "utf8");
+  assert(/["']node:fs\/promises["']/.test(nodeText),
+    "node-wasm.js must read the packaged binary via node:fs/promises");
+  assert(nodeText.includes("wasmBinary"),
+    "node-wasm.js must hand the real binary to the upstream glue as wasmBinary");
+  assert(nodeText.includes("physx-web.wasm"),
+    "node-wasm.js must resolve the co-located real WASM binary");
+
+  // Node builtins must never leak into any other top-level dist entry.
+  const builtin = /["']node:[a-z_]+["']/;
+  for (const name of readdirSync(join(root, "dist"))) {
+    if (!name.endsWith(".js") || name === "node-wasm.js") continue;
+    const text = readFileSync(join(root, "dist", name), "utf8");
+    assert(!builtin.test(text), `Node builtin leaked into dist/${name}`);
+  }
+  return "node-wasm.js isolated; no Node builtins in other dist entries";
+});
+
+check("wasm-runtime imports the Node helper dynamically only", () => {
+  const text = readFileSync(join(root, "dist/wasm-runtime.js"), "utf8");
+  assert(text.includes('import("./node-wasm.js")'), "missing dynamic Node helper import");
+  assert(!/\bfrom\s*["']\.\/node-wasm\.js["']/.test(text),
+    "static Node helper import in the browser-facing wasm-runtime entry");
+  return "dynamic-only Node helper import; browser path unchanged";
+});
+
 check("chemistry bridge is only dynamically imported", () => {
   const file = join(root, "dist/vendor/platform/web/pxw_chemistry_advanced.js");
   const lines = readFileSync(file, "utf8").split(/\r?\n/);
