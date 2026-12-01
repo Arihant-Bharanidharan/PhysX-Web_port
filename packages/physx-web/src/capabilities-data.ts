@@ -493,7 +493,7 @@ export const CHEMISTRY_WITHHELD_NATIVE_GPU: readonly string[] = Object.freeze([
 export const CAPABILITY_MILESTONES: CapabilityMilestones = Object.freeze({
   m31A: "PASS within qualified scope",
   m31B: "PARTIAL: constrained-network startup improved; streaming frame-stall target remains open",
-  m31C: "PARTIAL: packaged scalar-WASM SIMPLE controls plus mesh/material/filter/overlap/fixed/revolute routes pass; compound colliders, SIMD/threaded WASM, native execution, GPU telemetry, surface/device chemistry, atmospheric controls and Linux qualification remain open",
+  m31C: "PARTIAL: packaged scalar-WASM SIMPLE controls plus mesh/material/filter/overlap/fixed/revolute routes pass; compound colliders, SIMD/threaded WASM, native execution, GPU telemetry, surface/device chemistry and Linux qualification remain open; atmospheric numerical controls now pass their real-WebGPU regeneration and convergence gate",
   m32: "PARTIAL",
   m33: "Deferred to V1.1",
   fullLegacyRegression: "NOT RUN",

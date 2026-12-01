@@ -180,7 +180,7 @@ always scope-qualified and never implies a full legacy regression:
 |---|---|---|
 | M31.A | PASS within qualified scope | The 12/12 APEX gate contract was re-executed (`PHYSX_M31_A_APEX_SDK_PASS`). No full legacy regression is implied. |
 | M31.B | PARTIAL | Medium/large constrained-network first-playable gains verified; frame-stall goal, locked pre-change comparison, licensed representative assets and MX450 qualification remain open. |
-| M31.C | PARTIAL | Packaged scalar Node WASM and 21 WASM SIMPLE body controls pass the clean-consumer gate. Native discovery reports artifacts but does not load or qualify CUDA. Full SIMPLE shape/material/filter/query/joint coverage, adaptive execution qualification, GPU telemetry, SIMD/threaded WASM, surface kinetics, device-buffer ABI and atmosphere numerical controls remain incomplete or unqualified. |
+| M31.C | PARTIAL | Packaged scalar Node WASM and 21 WASM SIMPLE body controls pass the clean-consumer gate. Native discovery reports artifacts but does not load or qualify CUDA. Atmospheric numerical controls now pass real-WebGPU regeneration and convergence checks, while full SIMPLE compound coverage, adaptive execution qualification, GPU telemetry, SIMD/threaded WASM, surface kinetics, device-buffer ABI and Linux source-build qualification remain incomplete or unqualified. |
 | M32 | PARTIAL | Lossless delivery, browser-delivery comparison and Linux package paths are recorded; WebGPU equivalence/correctness claims are not promoted here. |
 | M33 | Deferred to V1.1 | No M33 capability is advertised in this inventory. |
 | Full legacy regression | NOT RUN | No unqualified PASS is inferred from a public symbol resolving. |
