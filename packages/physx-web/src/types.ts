@@ -104,6 +104,38 @@ export interface TriangleMeshDesc {
   readonly indices: ArrayLike<number>;
 }
 
+/** Vertices used by the upstream PhysX convex cooker. The C ABI computes the
+ * convex hull; static convex meshes and dynamic convex bodies are supported. */
+export interface ConvexMeshDesc {
+  readonly vertices: ArrayLike<number>;
+  readonly mode?: "static" | "dynamic";
+  readonly density?: number;
+  readonly position?: Vec3;
+}
+
+export interface PhysicsMaterialDesc {
+  readonly staticFriction: number;
+  readonly dynamicFriction: number;
+  readonly restitution: number;
+}
+
+export interface MaterialHandle {
+  readonly id: number;
+  readonly generation: number;
+  readonly kind: "material";
+}
+
+export interface JointHandle {
+  readonly id: number;
+  readonly generation: number;
+  readonly kind: "joint";
+}
+
+export interface OverlapResult {
+  readonly hit: boolean;
+  readonly body: BodyHandle | null;
+}
+
 export interface BodyDesc {
   position?: Vec3;
   rotation?: Quat;
@@ -189,6 +221,18 @@ export interface PhysicsSession {
   getCCD?(handle: BodyHandle): Promise<boolean>;
   getSceneCCD?(): Promise<boolean>;
   setTrigger?(handle: BodyHandle, enabled: boolean): Promise<void>;
+  /** Real upstream cooking/material/query/joint routes where the selected
+   * backend exposes the corresponding C ABI. Missing methods fail closed. */
+  addTriangleMesh?(desc: TriangleMeshDesc): Promise<BodyHandle>;
+  addConvexMesh?(desc: ConvexMeshDesc): Promise<BodyHandle>;
+  createMaterial?(desc: PhysicsMaterialDesc): Promise<MaterialHandle>;
+  destroyMaterial?(material: MaterialHandle): Promise<void>;
+  setMaterial?(body: BodyHandle, material: MaterialHandle): Promise<void>;
+  setCollisionFilter?(body: BodyHandle, group: number, mask: number): Promise<void>;
+  overlapSphere?(center: Vec3, radius: number): Promise<OverlapResult>;
+  createFixedJoint?(first: BodyHandle, second: BodyHandle): Promise<JointHandle>;
+  createRevoluteJoint?(first: BodyHandle, second: BodyHandle): Promise<JointHandle>;
+  destroyJoint?(joint: JointHandle): Promise<void>;
 }
 
 export interface CapabilityEntry {

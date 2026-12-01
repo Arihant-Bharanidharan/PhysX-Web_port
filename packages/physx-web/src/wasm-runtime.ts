@@ -12,6 +12,7 @@ import { loadModule, VENDOR } from "./loader.js";
 import type { WasmGlueModule } from "./loader.js";
 import type {
   BackendReport,
+  ConvexMeshDesc,
   TriangleMeshDesc,
   BodyDesc,
   BodyHandle,
@@ -21,6 +22,10 @@ import type {
   PhysicsOptions,
   PhysicsSession,
   Quat,
+  JointHandle,
+  MaterialHandle,
+  OverlapResult,
+  PhysicsMaterialDesc,
   QueryHit,
   Vec3,
   WasmModuleLike,
@@ -105,6 +110,8 @@ export class WasmSession implements PhysicsSession {
   private handleLookupRevision = -1;
   private handleLookup = new Map<number, BodyHandle>();
   private readonly checkpoints = new CheckpointTable();
+  private readonly materialHandles = new HandleTable<number>();
+  private readonly jointHandles = new HandleTable<number>();
   private readonly world: number;
   private disposed = false;
   private scratchPointer = 0;
@@ -148,6 +155,16 @@ export class WasmSession implements PhysicsSession {
   private readonly getBodyCCD: NativeFn;
   private readonly getSceneCCDAbi: NativeFn;
   private readonly setBodyTrigger: NativeFn;
+  private readonly createConvexMesh: NativeFn;
+  private readonly createDynamicConvexMesh: NativeFn;
+  private readonly createMaterialAbi: NativeFn;
+  private readonly destroyMaterialAbi: NativeFn;
+  private readonly setBodyMaterialAbi: NativeFn;
+  private readonly setBodyFilterAbi: NativeFn;
+  private readonly overlapSphereAbi: NativeFn;
+  private readonly createFixedJointAbi: NativeFn;
+  private readonly createRevoluteJointAbi: NativeFn;
+  private readonly destroyJointAbi: NativeFn;
 
   constructor(module: WasmModuleLike, detail: BackendReport, gravity: Vec3) {
     this.module = module;
@@ -189,6 +206,16 @@ export class WasmSession implements PhysicsSession {
     this.getBodyCCD = bind(module, "pxwGetBodyCCD", nums(2));
     this.getSceneCCDAbi = bind(module, "pxwGetSceneCCD", nums(1));
     this.setBodyTrigger = bind(module, "pxwSetBodyTrigger", nums(3));
+    this.createConvexMesh = bind(module, "pxwCreateConvexMesh", nums(3));
+    this.createDynamicConvexMesh = bind(module, "pxwCreateDynamicConvexMesh", nums(4));
+    this.createMaterialAbi = bind(module, "pxwCreateMaterial", nums(4));
+    this.destroyMaterialAbi = bind(module, "pxwDestroyMaterial", nums(2));
+    this.setBodyMaterialAbi = bind(module, "pxwSetBodyMaterial", nums(3));
+    this.setBodyFilterAbi = bind(module, "pxwSetBodyFilter", nums(4));
+    this.overlapSphereAbi = bind(module, "pxwOverlapSphere", nums(4));
+    this.createFixedJointAbi = bind(module, "pxwCreateFixedJoint", nums(3));
+    this.createRevoluteJointAbi = bind(module, "pxwCreateRevoluteJoint", nums(3));
+    this.destroyJointAbi = bind(module, "pxwDestroyJoint", nums(2));
     this.world = this.createWorld(gravity[0], gravity[1], gravity[2]);
     if (!this.world) throw new CapabilityError("wasm.world", "pxwCreateWorld returned a null world handle");
   }
@@ -359,6 +386,112 @@ export class WasmSession implements PhysicsSession {
     } finally {
       this.releaseScratch(pointer);
     }
+  }
+
+  /** Cook a convex hull with PhysX and create a static or dynamic mesh body. */
+  async addConvexMesh(desc: ConvexMeshDesc): Promise<BodyHandle> {
+    this.assertAlive();
+    const vertices = desc.vertices;
+    const vertexCount = Math.floor(vertices.length / 3);
+    if (vertexCount < 4 || vertexCount > 100000 || vertices.length !== vertexCount * 3) {
+      throw new CapabilityError("wasm.addConvexMesh", "vertex count must be 4..100000 xyz points");
+    }
+    for (let i = 0; i < vertices.length; i += 1) {
+      if (!Number.isFinite(vertices[i])) throw new CapabilityError("wasm.addConvexMesh", "vertex coordinates must be finite");
+    }
+    const density = desc.density ?? 1;
+    if (desc.mode === "dynamic" && (!(density > 0) || !Number.isFinite(density))) {
+      throw new CapabilityError("wasm.addConvexMesh", "dynamic convex density must be finite and positive");
+    }
+    const pointer = this.scratch(vertices.length * 4);
+    try {
+      const heap = this.heapF32();
+      for (let i = 0; i < vertices.length; i += 1) heap[pointer / 4 + i] = vertices[i];
+      const body = desc.mode === "dynamic"
+        ? this.createDynamicConvexMesh(this.world, pointer, vertexCount, density)
+        : this.createConvexMesh(this.world, pointer, vertexCount);
+      if (!body) throw new CapabilityError("wasm.addConvexMesh", "PhysX convex cooking failed");
+      try {
+        if (desc.position && (desc.position[0] !== 0 || desc.position[1] !== 0 || desc.position[2] !== 0)) {
+          const pose = this.scratch(28);
+          try {
+            this.writeVec3(pose, desc.position, "wasm.addConvexMesh");
+            this.writeQuat(pose + 12, [0, 0, 0, 1], "wasm.addConvexMesh");
+            this.assertResult("wasm.addConvexMesh.position", this.setBodyTransform(this.world, body, pose, pose + 12, 1));
+          } finally { this.releaseScratch(pose); }
+        }
+        return this.handles.create(body, "convex-mesh");
+      } catch (error) {
+        this.destroyBody(this.world, body);
+        throw error;
+      }
+    } finally { this.releaseScratch(pointer); }
+  }
+
+  async createMaterial(desc: PhysicsMaterialDesc): Promise<MaterialHandle> {
+    this.assertAlive();
+    const { staticFriction, dynamicFriction, restitution } = desc;
+    if (![staticFriction, dynamicFriction, restitution].every(Number.isFinite) ||
+        staticFriction < 0 || dynamicFriction < 0 || restitution < 0 || restitution > 1) {
+      throw new CapabilityError("wasm.createMaterial", "friction must be finite and nonnegative; restitution must be in [0, 1]");
+    }
+    const value = this.createMaterialAbi(this.world, staticFriction, dynamicFriction, restitution);
+    if (!value) throw new CapabilityError("wasm.createMaterial", "pxwCreateMaterial failed");
+    return this.materialHandles.create(value, "material") as MaterialHandle;
+  }
+
+  async destroyMaterial(material: MaterialHandle): Promise<void> {
+    this.assertAlive();
+    const value = this.materialHandles.get(material);
+    this.assertResult("wasm.destroyMaterial", this.destroyMaterialAbi(this.world, value));
+    this.materialHandles.remove(material);
+  }
+
+  async setMaterial(body: BodyHandle, material: MaterialHandle): Promise<void> {
+    this.assertAlive();
+    this.assertResult("wasm.setMaterial", this.setBodyMaterialAbi(this.world, this.handles.get(body), this.materialHandles.get(material)));
+  }
+
+  async setCollisionFilter(body: BodyHandle, group: number, mask: number): Promise<void> {
+    this.assertAlive();
+    if (!Number.isInteger(group) || group < 0 || group >= 32 || !Number.isInteger(mask) || mask < 0 || mask > 0xffffffff) {
+      throw new CapabilityError("wasm.setCollisionFilter", "group must be in [0, 31] and mask must be uint32");
+    }
+    this.assertResult("wasm.setCollisionFilter", this.setBodyFilterAbi(this.world, this.handles.get(body), group, mask));
+  }
+
+  async overlapSphere(center: Vec3, radius: number): Promise<OverlapResult> {
+    this.assertAlive();
+    if (!(radius > 0) || !Number.isFinite(radius)) throw new CapabilityError("wasm.overlapSphere", "radius must be finite and positive");
+    const pointer = this.scratch(36);
+    try {
+      this.writeVec3(pointer + 36, center, "wasm.overlapSphere");
+      this.assertResult("wasm.overlapSphere", this.overlapSphereAbi(this.world, radius, pointer + 36, pointer));
+      const words = this.heapU32();
+      const hit = words[pointer / 4] !== 0;
+      const rawBody = words[pointer / 4 + 1];
+      return Object.freeze({ hit, body: hit && rawBody ? this.cValueToHandle().get(rawBody) ?? null : null });
+    } finally { this.releaseScratch(pointer); }
+  }
+
+  private createJoint(operation: NativeFn, first: BodyHandle, second: BodyHandle, kind: string): JointHandle {
+    const raw = operation(this.world, this.handles.get(first), this.handles.get(second));
+    if (!raw) throw new CapabilityError(`wasm.${kind}`, `PhysX ${kind} creation failed`);
+    return this.jointHandles.create(raw, "joint") as JointHandle;
+  }
+
+  async createFixedJoint(first: BodyHandle, second: BodyHandle): Promise<JointHandle> {
+    this.assertAlive(); return this.createJoint(this.createFixedJointAbi, first, second, "createFixedJoint");
+  }
+
+  async createRevoluteJoint(first: BodyHandle, second: BodyHandle): Promise<JointHandle> {
+    this.assertAlive(); return this.createJoint(this.createRevoluteJointAbi, first, second, "createRevoluteJoint");
+  }
+
+  async destroyJoint(joint: JointHandle): Promise<void> {
+    this.assertAlive();
+    this.assertResult("wasm.destroyJoint", this.destroyJointAbi(this.world, this.jointHandles.get(joint)));
+    this.jointHandles.remove(joint);
   }
 
   async removeBody(handle: BodyHandle): Promise<void> {
@@ -650,6 +783,8 @@ export class WasmSession implements PhysicsSession {
     this.disposed = true;
     this.checkpoints.clear();
     this.handles.clear();
+    this.materialHandles.clear();
+    this.jointHandles.clear();
     this.handleLookup.clear();
     try {
       this.destroyWorld(this.world);

@@ -65,7 +65,10 @@ import * as editor from "./editor.js";
 import * as project from "./project.js";
 import * as chemistry from "./chemistry.js";
 
-import type { NativeAuthoringHost, PhysicsOptions, PhysicsSession, Vec3 } from "./types.js";
+import type {
+  ConvexMeshDesc, JointHandle, MaterialHandle, NativeAuthoringHost, PhysicsMaterialDesc,
+  PhysicsOptions, PhysicsSession, TriangleMeshDesc, Vec3,
+} from "./types.js";
 
 type AnyRecord = Record<string, any>;
 
@@ -220,6 +223,9 @@ const simpleRoutes = Object.freeze({
   createWorld: createPhysics,
   addBox: (session: PhysicsSession, desc: AnyRecord) => session.addBox(desc as any),
   addSphere: (session: PhysicsSession, desc: AnyRecord) => session.addSphere(desc as any),
+  addCapsule: (session: PhysicsSession, desc: AnyRecord) => session.addCapsule(desc as any),
+  addTriangleMesh: (session: PhysicsSession, desc: TriangleMeshDesc) => simpleFeature(session, "addTriangleMesh", desc),
+  addConvexMesh: (session: PhysicsSession, desc: ConvexMeshDesc) => simpleFeature(session, "addConvexMesh", desc),
   addGround: (session: PhysicsSession, desc: AnyRecord = {}) => session.addGroundPlane(desc as any),
   /** Backend-scoped controls call the real backend route when available and
    *  otherwise fail with a capability error; no JS physics fallback exists. */
@@ -249,6 +255,15 @@ const simpleRoutes = Object.freeze({
   getCCD: (session: PhysicsSession, handle: AnyRecord) => simpleControl(session, "getCCD", handle),
   getSceneCCD: (session: PhysicsSession) => simpleControl(session, "getSceneCCD"),
   setTrigger: (session: PhysicsSession, handle: AnyRecord, enabled: boolean) => simpleControl(session, "setTrigger", handle, enabled),
+  setVelocity: (session: PhysicsSession, handle: Parameters<PhysicsSession["setVelocity"]>[0], velocity: Vec3) => session.setVelocity(handle, velocity),
+  createMaterial: (session: PhysicsSession, desc: PhysicsMaterialDesc) => simpleFeature(session, "createMaterial", desc),
+  destroyMaterial: (session: PhysicsSession, material: MaterialHandle) => simpleFeature(session, "destroyMaterial", material),
+  setMaterial: (session: PhysicsSession, body: AnyRecord, material: MaterialHandle) => simpleFeature(session, "setMaterial", body, material),
+  setCollisionFilter: (session: PhysicsSession, body: AnyRecord, group: number, mask: number) => simpleFeature(session, "setCollisionFilter", body, group, mask),
+  overlapSphere: (session: PhysicsSession, center: Vec3, radius: number) => simpleFeature(session, "overlapSphere", center, radius),
+  createFixedJoint: (session: PhysicsSession, first: AnyRecord, second: AnyRecord) => simpleFeature(session, "createFixedJoint", first, second),
+  createRevoluteJoint: (session: PhysicsSession, first: AnyRecord, second: AnyRecord) => simpleFeature(session, "createRevoluteJoint", first, second),
+  destroyJoint: (session: PhysicsSession, joint: JointHandle) => simpleFeature(session, "destroyJoint", joint),
   step: (session: PhysicsSession, dt?: number) => session.step(dt),
   getBodies: (session: PhysicsSession) => session.getBodies(),
   raycast: (session: PhysicsSession, from: Vec3, to: Vec3) => session.raycast(from, to),
@@ -282,6 +297,14 @@ function simpleControl(session: PhysicsSession, name: typeof SIMPLE_CONTROL_METH
     throw new CapabilityError(`simple.${name}`, `${session.backend} does not implement this control operation`);
   }
   return method.apply(session, args);
+}
+
+function simpleFeature(session: PhysicsSession, name: keyof PhysicsSession, ...args: unknown[]): Promise<any> {
+  const method = session[name];
+  if (typeof method !== "function") {
+    throw new CapabilityError(`simple.${String(name)}`, `${session.backend} does not implement this operation`);
+  }
+  return (method as (...values: unknown[]) => Promise<unknown>).apply(session, args);
 }
 
 const rigidRoutes = Object.freeze({

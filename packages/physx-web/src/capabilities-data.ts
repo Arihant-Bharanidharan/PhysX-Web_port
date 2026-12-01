@@ -37,6 +37,11 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
     backend: "cpu-wasm", source: "bindings/c/pxw_api.h:262-290", gate: "PHYSX_WASM_SIMPLE_CONTROLS_PASS",
     limitation: "The packaged WASM consumer verified transform, mass, damping, gravity scale, forces, impulses, velocities, kinematic targets, sleep/wake, CCD, trigger and removal. Other backends expose only implemented subsets and fail closed.", verified: true,
   },
+  {
+    id: "wasm.simple-extended-cabi", label: "SIMPLE mesh cooking, materials, filtering, overlap and joints",
+    backend: "cpu-wasm", source: "bindings/c/pxw_api.h:195-230", gate: "PHYSX_SIMPLE_API_EXTENDED_PARTIAL_PASS",
+    limitation: "Functional scalar-WASM checks cover static/dynamic convex cooking, triangle cooking, real restitution response, collision-filter assignment, overlap hit mapping, and fixed/revolute joint lifecycle. Compound colliders, broader joint configuration and non-WASM implementations are not qualified.", verified: true,
+  },
 
   // ---- WebGPU core ---------------------------------------------------------
   {
@@ -488,7 +493,7 @@ export const CHEMISTRY_WITHHELD_NATIVE_GPU: readonly string[] = Object.freeze([
 export const CAPABILITY_MILESTONES: CapabilityMilestones = Object.freeze({
   m31A: "PASS within qualified scope",
   m31B: "PARTIAL: constrained-network startup improved; streaming frame-stall target remains open",
-  m31C: "PARTIAL: packaged Node WASM and WASM SIMPLE controls pass; adaptive transfer execution, GPU telemetry, SIMD/threaded WASM, chemistry, device-buffer ABI and atmospheric controls remain open",
+  m31C: "PARTIAL: packaged scalar-WASM SIMPLE controls plus mesh/material/filter/overlap/fixed/revolute routes pass; compound colliders, SIMD/threaded WASM, native execution, GPU telemetry, surface/device chemistry, atmospheric controls and Linux qualification remain open",
   m32: "PARTIAL",
   m33: "Deferred to V1.1",
   fullLegacyRegression: "NOT RUN",
@@ -522,6 +527,11 @@ export const FRESHLY_EXECUTED_GATES: readonly ExecutedVerification[] = Object.fr
     evidence: "scripts/verify-node-wasm.mjs#PHYSX_WASM_SIMPLE_CONTROLS_PASS",
   },
   {
+    kind: "gate",
+    marker: "PHYSX_SIMPLE_API_EXTENDED_PARTIAL_PASS",
+    evidence: "scripts/verify-simple-extended.mjs#PHYSX_SIMPLE_API_EXTENDED_PARTIAL_PASS",
+  },
+  {
     kind: "selftest",
     marker: null,
     evidence: "scripts/verify-node-wasm.mjs#public native discovery does not invent device availability",
@@ -541,7 +551,7 @@ export const KNOWN_LIMITATIONS: readonly string[] = Object.freeze([
   "JACOBIAN, reactors, PFR/CSTR and SENSITIVITY are advertised only by CANTERA_ORACLE (0x1fdf), which is Node-only by default.",
   "The proposed 0x2000 device-buffer-ABI bit is NOT defined in the C header and NOT implemented; this binding marshals host SoA buffers only.",
   "WebGPU SIMPLE sessions support addSphere/addGroundPlane only; addBox, addCapsule and setVelocity raise CapabilityError because the WebGPU createBody descriptor does not accept those shapes/velocity writes.",
-  "The complete SIMPLE API is not qualified: the new WASM body-control routes do not yet expose compound shapes, convex meshes, material friction/restitution, collision filters, overlap queries or supported joints through a unified convenience API. PHYSX_SIMPLE_API_COMPLETE_PASS is withheld.",
+  "The complete SIMPLE API is not qualified: scalar-WASM now exposes verified convex/triangle cooking, physics materials, collision filters, sphere overlap, fixed/revolute joints and 21 body controls. Compound colliders, additional joint controls and parity on WebGPU/native remain incomplete; PHYSX_SIMPLE_API_COMPLETE_PASS is withheld.",
   "WebGPU simulate() enforces a fixed timestep: an explicit dt other than the scene timestep is rejected rather than silently changed.",
   "Node WASM reads the packaged co-located binary with fs and automatically initializes the real upstream glue; wasmFactory and wasmBinary remain explicit overrides.",
   "Native CUDA artifact discovery reports on-disk files only. A real nativeHost remains required to initialize execution and is the authority for CUDA driver/device capabilities; discovery never launches a native binary.",
@@ -562,7 +572,7 @@ export const KNOWN_LIMITATIONS: readonly string[] = Object.freeze([
   "Full legacy regression: NOT RUN. No unqualified PASS is inferred from a public symbol resolving.",
 
   // ---- Full Limitations Audit: individually recorded unresolved routes ----
-  "joints.status is MISSING BINDING on cpu-wasm: upstream joint construction exists but no safe browser binding is exposed.",
+  "The PhysX.joints advanced module does not yet expose the full typed joint surface. Scalar-WASM SIMPLE exposes only fixed and revolute creation/destruction; drives, frames and other joint types remain unavailable there.",
   "vehicles.status is MISSING BINDING on cpu-wasm: no typed vehicle controller binding is exposed in the browser package.",
   "destruction.status is BACKEND UNSUPPORTED on native-cuda: Blast is a native SDK with no verified browser gate.",
   "effects.hardwareRayTracing is BACKEND UNSUPPORTED on webgpu: no RTX/DXR backend is implemented or measured; symbol resolution alone is not evidence.",
@@ -609,6 +619,7 @@ export const GATE_MARKERS: readonly string[] = Object.freeze([
   "PHYSX_M31_A_APEX_SDK_PASS",
   "PHYSX_NODE_AUTOMATIC_WASM_PASS",
   "PHYSX_WASM_SIMPLE_CONTROLS_PASS",
+  "PHYSX_SIMPLE_API_EXTENDED_PARTIAL_PASS",
   "PHYSX_M31_1_RENDERING_INTEGRATION_PASS",
   "PHYSX_M31_2_AUXILIARY_ENGINE_PASS",
   "PHYSX_M31_4_ULTRA_SHOWCASE_PASS",
