@@ -50,6 +50,11 @@ async function main() {
   const keys=new Set();
   addEventListener('keydown',e=>keys.add(e.key.toLowerCase()));
   addEventListener('keyup',e=>keys.delete(e.key.toLowerCase()));
+  const controlForce=()=>{
+    const x=(keys.has('d')||keys.has('arrowright')?1:0)-(keys.has('a')||keys.has('arrowleft')?1:0);
+    const z=(keys.has('s')||keys.has('arrowdown')?1:0)-(keys.has('w')||keys.has('arrowup')?1:0);
+    return [x*35,0,z*35];
+  };
   const visualRegions=new Set();
   let uploadTail=Promise.resolve();
   const loadVisual=async key=>{
@@ -130,6 +135,10 @@ async function main() {
     assert(colors.size>2,`WebGPU render target lacks visible geometry (${colors.size} colors)`);
     await background;
     const before=current;
+    dispatchEvent(new KeyboardEvent('keydown',{key:'d'}));
+    current=await frame(controlForce());
+    dispatchEvent(new KeyboardEvent('keyup',{key:'d'}));
+    assert(current.posX>before.posX,'keyboard input did not move the player');
     let collision=false, collisionVelocity=null;
     for(let i=0;i<65;i++) {
       current=await frame([8-current.linVelX,0,-current.linVelZ],true);
@@ -177,9 +186,7 @@ async function main() {
     background.catch(error=>{output.textContent=`Background load failed: ${error.message}`;});
     const loop=async()=>{
       try {
-        const x=(keys.has('d')||keys.has('arrowright')?1:0)-(keys.has('a')||keys.has('arrowleft')?1:0);
-        const z=(keys.has('s')||keys.has('arrowdown')?1:0)-(keys.has('w')||keys.has('arrowup')?1:0);
-        const p=await frame([x*35,0,z*35]);
+        const p=await frame(controlForce());
         prefetch(predict(p)).catch(error=>{output.textContent=`Prefetch failed: ${error.message}`;});
         const region=Math.max(0,Math.min(2,Math.floor(p.posX/12)));
         const ahead=p.linVelX>0 && p.posX>(region+1)*12-2 ? Math.min(2,region+1)
