@@ -176,11 +176,23 @@ check("Node WASM helper is emitted and Node-only", () => {
   // Node builtins must never leak into any other top-level dist entry.
   const builtin = /["']node:[a-z_]+["']/;
   for (const name of readdirSync(join(root, "dist"))) {
-    if (!name.endsWith(".js") || name === "node-wasm.js") continue;
+    if (!name.endsWith(".js") || name === "node-wasm.js" || name === "node-native-probe.js") continue;
     const text = readFileSync(join(root, "dist", name), "utf8");
     assert(!builtin.test(text), `Node builtin leaked into dist/${name}`);
   }
-  return "node-wasm.js isolated; no Node builtins in other dist entries";
+  const probeText = readFileSync(join(root, "dist/node-native-probe.js"), "utf8");
+  assert(/node:fs\/promises/.test(probeText), "native probe must use real Node filesystem metadata");
+  return "Node builtins confined to isolated Node-only helpers";
+});
+
+check("native artifact probe is dynamically isolated", () => {
+  for (const file of ["dist/native-discovery.js", "dist/native-discovery.d.ts", "dist/node-native-probe.js"]) {
+    assert(existsSync(join(root, file)), `missing ${file}`);
+  }
+  const discovery = readFileSync(join(root, "dist/native-discovery.js"), "utf8");
+  assert(discovery.includes('import("./node-native-probe.js")'), "native probe must be dynamically loaded");
+  assert(!/\bfrom\s*["']\.\/node-native-probe\.js["']/.test(discovery), "native probe has static import");
+  return "Node file probe dynamically loaded and device availability remains host-authoritative";
 });
 
 check("wasm-runtime imports the Node helper dynamically only", () => {

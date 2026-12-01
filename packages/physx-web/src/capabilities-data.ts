@@ -30,7 +30,12 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
   {
     id: "wasm.asset-resolution", label: "Co-located WASM glue and binary resolution",
     backend: "cpu-wasm", source: "dist/vendor/wasm/physx-web.js:9", gate: "M19_WASM_SHAPE_SNAPSHOT_PASS",
-    limitation: "new URL('physx-web.wasm', import.meta.url) needs same-origin fetch; Node consumers inject wasmFactory.", verified: true,
+    limitation: "Browsers resolve the co-located binary from import.meta.url; Node reads the packaged binary with fs and instantiates the same upstream glue. A caller-supplied wasmFactory or wasmBinary remains an override.", verified: true,
+  },
+  {
+    id: "wasm.simple-body-controls", label: "SIMPLE rigid-body controls through the upstream PhysX C ABI",
+    backend: "cpu-wasm", source: "bindings/c/pxw_api.h:262-290", gate: "PHYSX_WASM_SIMPLE_CONTROLS_PASS",
+    limitation: "The packaged WASM consumer verified transform, mass, damping, gravity scale, forces, impulses, velocities, kinematic targets, sleep/wake, CCD, trigger and removal. Other backends expose only implemented subsets and fail closed.", verified: true,
   },
 
   // ---- WebGPU core ---------------------------------------------------------
@@ -483,12 +488,13 @@ export const CHEMISTRY_WITHHELD_NATIVE_GPU: readonly string[] = Object.freeze([
 export const CAPABILITY_MILESTONES: CapabilityMilestones = Object.freeze({
   m31A: "PASS within qualified scope",
   m31B: "PARTIAL: constrained-network startup improved; streaming frame-stall target remains open",
+  m31C: "PARTIAL: packaged Node WASM and WASM SIMPLE controls pass; adaptive transfer execution, GPU telemetry, SIMD/threaded WASM, chemistry, device-buffer ABI and atmospheric controls remain open",
   m32: "PARTIAL",
   m33: "Deferred to V1.1",
   fullLegacyRegression: "NOT RUN",
 });
 
-/** Gates freshly re-executed for the current M31.B closure work. */
+/** Gates and selftests freshly re-executed for the current M31.C closure work. */
 export const FRESHLY_EXECUTED_GATES: readonly ExecutedVerification[] = Object.freeze([
   {
     kind: "gate",
@@ -505,13 +511,29 @@ export const FRESHLY_EXECUTED_GATES: readonly ExecutedVerification[] = Object.fr
     marker: "M31_B_DEFERRED_FLUID_REGRESSION_PASS",
     evidence: "scripts/m31_b_fluid_gate.mjs#M31_B_DEFERRED_FLUID_REGRESSION_PASS",
   },
+  {
+    kind: "gate",
+    marker: "PHYSX_NODE_AUTOMATIC_WASM_PASS",
+    evidence: "scripts/verify-node-wasm.mjs#PHYSX_NODE_AUTOMATIC_WASM_PASS",
+  },
+  {
+    kind: "gate",
+    marker: "PHYSX_WASM_SIMPLE_CONTROLS_PASS",
+    evidence: "scripts/verify-node-wasm.mjs#PHYSX_WASM_SIMPLE_CONTROLS_PASS",
+  },
+  {
+    kind: "selftest",
+    marker: null,
+    evidence: "scripts/verify-node-wasm.mjs#public native discovery does not invent device availability",
+  },
 ]);
 
 export const VERIFICATION_POSTURE_NOTE: string =
   "Terminal _PASS strings in drivers are KNOWN script-defined contracts, not " +
   "execution results. API-inventory gate/selftest evidence and the named " +
-  "freshly re-run M31.B gates are recorded. The streaming frame-stall target " +
-  "remains open, and no full legacy regression was run.";
+  "freshly re-run M31.B gates and the current packaged Node WASM/SIMPLE gates " +
+  "are recorded. The streaming frame-stall target remains open, and no full " +
+  "legacy regression was run.";
 
 export const KNOWN_LIMITATIONS: readonly string[] = Object.freeze([
   "Native CUDA chemistry evidence is a single NVIDIA MX450 (compute capability 7.5) with GRI-Mech 3.0; cross-GPU verification is an open limitation.",
@@ -519,9 +541,10 @@ export const KNOWN_LIMITATIONS: readonly string[] = Object.freeze([
   "JACOBIAN, reactors, PFR/CSTR and SENSITIVITY are advertised only by CANTERA_ORACLE (0x1fdf), which is Node-only by default.",
   "The proposed 0x2000 device-buffer-ABI bit is NOT defined in the C header and NOT implemented; this binding marshals host SoA buffers only.",
   "WebGPU SIMPLE sessions support addSphere/addGroundPlane only; addBox, addCapsule and setVelocity raise CapabilityError because the WebGPU createBody descriptor does not accept those shapes/velocity writes.",
+  "The complete SIMPLE API is not qualified: the new WASM body-control routes do not yet expose compound shapes, convex meshes, material friction/restitution, collision filters, overlap queries or supported joints through a unified convenience API. PHYSX_SIMPLE_API_COMPLETE_PASS is withheld.",
   "WebGPU simulate() enforces a fixed timestep: an explicit dt other than the scene timestep is rejected rather than silently changed.",
-  "Node WASM instantiation requires an injected wasmFactory that reads the binary via fs and passes wasmBinary; fetch(file://) is unusable.",
-  "Native CUDA backend requires an injected nativeHost; discovery always reports it unavailable until one is supplied.",
+  "Node WASM reads the packaged co-located binary with fs and automatically initializes the real upstream glue; wasmFactory and wasmBinary remain explicit overrides.",
+  "Native CUDA artifact discovery reports on-disk files only. A real nativeHost remains required to initialize execution and is the authority for CUDA driver/device capabilities; discovery never launches a native binary.",
   "M27 hardware timing rejects fallback/software adapters; zero-copy interop requires a registered device and fails closed for foreign devices.",
   "SIMD WASM remains opt-in and is not part of the validated release; only the scalar build is shipped.",
   "Forward-only WebGPU rewind without a checkpoint throws CapabilityError; no implicit state reconstruction is performed.",
@@ -584,6 +607,8 @@ export const GATE_MARKERS: readonly string[] = Object.freeze([
   // These are script-defined terminal contracts. Their presence here means the
   // literal marker is real and grounded in a driver, NOT that the gate ran.
   "PHYSX_M31_A_APEX_SDK_PASS",
+  "PHYSX_NODE_AUTOMATIC_WASM_PASS",
+  "PHYSX_WASM_SIMPLE_CONTROLS_PASS",
   "PHYSX_M31_1_RENDERING_INTEGRATION_PASS",
   "PHYSX_M31_2_AUXILIARY_ENGINE_PASS",
   "PHYSX_M31_4_ULTRA_SHOWCASE_PASS",

@@ -127,6 +127,19 @@ export interface BodyState extends BodyHandle {
   angularVelocity: Vec3;
 }
 
+/** Position + orientation (xyzw) returned by the SIMPLE control routes.
+ *  Kept as a plain data snapshot; no raw native pointer crosses this boundary. */
+export interface BodyTransform {
+  readonly position: Vec3;
+  readonly rotation: Quat;
+}
+
+/** Linear + angular velocity returned by the SIMPLE control routes. */
+export interface BodyVelocity {
+  readonly linear: Vec3;
+  readonly angular: Vec3;
+}
+
 export interface CheckpointHandle {
   readonly id: number;
   readonly generation: number;
@@ -149,6 +162,33 @@ export interface PhysicsSession {
   restoreCheckpoint(checkpoint: CheckpointHandle): Promise<void>;
   serialize(): Promise<Uint8Array>;
   dispose(): Promise<void>;
+
+  /* OPERATION ABSOLUTE — SIMPLE tier body controls. Every member is OPTIONAL:
+   *  the WASM backend implements all of them through the real upstream C ABI,
+   *  while WebGPU/native sessions may expose only a subset. An absent method
+   *  is reported by `PhysX.simple.supported(session)` and fails closed with a
+   *  `CapabilityError` through the facade; it is never polyfilled in JS. */
+  setTransform?(handle: BodyHandle, position: Vec3, rotation?: Quat): Promise<void>;
+  getTransform?(handle: BodyHandle): Promise<BodyTransform>;
+  setMass?(handle: BodyHandle, mass: number): Promise<void>;
+  getMass?(handle: BodyHandle): Promise<number>;
+  setDamping?(handle: BodyHandle, linear: number, angular: number): Promise<void>;
+  setGravityScale?(handle: BodyHandle, scale: number): Promise<void>;
+  getGravityScale?(handle: BodyHandle): Promise<number>;
+  setMaxVelocity?(handle: BodyHandle, linear: number, angular: number): Promise<void>;
+  addForce?(handle: BodyHandle, force: Vec3): Promise<void>;
+  addImpulse?(handle: BodyHandle, impulse: Vec3): Promise<void>;
+  addTorque?(handle: BodyHandle, torque: Vec3): Promise<void>;
+  setAngularVelocity?(handle: BodyHandle, angular: Vec3): Promise<void>;
+  getVelocity?(handle: BodyHandle): Promise<BodyVelocity>;
+  setKinematicTarget?(handle: BodyHandle, position: Vec3, rotation?: Quat): Promise<void>;
+  sleep?(handle: BodyHandle): Promise<void>;
+  wake?(handle: BodyHandle): Promise<void>;
+  isSleeping?(handle: BodyHandle): Promise<boolean>;
+  setCCD?(handle: BodyHandle, enabled: boolean): Promise<void>;
+  getCCD?(handle: BodyHandle): Promise<boolean>;
+  getSceneCCD?(): Promise<boolean>;
+  setTrigger?(handle: BodyHandle, enabled: boolean): Promise<void>;
 }
 
 export interface CapabilityEntry {
@@ -287,6 +327,7 @@ export interface VerificationPosture {
 export interface CapabilityMilestones {
   readonly m31A: string;
   readonly m31B: string;
+  readonly m31C: string;
   readonly m32: string;
   readonly m33: string;
   readonly fullLegacyRegression: string;

@@ -20,6 +20,7 @@ import type {
   CheckpointHandle,
   PhysicsOptions,
   PhysicsSession,
+  Quat,
   QueryHit,
   Vec3,
   WasmModuleLike,
@@ -30,6 +31,12 @@ const HIT_WORDS = 9;             // pxw_query_hit_t: 36 bytes / 9 words
 const MODE: Record<BodyMode, number> = { static: 0, dynamic: 1, kinematic: 2 };
 
 type NativeFn = (...args: number[]) => number;
+
+/** cwrap fallback signature: every C ABI control parameter is an integer/pointer
+ *  or a float, all passed as WASM numbers. */
+function nums(count: number): string[] {
+  return Array.from({ length: count }, () => "number");
+}
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -119,6 +126,28 @@ export class WasmSession implements PhysicsSession {
   private readonly serializeWorld: NativeFn;
   private readonly deserializeWorld: NativeFn;
   private readonly destroyWorld: NativeFn;
+  // OPERATION ABSOLUTE — real upstream C ABI body controls (SIMPLE tier).
+  private readonly setBodyTransform: NativeFn;
+  private readonly getBodyTransform: NativeFn;
+  private readonly setBodyMass: NativeFn;
+  private readonly getBodyMass: NativeFn;
+  private readonly setBodyDamping: NativeFn;
+  private readonly setBodyGravityScale: NativeFn;
+  private readonly getBodyGravityScale: NativeFn;
+  private readonly setBodyMaxVelocity: NativeFn;
+  private readonly addBodyForce: NativeFn;
+  private readonly addBodyImpulse: NativeFn;
+  private readonly addBodyTorque: NativeFn;
+  private readonly setBodyAngularVelocity: NativeFn;
+  private readonly getBodyVelocity: NativeFn;
+  private readonly setKinematicTargetAbi: NativeFn;
+  private readonly sleepBody: NativeFn;
+  private readonly wakeBody: NativeFn;
+  private readonly isBodySleeping: NativeFn;
+  private readonly setBodyCCD: NativeFn;
+  private readonly getBodyCCD: NativeFn;
+  private readonly getSceneCCDAbi: NativeFn;
+  private readonly setBodyTrigger: NativeFn;
 
   constructor(module: WasmModuleLike, detail: BackendReport, gravity: Vec3) {
     this.module = module;
@@ -139,6 +168,27 @@ export class WasmSession implements PhysicsSession {
     this.serializeWorld = bind(module, "pxwSerializeWorld", ["number", "number", "number"]);
     this.deserializeWorld = bind(module, "pxwDeserializeWorld", ["number", "number", "number"]);
     this.destroyWorld = bind(module, "pxwDestroyWorld", ["number"]);
+    this.setBodyTransform = bind(module, "pxwSetBodyTransform", nums(5));
+    this.getBodyTransform = bind(module, "pxwGetBodyTransform", nums(4));
+    this.setBodyMass = bind(module, "pxwSetBodyMass", nums(3));
+    this.getBodyMass = bind(module, "pxwGetBodyMass", nums(3));
+    this.setBodyDamping = bind(module, "pxwSetBodyDamping", nums(4));
+    this.setBodyGravityScale = bind(module, "pxwSetBodyGravityScale", nums(3));
+    this.getBodyGravityScale = bind(module, "pxwGetBodyGravityScale", nums(3));
+    this.setBodyMaxVelocity = bind(module, "pxwSetBodyMaxVelocity", nums(4));
+    this.addBodyForce = bind(module, "pxwAddBodyForce", nums(4));
+    this.addBodyImpulse = bind(module, "pxwAddBodyImpulse", nums(4));
+    this.addBodyTorque = bind(module, "pxwAddBodyTorque", nums(4));
+    this.setBodyAngularVelocity = bind(module, "pxwSetBodyAngularVelocity", nums(4));
+    this.getBodyVelocity = bind(module, "pxwGetBodyVelocity", nums(4));
+    this.setKinematicTargetAbi = bind(module, "pxwSetKinematicTarget", nums(4));
+    this.sleepBody = bind(module, "pxwSleepBody", nums(2));
+    this.wakeBody = bind(module, "pxwWakeBody", nums(2));
+    this.isBodySleeping = bind(module, "pxwIsBodySleeping", nums(3));
+    this.setBodyCCD = bind(module, "pxwSetBodyCCD", nums(3));
+    this.getBodyCCD = bind(module, "pxwGetBodyCCD", nums(2));
+    this.getSceneCCDAbi = bind(module, "pxwGetSceneCCD", nums(1));
+    this.setBodyTrigger = bind(module, "pxwSetBodyTrigger", nums(3));
     this.world = this.createWorld(gravity[0], gravity[1], gravity[2]);
     if (!this.world) throw new CapabilityError("wasm.world", "pxwCreateWorld returned a null world handle");
   }
@@ -176,6 +226,31 @@ export class WasmSession implements PhysicsSession {
 
   private releaseScratch(pointer: number): void {
     if (pointer !== this.scratchPointer) this.free(pointer);
+  }
+
+  private assertResult(capability: string, result: number): void {
+    if (result !== 1) {
+      const code = typeof this.module._pxwGetLastError === "function"
+        ? this.module._pxwGetLastError() as number
+        : undefined;
+      throw new CapabilityError(capability, `PhysX C ABI operation failed${code === undefined ? "" : ` (error ${code})`}`);
+    }
+  }
+
+  private writeVec3(pointer: number, value: Vec3, capability: string): void {
+    if (!value.every(Number.isFinite)) throw new CapabilityError(capability, "vector components must be finite");
+    const heap = this.heapF32();
+    heap[pointer / 4] = value[0];
+    heap[pointer / 4 + 1] = value[1];
+    heap[pointer / 4 + 2] = value[2];
+  }
+
+  private writeQuat(pointer: number, value: Quat, capability: string): void {
+    if (!value.every(Number.isFinite)) throw new CapabilityError(capability, "quaternion components must be finite");
+    const norm = Math.hypot(...value);
+    if (!(norm > 1e-12)) throw new CapabilityError(capability, "quaternion must have non-zero length");
+    const heap = this.heapF32();
+    for (let i = 0; i < 4; i += 1) heap[pointer / 4 + i] = value[i] / norm;
   }
 
   private heapF32(): Float32Array {
@@ -308,6 +383,141 @@ export class WasmSession implements PhysicsSession {
     } finally {
       this.releaseScratch(pointer);
     }
+  }
+
+  async setTransform(handle: BodyHandle, position: Vec3, rotation: Quat = [0, 0, 0, 1]): Promise<void> {
+    this.assertAlive();
+    const body = this.handles.get(handle);
+    const pointer = this.scratch(28);
+    try {
+      this.writeVec3(pointer, position, "wasm.setTransform");
+      this.writeQuat(pointer + 12, rotation, "wasm.setTransform");
+      this.assertResult("wasm.setTransform", this.setBodyTransform(this.world, body, pointer, pointer + 12, 1));
+    } finally { this.releaseScratch(pointer); }
+  }
+
+  async getTransform(handle: BodyHandle): Promise<{ position: Vec3; rotation: Quat }> {
+    this.assertAlive();
+    const body = this.handles.get(handle);
+    const pointer = this.scratch(28);
+    try {
+      this.assertResult("wasm.getTransform", this.getBodyTransform(this.world, body, pointer, pointer + 12));
+      const heap = this.heapF32();
+      return {
+        position: [heap[pointer / 4], heap[pointer / 4 + 1], heap[pointer / 4 + 2]],
+        rotation: [heap[pointer / 4 + 3], heap[pointer / 4 + 4], heap[pointer / 4 + 5], heap[pointer / 4 + 6]],
+      };
+    } finally { this.releaseScratch(pointer); }
+  }
+
+  async setMass(handle: BodyHandle, mass: number): Promise<void> {
+    this.assertAlive();
+    if (!(mass > 0) || !Number.isFinite(mass)) throw new CapabilityError("wasm.setMass", "mass must be finite and positive");
+    this.assertResult("wasm.setMass", this.setBodyMass(this.world, this.handles.get(handle), mass));
+  }
+
+  async getMass(handle: BodyHandle): Promise<number> {
+    this.assertAlive();
+    const pointer = this.scratch(4);
+    try {
+      this.assertResult("wasm.getMass", this.getBodyMass(this.world, this.handles.get(handle), pointer));
+      return this.heapF32()[pointer / 4];
+    } finally { this.releaseScratch(pointer); }
+  }
+
+  async setDamping(handle: BodyHandle, linear: number, angular: number): Promise<void> {
+    this.assertAlive();
+    this.assertResult("wasm.setDamping", this.setBodyDamping(this.world, this.handles.get(handle), linear, angular));
+  }
+
+  async setGravityScale(handle: BodyHandle, scale: number): Promise<void> {
+    this.assertAlive();
+    this.assertResult("wasm.setGravityScale", this.setBodyGravityScale(this.world, this.handles.get(handle), scale));
+  }
+
+  async getGravityScale(handle: BodyHandle): Promise<number> {
+    this.assertAlive();
+    const pointer = this.scratch(4);
+    try {
+      this.assertResult("wasm.getGravityScale", this.getBodyGravityScale(this.world, this.handles.get(handle), pointer));
+      return this.heapF32()[pointer / 4];
+    } finally { this.releaseScratch(pointer); }
+  }
+
+  async setMaxVelocity(handle: BodyHandle, linear: number, angular: number): Promise<void> {
+    this.assertAlive();
+    this.assertResult("wasm.setMaxVelocity", this.setBodyMaxVelocity(this.world, this.handles.get(handle), linear, angular));
+  }
+
+  private async applyBodyVector(handle: BodyHandle, value: Vec3, operation: NativeFn, name: string): Promise<void> {
+    this.assertAlive();
+    const pointer = this.scratch(12);
+    try {
+      this.writeVec3(pointer, value, name);
+      this.assertResult(name, operation(this.world, this.handles.get(handle), pointer, 1));
+    } finally { this.releaseScratch(pointer); }
+  }
+
+  async addForce(handle: BodyHandle, force: Vec3): Promise<void> { return this.applyBodyVector(handle, force, this.addBodyForce, "wasm.addForce"); }
+  async addImpulse(handle: BodyHandle, impulse: Vec3): Promise<void> { return this.applyBodyVector(handle, impulse, this.addBodyImpulse, "wasm.addImpulse"); }
+  async addTorque(handle: BodyHandle, torque: Vec3): Promise<void> { return this.applyBodyVector(handle, torque, this.addBodyTorque, "wasm.addTorque"); }
+  async setAngularVelocity(handle: BodyHandle, angular: Vec3): Promise<void> { return this.applyBodyVector(handle, angular, this.setBodyAngularVelocity, "wasm.setAngularVelocity"); }
+
+  async getVelocity(handle: BodyHandle): Promise<{ linear: Vec3; angular: Vec3 }> {
+    this.assertAlive();
+    const pointer = this.scratch(24);
+    try {
+      this.assertResult("wasm.getVelocity", this.getBodyVelocity(this.world, this.handles.get(handle), pointer, pointer + 12));
+      const heap = this.heapF32();
+      return {
+        linear: [heap[pointer / 4], heap[pointer / 4 + 1], heap[pointer / 4 + 2]],
+        angular: [heap[pointer / 4 + 3], heap[pointer / 4 + 4], heap[pointer / 4 + 5]],
+      };
+    } finally { this.releaseScratch(pointer); }
+  }
+
+  async setKinematicTarget(handle: BodyHandle, position: Vec3, rotation: Quat = [0, 0, 0, 1]): Promise<void> {
+    this.assertAlive();
+    const pointer = this.scratch(28);
+    try {
+      this.writeVec3(pointer, position, "wasm.setKinematicTarget");
+      this.writeQuat(pointer + 12, rotation, "wasm.setKinematicTarget");
+      this.assertResult("wasm.setKinematicTarget", this.setKinematicTargetAbi(this.world, this.handles.get(handle), pointer, pointer + 12));
+    } finally { this.releaseScratch(pointer); }
+  }
+
+  async sleep(handle: BodyHandle): Promise<void> { this.assertAlive(); this.assertResult("wasm.sleep", this.sleepBody(this.world, this.handles.get(handle))); }
+  async wake(handle: BodyHandle): Promise<void> { this.assertAlive(); this.assertResult("wasm.wake", this.wakeBody(this.world, this.handles.get(handle))); }
+
+  async isSleeping(handle: BodyHandle): Promise<boolean> {
+    this.assertAlive();
+    const pointer = this.scratch(4);
+    try {
+      this.assertResult("wasm.isSleeping", this.isBodySleeping(this.world, this.handles.get(handle), pointer));
+      return this.heapU32()[pointer / 4] !== 0;
+    } finally { this.releaseScratch(pointer); }
+  }
+
+  async setCCD(handle: BodyHandle, enabled: boolean): Promise<void> {
+    this.assertAlive(); this.assertResult("wasm.setCCD", this.setBodyCCD(this.world, this.handles.get(handle), enabled ? 1 : 0));
+  }
+
+  async getCCD(handle: BodyHandle): Promise<boolean> {
+    this.assertAlive();
+    const result = this.getBodyCCD(this.world, this.handles.get(handle));
+    if (result < 0) throw new CapabilityError("wasm.getCCD", "PhysX C ABI could not read CCD state");
+    return result !== 0;
+  }
+
+  async getSceneCCD(): Promise<boolean> {
+    this.assertAlive();
+    const result = this.getSceneCCDAbi(this.world);
+    if (result < 0) throw new CapabilityError("wasm.getSceneCCD", "PhysX C ABI could not read scene CCD state");
+    return result !== 0;
+  }
+
+  async setTrigger(handle: BodyHandle, enabled: boolean): Promise<void> {
+    this.assertAlive(); this.assertResult("wasm.setTrigger", this.setBodyTrigger(this.world, this.handles.get(handle), enabled ? 1 : 0));
   }
 
   /** Map a raw C ABI `pxw_body_t` value to its public JS handle.

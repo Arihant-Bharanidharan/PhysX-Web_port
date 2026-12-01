@@ -6,6 +6,7 @@
 
 declare module "node:fs/promises" {
   export function readFile(path: string | URL): Promise<Uint8Array>;
+  export function stat(path: string | URL): Promise<{ size: number; isFile(): boolean }>;
 }
 
 declare module "node:url" {

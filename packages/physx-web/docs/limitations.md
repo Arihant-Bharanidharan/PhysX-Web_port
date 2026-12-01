@@ -180,16 +180,21 @@ always scope-qualified and never implies a full legacy regression:
 |---|---|---|
 | M31.A | PASS within qualified scope | The 12/12 APEX gate contract was re-executed (`PHYSX_M31_A_APEX_SDK_PASS`). No full legacy regression is implied. |
 | M31.B | PARTIAL | Medium/large constrained-network first-playable gains verified; frame-stall goal, locked pre-change comparison, licensed representative assets and MX450 qualification remain open. |
+| M31.C | PARTIAL | Packaged Node WASM and 21 WASM SIMPLE body controls pass the clean-consumer gate. `PhysX.native.discover()` reports installed artifacts without claiming device availability. The complete SIMPLE API remains incomplete. Adaptive execution, active-download preemption, full GPU telemetry, SIMD/threaded WASM, surface chemistry, device-buffer ABI and atmosphere-control workstreams remain unqualified. |
 | M32 | PARTIAL | Lossless delivery, browser-delivery comparison and Linux package paths are recorded; WebGPU equivalence/correctness claims are not promoted here. |
 | M33 | Deferred to V1.1 | No M33 capability is advertised in this inventory. |
 | Full legacy regression | NOT RUN | No unqualified PASS is inferred from a public symbol resolving. |
 
 API inventory counts are derived directly from the entries and exposed as
 `getApiInventory().stats` (mirrored in `getCapabilities().stats`) — they are
-never hardcoded. At this audited tree the 142 entries break down as
-`VERIFIED CALLABLE` 81, `EXPOSED BUT NOT FULLY QUALIFIED` 35,
-`RAW UPSTREAM ACCESS` 11, `EXPERIMENTAL` 11, `MISSING BINDING` 2 and
-`BACKEND UNSUPPORTED` 2; verification kinds are gate 70, selftest 46, none 26.
+never hardcoded. The last M31.B baseline was 142 entries (`VERIFIED CALLABLE`
+81, `EXPOSED BUT NOT FULLY QUALIFIED` 35, `RAW UPSTREAM ACCESS` 11,
+`EXPERIMENTAL` 11, `MISSING BINDING` 2, `BACKEND UNSUPPORTED` 2; verification
+kinds gate 70, selftest 46, none 26). At this M31.C audit the derived inventory
+contains 144 entries (`VERIFIED CALLABLE` 82, `EXPOSED BUT NOT FULLY QUALIFIED`
+36, `RAW UPSTREAM ACCESS` 11, `EXPERIMENTAL` 11, `MISSING BINDING` 2,
+`BACKEND UNSUPPORTED` 2; verification kinds gate 71, selftest 47, none 26).
+These are dated audit observations; runtime counts continue to derive from entries.
 An earlier manual audit tally recorded 65/44/33; those figures were superseded
 by the derived counts and are not used by any runtime API.
 All eight declared statuses and all three exposure values are present even

@@ -24,7 +24,7 @@ lists the **canonical flat paths present in the published `dist/` build**
 
 | Namespace | Flat public routes |
 |---|---|
-| `simple` | `createWorld`, `addBox`, `addSphere`, `addGround`, `step`, `getBodies`, `raycast`, `dispose`, `render`, `material`, `lighting`, `graphics` |
+| `simple` | `createWorld`, `addBox`, `addSphere`, `addGround`, `supported`, `setTransform`, `getTransform`, `setMass`, `getMass`, `setDamping`, `setGravityScale`, `getGravityScale`, `setMaxVelocity`, `addForce`, `addImpulse`, `addTorque`, `setAngularVelocity`, `getVelocity`, `setKinematicTarget`, `sleep`, `wake`, `isSleeping`, `setCCD`, `getCCD`, `getSceneCCD`, `setTrigger`, `step`, `getBodies`, `raycast`, `dispose`, `render`, `material`, `lighting`, `graphics` |
 | `physics` | `create`, `discoverBackends`, `selectBackend`, `getCapabilities`, `requestBackend`, `createAdvancedScene`, `errors` |
 | `rigid` | `addBox`, `addSphere`, `addCapsule`, `addGround`, `remove`, `setVelocity`, `getBodies`, `step` |
 | `collision` | `raycast`, `broadphaseReference` |
@@ -34,7 +34,7 @@ lists the **canonical flat paths present in the published `dist/` build**
 | `project` | `createStore` |
 | `editor` | `create`, `composeEntity` |
 | `diagnostics` | `capabilities`, `materialTelemetry`, `reconstructionCapabilities`, `pathTracingStatus`, `sharedDeviceGeneration`, `formats` |
-| `native` | `createSession`, `authoring`, `renderInterop` |
+| `native` | `discover`, `describeDiscovery`, `createSession`, `authoring`, `renderInterop` |
 | `raw`, `access` | lazy upstream loaders (`modules`, `call`, …) — caller owns the returned object; no native pointer crosses the boundary |
 | Graphics / FX | `graphics`, `cinematic`, `volumetricClouds`, `atmosphericTransport`, `contactShadows`, `oidn`, `materials`, `lighting`, `effects`, `pathtracing`, `reconstruction` |
 | Authoring / time | `animation`, `audio`, `acoustics`, `assets`, `streaming`, `timeline`, `kernels` |
@@ -44,6 +44,13 @@ lists the **canonical flat paths present in the published `dist/` build**
 but qualified by their status (below); exposure alone never implies a passing
 functional gate. A single frozen facade means consumer code cannot swap a
 subsystem and invalidate the shared-device/ownership invariants.
+
+`PhysX.simple.supported(session)` lists body-control methods implemented by the
+selected backend. Scalar WASM controls use the upstream PhysX C ABI; a missing
+operation on another backend raises `CapabilityError`. No JS physics fallback
+is used. `PhysX.native.discover()` inspects packaged native files on Node and
+accepts device capabilities only from an injected host; file presence does not
+claim that a CUDA device is usable.
 
 ### Flat paths vs. source-only nested aliases
 
@@ -110,7 +117,8 @@ export class StaleHandleError extends Error;
 | `gravity` | `Vec3` | `[0,-9.81,0]` | Applied to created world |
 | `device` | `GPUDevice` | — | Optional pre-created WebGPU device |
 | `nativeHost` | `NativePhysicsHost` | — | **Required** when `backend === "native"` |
-| `wasmFactory` | `() => Promise<WasmModuleLike>` | — | Inject a real WASM module |
+| `wasmFactory` | `() => Promise<WasmModuleLike>` | — | Advanced real-module override; Node reads and initializes the packaged WASM binary automatically |
+| `wasmBinary` | `Uint8Array` | — | Advanced explicit WASM binary override |
 
 ### `BackendReport`
 

@@ -113,6 +113,14 @@ export const API_INVENTORY_ENTRIES: readonly ApiInventoryEntry[] = Object.freeze
     status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
     verification: gate("PHYSX_M31_4_ULTRA_SHOWCASE_PASS", "src/graphics-presets.ts#resolveGraphicsPreset"),
     limitation: "Exposes applied preset keys and UNSUPPORTED_FEATURES; visual quality only." },
+  { id: "simple.controls", path: "PhysX.simple.{supported,setTransform,getTransform,setMass,getMass,setDamping,setGravityScale,getGravityScale,setMaxVelocity,addForce,addImpulse,addTorque,setAngularVelocity,getVelocity,setKinematicTarget,sleep,wake,isSleeping,setCCD,getCCD,getSceneCCD,setTrigger}", namespace: "simple",
+    status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
+    verification: gate("PHYSX_WASM_SIMPLE_CONTROLS_PASS", "scripts/verify-node-wasm.mjs#SIMPLE controls execute real PhysX C ABI operations"),
+    limitation: "All 21 controls execute through the upstream PhysX C ABI on packaged WASM. WebGPU/native support remains backend-specific; `supported(session)` reports present methods and absent operations throw CapabilityError." },
+  { id: "native.discover", path: "PhysX.native.discover", namespace: "native",
+    status: "EXPOSED BUT NOT FULLY QUALIFIED", exposure: "PUBLIC FACADE",
+    verification: selftest("scripts/verify-node-wasm.mjs#public native discovery does not invent device availability"),
+    limitation: "Reports packaged native files and real host-reported capabilities; no CUDA device is initialized or inferred from a file." },
 
   // --------------------------------------------------------------- PHYSICS --
   { id: "physics.create", path: "PhysX.physics.create", namespace: "physics",

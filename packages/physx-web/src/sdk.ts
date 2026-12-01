@@ -38,6 +38,7 @@ import { loadModule, VENDOR } from "./loader.js";
 import { buildScene, validateScene, createSceneFromConfig } from "./scene-config.js";
 import { NATIVE_AUTHORING_METHODS } from "./native-session.js";
 import { chooseAdaptiveDelivery, selectAdaptiveRepresentations } from "./adaptive-delivery.js";
+import { describeNativeDiscovery, discoverNativePhysics } from "./native-discovery.js";
 
 import * as rendering from "./rendering.js";
 import * as graphicsPresets from "./graphics-presets.js";
@@ -220,6 +221,34 @@ const simpleRoutes = Object.freeze({
   addBox: (session: PhysicsSession, desc: AnyRecord) => session.addBox(desc as any),
   addSphere: (session: PhysicsSession, desc: AnyRecord) => session.addSphere(desc as any),
   addGround: (session: PhysicsSession, desc: AnyRecord = {}) => session.addGroundPlane(desc as any),
+  /** Backend-scoped controls call the real backend route when available and
+   *  otherwise fail with a capability error; no JS physics fallback exists. */
+  supported: (session: PhysicsSession): readonly string[] => SIMPLE_CONTROL_METHODS.filter(
+    (name) => typeof (session as AnyRecord)[name] === "function",
+  ),
+  setTransform: (session: PhysicsSession, handle: AnyRecord, position: Vec3, rotation?: readonly [number, number, number, number]) =>
+    simpleControl(session, "setTransform", handle, position, rotation),
+  getTransform: (session: PhysicsSession, handle: AnyRecord) => simpleControl(session, "getTransform", handle),
+  setMass: (session: PhysicsSession, handle: AnyRecord, mass: number) => simpleControl(session, "setMass", handle, mass),
+  getMass: (session: PhysicsSession, handle: AnyRecord) => simpleControl(session, "getMass", handle),
+  setDamping: (session: PhysicsSession, handle: AnyRecord, linear: number, angular: number) => simpleControl(session, "setDamping", handle, linear, angular),
+  setGravityScale: (session: PhysicsSession, handle: AnyRecord, scale: number) => simpleControl(session, "setGravityScale", handle, scale),
+  getGravityScale: (session: PhysicsSession, handle: AnyRecord) => simpleControl(session, "getGravityScale", handle),
+  setMaxVelocity: (session: PhysicsSession, handle: AnyRecord, linear: number, angular: number) => simpleControl(session, "setMaxVelocity", handle, linear, angular),
+  addForce: (session: PhysicsSession, handle: AnyRecord, force: Vec3) => simpleControl(session, "addForce", handle, force),
+  addImpulse: (session: PhysicsSession, handle: AnyRecord, impulse: Vec3) => simpleControl(session, "addImpulse", handle, impulse),
+  addTorque: (session: PhysicsSession, handle: AnyRecord, torque: Vec3) => simpleControl(session, "addTorque", handle, torque),
+  setAngularVelocity: (session: PhysicsSession, handle: AnyRecord, angular: Vec3) => simpleControl(session, "setAngularVelocity", handle, angular),
+  getVelocity: (session: PhysicsSession, handle: AnyRecord) => simpleControl(session, "getVelocity", handle),
+  setKinematicTarget: (session: PhysicsSession, handle: AnyRecord, position: Vec3, rotation?: readonly [number, number, number, number]) =>
+    simpleControl(session, "setKinematicTarget", handle, position, rotation),
+  sleep: (session: PhysicsSession, handle: AnyRecord) => simpleControl(session, "sleep", handle),
+  wake: (session: PhysicsSession, handle: AnyRecord) => simpleControl(session, "wake", handle),
+  isSleeping: (session: PhysicsSession, handle: AnyRecord) => simpleControl(session, "isSleeping", handle),
+  setCCD: (session: PhysicsSession, handle: AnyRecord, enabled: boolean) => simpleControl(session, "setCCD", handle, enabled),
+  getCCD: (session: PhysicsSession, handle: AnyRecord) => simpleControl(session, "getCCD", handle),
+  getSceneCCD: (session: PhysicsSession) => simpleControl(session, "getSceneCCD"),
+  setTrigger: (session: PhysicsSession, handle: AnyRecord, enabled: boolean) => simpleControl(session, "setTrigger", handle, enabled),
   step: (session: PhysicsSession, dt?: number) => session.step(dt),
   getBodies: (session: PhysicsSession) => session.getBodies(),
   raycast: (session: PhysicsSession, from: Vec3, to: Vec3) => session.raycast(from, to),
@@ -239,6 +268,21 @@ const simpleRoutes = Object.freeze({
     resolve: graphicsPresets.resolveGraphicsPreset,
   }),
 });
+
+const SIMPLE_CONTROL_METHODS = Object.freeze([
+  "setTransform", "getTransform", "setMass", "getMass", "setDamping", "setGravityScale",
+  "getGravityScale", "setMaxVelocity", "addForce", "addImpulse", "addTorque",
+  "setAngularVelocity", "getVelocity", "setKinematicTarget", "sleep", "wake", "isSleeping",
+  "setCCD", "getCCD", "getSceneCCD", "setTrigger",
+] as const);
+
+function simpleControl(session: PhysicsSession, name: typeof SIMPLE_CONTROL_METHODS[number], ...args: unknown[]): Promise<any> {
+  const method = (session as AnyRecord)[name];
+  if (typeof method !== "function") {
+    throw new CapabilityError(`simple.${name}`, `${session.backend} does not implement this control operation`);
+  }
+  return method.apply(session, args);
+}
 
 const rigidRoutes = Object.freeze({
   addBox: (session: PhysicsSession, desc: AnyRecord) => session.addBox(desc as any),
@@ -631,6 +675,11 @@ const diagnosticsRoutes = Object.freeze({
 });
 
 const nativeRoutes = Object.freeze({
+  /** Probe actual packaged artifacts on Node and accept backend capabilities
+   *  only from a caller-supplied native host. This reports discovery state; it
+   *  never loads a native library or claims a CUDA device is available. */
+  discover: discoverNativePhysics,
+  describeDiscovery: describeNativeDiscovery,
   // Documented RAW upstream access, always owned by a caller-created handle.
   // No arbitrary native pointer is accepted anywhere in this namespace.
   createSession: (options: PhysicsOptions) => createPhysics({ ...options, backend: "native" }),
