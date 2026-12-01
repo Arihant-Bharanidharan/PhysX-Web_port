@@ -13,7 +13,7 @@
 // fresh consumer project (with node_modules present).
 //
 // Usage: node packages/physx-web/scripts/m31-a-unified-consumer.mjs
-// Optional env: PHYSX_TARBALL (default build/npm/physx-web-0.31.0.tgz),
+// Optional env: PHYSX_TARBALL (default build/npm/physx-web-0.1.0.tgz),
 //               M31A_APEX_TMP (default D:\TEMP\opencode\apex).
 // One GPU-heavy process max; PHYSX_GATE_BELOW_NORMAL=1 is set for every child.
 
@@ -31,7 +31,7 @@ function runParent() {
   mkdirSync(base, { recursive: true });
   const workspace = mkdtempSync(join(base, "consumer-"));
   const tarball = process.env.PHYSX_TARBALL
-    || resolve(dirname(SELF), "..", "..", "..", "build", "npm", "physx-web-0.31.0.tgz");
+    || resolve(dirname(SELF), "..", "..", "..", "build", "npm", "physx-web-0.1.0.tgz");
   const env = { ...process.env, PHYSX_GATE_BELOW_NORMAL: "1" };
   const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 
@@ -120,7 +120,7 @@ function notDemo(name, why) {
 
 // 1. Public facade shape (flat routes present in the canonical tarball).
 await check("facade: version and flat public namespaces", () => {
-  assert.equal(PhysX.version, "0.31.0");
+  assert.equal(PhysX.version, "0.1.0");
   for (const ns of ["simple", "physics", "rigid", "collision", "geometry", "navigation", "chemistry", "project", "editor", "diagnostics", "raw", "access"]) {
     assert.ok(PhysX[ns] && typeof PhysX[ns] === "object", "missing namespace " + ns);
   }

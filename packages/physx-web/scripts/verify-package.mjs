@@ -40,7 +40,14 @@ check("manifest identity", () => {
     "./navigation", "./audio", "./project", "./reconstruction", "./materials",
     "./graphics-presets", "./sdk", "./api-inventory"];
   for (const key of optionalKeys) assert(key in pkg.exports, `missing optional export ${key}`);
-  for (const dir of ["dist/", "docs/"]) assert(pkg.files.includes(dir), `files missing ${dir}`);
+  for (const dir of ["dist/", "docs/", "examples/", "LICENSES/"])
+    assert(pkg.files.includes(dir), `files missing ${dir}`);
+  for (const path of ["README.md", "LICENSE.md", "RELEASE_NOTES_v0.1.0.md", "THIRD_PARTY_NOTICES.md"])
+    assert(existsSync(join(root, path)), `release file missing ${path}`);
+  for (const path of ["examples/node-wasm-quickstart.mjs", "examples/capabilities.mjs",
+    "LICENSES/Apache-2.0.txt", "LICENSES/BASIS-UNIVERSAL-NOTICE.txt",
+    "LICENSES/Cantera-License.txt", "LICENSES/THREE-MIT.txt"])
+    assert(existsSync(join(root, path)), `release file missing ${path}`);
   return `name=${pkg.name} version=${pkg.version} exports=${Object.keys(pkg.exports).length}`;
 });
 

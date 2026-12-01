@@ -741,7 +741,7 @@ const accessRoutes = Object.freeze({
  *  namespace is already frozen and every nested route is the same const, so
  *  this single shallow freeze covers the full public object graph. */
 export const PhysX = Object.freeze({
-  version: "0.31.0",
+  version: "0.1.0",
 
   simple: simpleRoutes,
   physics: physicsRoutes,

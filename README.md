@@ -1,76 +1,94 @@
-# NVIDIA PhysX
+# PhysX-Web
 
-<details>
-<summary>Copyright & License</summary>
+**PhysX-Web V0.1 is an early development pre-release. It is not production-ready V1.0.** APIs, capability coverage, numerical qualification, and platform support are intentionally limited. Check the capability registry and limitations before relying on a subsystem.
 
-Copyright (c) 2008-2025 NVIDIA Corporation. All rights reserved.
+PhysX-Web is a unified ESM SDK over NVIDIA PhysX and related real-time simulation and rendering systems. The `PhysX` facade offers three access levels: **SIMPLE** convenience methods, **ADVANCED** subsystem APIs, and **RAW** lazy access to upstream APIs. These routes share implementations; importing the root package does not eagerly load every optional engine.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
- * Redistributions of source code must retain the above copyright
-   notice, this list of conditions and the following disclaimer.
- * Redistributions in binary form must reproduce the above copyright
-   notice, this list of conditions and the following disclaimer in the
-   documentation and/or other materials provided with the distribution.
- * Neither the name of NVIDIA CORPORATION nor the names of its
-   contributors may be used to endorse or promote products derived
-   from this software without specific prior written permission.
+## What is included
 
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS "AS IS" AND ANY
-EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
-PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
-CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
-EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
-PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
-PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
-OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+- **Rigid-body physics:** real upstream PhysX through scalar WebAssembly in Node and WebGPU compute paths in supported browsers. There is no JavaScript physics fallback. WebGPU support is experimental and only individually tested routes should be treated as verified.
+- **Fluids and multiphysics:** FLIP/APIC fluid and solid coupling modules, custom WGSL kernels, deterministic recording, geometry, navigation, animation, and project/editor APIs. Feature availability varies by backend and is not a general accuracy or performance guarantee.
+- **Thermochemistry:** gas-phase GRI-Mech 3.0 paths for WebGPU, WASM host, native CPU/GPU contracts, plus a Node-only Cantera oracle path. Surface kinetics is not implemented or advertised. Native CUDA chemistry has only narrow MX450 evidence and is not a supported general configuration.
+- **Graphics and lighting:** WebGPU materials, lighting, rendering, path-tracing and post-processing integrations, plus selected real-frame verified effects. Hardware ray tracing, DLSS ray reconstruction, and AMD ray regeneration are unsupported.
+- **Audio and acoustics:** browser Web Audio buses and selected propagation APIs. Steam Audio and effects that lack upstream support remain experimental or unavailable.
+- **Geometry and animation:** mesh processing, BVH, skeleton/IK, and navigation integrations are optional and dependency-gated.
+- **Lossless asset delivery:** progressive regions, exact SHA-256 verification, worker decoding, persistent cache, interruption recovery and urgent-request preemption. Fixed scheduling is the default. HYPERSTREAM frame-pacing qualification is incomplete; no streaming-stall guarantee is made.
 
-</details>
+## Architecture
 
-Please also see license files in the root folder and in the respective subfolders.
+```text
+PhysX (SIMPLE | ADVANCED | RAW facade)
+  ├─ physics sessions: WebGPU | scalar WASM | injected native host
+  ├─ multiphysics: fluids | chemistry | custom WGSL
+  ├─ graphics: WebGPU renderer integrations and optional effects
+  ├─ content: lossless delivery | verified cache | region providers
+  └─ support: capability inventory | API inventory | typed errors
+```
 
-## Content
+This repository includes the SDK under `packages/physx-web/`, the upstream PhysX source tree, and development tools/examples. The npm distribution is scoped to the SDK package. The facade reports backend selection and capabilities; it does not silently substitute a fake implementation. Native execution is supplied by an application host implementing the public native interface. The package does not install or auto-launch a CUDA runtime.
 
-This repo contains:
+## Install
 
-| Directory | Description |
+```sh
+npm install physx-web@0.1.0
+```
+
+Node examples require Node.js 20 or later. Browser WebGPU requires a secure context (`https://` or `localhost`) and a browser/device exposing `navigator.gpu`.
+
+## Quickstart (Node.js)
+
+```js
+import { PhysX } from "physx-web";
+
+const world = await PhysX.simple.createWorld({ backend: "wasm" });
+await PhysX.simple.addGround(world);
+const ball = await PhysX.simple.addSphere(world, {
+  position: [0, 3, 0], radius: 0.5, mass: 1,
+});
+for (let i = 0; i < 120; i += 1) await PhysX.simple.step(world, 1 / 60);
+console.log((await PhysX.simple.getBodies(world)).find((body) => body.id === ball.id));
+await PhysX.simple.dispose(world);
+```
+
+This uses the packaged upstream PhysX WASM binary; it does not require `wasmFactory`, `wasmBinary`, or an environment variable override. The matching runnable example is in [`examples/node-wasm-quickstart.mjs`](packages/physx-web/examples/node-wasm-quickstart.mjs).
+
+## Backends and qualification
+
+| Configuration | V0.1 status |
 |---|---|
-| [`ovphysx/`](ovphysx/) | ovphysx — C API with Python bindings for USD physics simulation with DLPack tensor interop (`pip install ovphysx`) |
-| [`physx/`](physx/) | PhysX SDK — real-time physics simulation engine |
-| [`omni/`](omni/) | Omniverse PhysX extensions for Kit-based applications |
+| Node 22 on Windows, scalar PhysX WASM | Clean packed-consumer physics gate passed |
+| Chrome WebGPU on Intel gen-12lp integrated graphics | Selected browser demos and feature gates passed; not broad device qualification |
+| WASM SIMD128 or threaded WASM | Not included in the qualified package |
+| Native CPU / CUDA artifacts | No distributable native artifact in this package; injected host interface only |
+| Debian WSL2 / bare-metal Linux | Not qualified for this release; current execution environment denied WSL startup |
+| Intel Iris Xe / NVIDIA MX450 GPU performance | Not generally qualified; M31.B remains partial and the MX450 gate is unavailable |
 
-### ovphysx
+The API inventory and [`docs/limitations.md`](packages/physx-web/docs/limitations.md) distinguish verified routes from exposed, experimental, raw, unsupported, and deferred routes. A symbol being present does not imply that its backend or hardware has been qualified.
 
-| Release | Compatibility |
-|---|---|
-| [0.6](https://github.com/NVIDIA-Omniverse/PhysX/tree/ovphysx-0.6.3) | PhysX SDK 5.11.0 |
-| [0.5](https://github.com/NVIDIA-Omniverse/PhysX/tree/ovphysx-0.5.11) | PhysX SDK 5.10.0 |
-| [0.4](https://github.com/NVIDIA-Omniverse/PhysX/tree/ovphysx-0.4.13) | PhysX SDK 5.9.0 |
-| [0.3](https://github.com/NVIDIA-Omniverse/PhysX/tree/ovphysx-0.3.7) | PhysX SDK 5.9.0 |
-| [0.2](https://github.com/NVIDIA-Omniverse/PhysX/tree/ovphysx-0.2.9) | PhysX SDK 5.8.0 |
+## Documentation and examples
 
-### Omniverse PhysX Extensions and PhysX SDK
+Start with [`docs/README.md`](packages/physx-web/docs/README.md), [`docs/installation.md`](packages/physx-web/docs/installation.md), [`docs/quickstart.md`](packages/physx-web/docs/quickstart.md), [`docs/api-reference.md`](packages/physx-web/docs/api-reference.md), and [`docs/backend-matrix.md`](packages/physx-web/docs/backend-matrix.md). Runnable package examples are under [`examples/`](packages/physx-web/examples/).
 
-| Release | Compatibility |
-|---|---|
-| [110.1 and 5.9.0](https://github.com/NVIDIA-Omniverse/PhysX/tree/110.1-omni-and-physx-5.9.0) | [IsaacSim 6.0.0](https://github.com/isaac-sim/IsaacSim/tree/v6.0.0) |
-| [110.0 and 5.8.0](https://github.com/NVIDIA-Omniverse/PhysX/tree/110.0-omni-and-physx-5.8.0) | [IsaacSim 6.0.0-dev2](https://github.com/isaac-sim/IsaacSim/tree/v6.0.0-dev2) |
-| [109.0 and 5.7.0](https://github.com/NVIDIA-Omniverse/PhysX/tree/109.0-omni-and-physx-5.7.0) | [IsaacSim 6.0.0-dev](https://github.com/isaac-sim/IsaacSim/tree/v6.0.0-dev) |
-| [107.3 and 5.6.1](https://github.com/NVIDIA-Omniverse/PhysX/tree/107.3-omni-and-physx-5.6.1) | [IsaacSim 5.1.0](https://github.com/isaac-sim/IsaacSim/tree/v5.1.0) |
+## Development
 
-Additional simulation libraries:
+From `packages/physx-web`:
 
-| Directory | Description |
-|---|---|
-| [`blast/`](blast/) | Blast SDK — destruction and fracture simulation |
-| [`flow/`](flow/) | Flow SDK — fluid and fire simulation |
+```sh
+npm ci
+npm run typecheck
+npm run build
+npm run verify
+node scripts/verify-node-wasm.mjs
+```
 
-## Support
+The package build emits ESM JavaScript and TypeScript declarations, copies the required WASM and decoder assets, and verifies export targets. Release checks also create a fresh tarball and install it into a clean consumer.
 
-* Please use GitHub [Discussions](https://github.com/NVIDIA-Omniverse/PhysX/discussions/) for questions and comments.
-* GitHub [Issues](https://github.com/NVIDIA-Omniverse/PhysX/issues) should only be used for bug reports or documentation issues.
-* You can also ask questions in the NVIDIA Omniverse #physics [Discord Channel](https://discord.com/invite/XWQNJDNuaC).
+## Roadmap
+
+V0.1 focuses on a coherent package boundary and a small set of tested paths. Follow-on work is expected to complete more SIMPLE shapes/queries/joints, platform-specific WASM and native qualification, GPU telemetry, device-resident chemistry, surface kinetics, and numerical controls. M31.B frame pacing remains open. M33 is deferred to V1.1. Unqualified features remain explicitly unsupported or experimental until independently verified.
+
+## Acknowledgements
+
+PhysX-Web builds on NVIDIA PhysX and community/upstream projects including Three.js, Cantera, TChem, Tines, Draco, Basis Universal, Meshoptimizer, and the WebGPU graphics and chemistry ecosystem. See [`LICENSE.md`](packages/physx-web/LICENSE.md), [`THIRD_PARTY_NOTICES.md`](packages/physx-web/THIRD_PARTY_NOTICES.md), and the per-component notices for license and provenance details.
+
+The upstream PhysX source retains NVIDIA's BSD-3-Clause license in [LICENSE.md](LICENSE.md); package-level third-party notices are in [packages/physx-web/THIRD_PARTY_NOTICES.md](packages/physx-web/THIRD_PARTY_NOTICES.md).

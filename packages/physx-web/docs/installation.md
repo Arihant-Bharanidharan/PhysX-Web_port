@@ -35,8 +35,8 @@ import { CAPABILITY_INVENTORY, KNOWN_LIMITATIONS } from "physx-web/capabilities"
 
 ## What ships
 
-The package manifest declares `dist/`, `docs/`, `README.md`, `LICENSE.md`, and
-`THIRD_PARTY_NOTICES.md`. The WASM glue and binary are colocated under
+The package manifest declares `dist/`, `docs/`, `examples/`, `README.md`,
+`LICENSE.md`, `LICENSES/`, and `THIRD_PARTY_NOTICES.md`. The WASM glue and binary are colocated under
 `dist/vendor/wasm/` so `new URL("physx-web.wasm", import.meta.url)` resolves without
 a server route or absolute path. Heavy modules are loaded with dynamic `import()` on
 first use.
@@ -61,6 +61,5 @@ console.log(getCapabilities());
 Each `BackendReport` contains `kind`, `available`, `selection`, and an optional
 `reason` and `capabilities`. Check `available` rather than assuming a backend.
 
-> The built `dist/` tree was absent in the audited source tree. Treat the export map
-> above as the frozen contract; verify it against a real published build before
-> relying on it in production. See [limitations](limitations.md).
+V0.1 is an early development pre-release, not production-ready V1.0. See
+[limitations](limitations.md) and the backend matrix before selecting a backend.

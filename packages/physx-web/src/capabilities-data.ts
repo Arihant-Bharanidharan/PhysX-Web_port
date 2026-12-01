@@ -551,7 +551,7 @@ export const KNOWN_LIMITATIONS: readonly string[] = Object.freeze([
 
   // ---- Full Limitations Audit: milestone scope ----------------------------
   "M31.A PASS is scoped to its 12/12 qualified gate contract only; no full legacy regression was executed or implied by that marker.",
-  "The built dist/ tree and the 0.31.0 npm tarball are present on disk; earlier claims that dist/ is absent are stale.",
+  "V0.1 ships a fresh package with declarations and required WASM/decoder assets; package integrity and runtime support are separately gated.",
   "M31.B HYPERSTREAM is PARTIAL: constrained-network startup improved, but the streaming frame-stall target and cross-device qualification remain open.",
   "M31.B adaptive representation selection applies only to caller-supplied identity/gzip/Zstd URLs while retaining canonical digests.",
   "M31.B progressive-loader telemetry reports sums per operation; overlapping operations make those sums non-additive wall-clock startup time.",

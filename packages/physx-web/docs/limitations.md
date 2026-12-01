@@ -50,13 +50,9 @@ listed here as supported should be treated as unverified.
 - **Distinct code paths must not be conflated.** The synchronous native/WASM C
   ABI, the TypeScript cwrap facade, and the WebGPU backend are separate; none
   is a wrapper around another.
-- **The built `dist/` tree is present on disk** at the audited tree (HEAD
-  `6d0c5b3352c908130bf95b2bc5a829415b08860d`): 143 files, including
-  `dist/index.js`, `dist/api-inventory.js` and generated `.d.ts` output. The
-  `0.31.0` npm tarball is also present at `build/npm/physx-web-0.31.0.tgz`.
-  Earlier claims that `dist/` was absent are stale. Presence is still not a
-  published-build or browser-runtime guarantee: export subpaths resolve only
-  after a real build, and this edit re-ran the build and structural verifiers.
+- **The V0.1 build emits ESM, declarations, WASM and decoder assets.** A
+  tarball presence or successful import is not browser-runtime or hardware
+  qualification; use the release-specific gate results and backend matrix.
 
 ## Graphics (OPERATION GRAPHICS CLOSURE)
 
@@ -180,7 +176,7 @@ always scope-qualified and never implies a full legacy regression:
 |---|---|---|
 | M31.A | PASS within qualified scope | The 12/12 APEX gate contract was re-executed (`PHYSX_M31_A_APEX_SDK_PASS`). No full legacy regression is implied. |
 | M31.B | PARTIAL | Medium/large constrained-network first-playable gains verified; frame-stall goal, locked pre-change comparison, licensed representative assets and MX450 qualification remain open. |
-| M31.C | PARTIAL | Packaged Node WASM and 21 WASM SIMPLE body controls pass the clean-consumer gate. `PhysX.native.discover()` reports installed artifacts without claiming device availability. The complete SIMPLE API remains incomplete. Adaptive execution, active-download preemption, full GPU telemetry, SIMD/threaded WASM, surface chemistry, device-buffer ABI and atmosphere-control workstreams remain unqualified. |
+| M31.C | PARTIAL | Packaged scalar Node WASM and 21 WASM SIMPLE body controls pass the clean-consumer gate. Native discovery reports artifacts but does not load or qualify CUDA. Full SIMPLE shape/material/filter/query/joint coverage, adaptive execution qualification, GPU telemetry, SIMD/threaded WASM, surface kinetics, device-buffer ABI and atmosphere numerical controls remain incomplete or unqualified. |
 | M32 | PARTIAL | Lossless delivery, browser-delivery comparison and Linux package paths are recorded; WebGPU equivalence/correctness claims are not promoted here. |
 | M33 | Deferred to V1.1 | No M33 capability is advertised in this inventory. |
 | Full legacy regression | NOT RUN | No unqualified PASS is inferred from a public symbol resolving. |

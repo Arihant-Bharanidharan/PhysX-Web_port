@@ -20,7 +20,7 @@ type QueryHit = { hit: boolean; body: number; position: Vec3; normal: Vec3; dist
 `src/sdk.ts:651`). It is a lazy routing layer over the same gated modules — every
 namespace is frozen and resolves its implementation on first use. The table below
 lists the **canonical flat paths present in the published `dist/` build**
-(verified in the `0.31.0` tarball). These are the paths consumer code should use.
+(verified in the `0.1.0` tarball). These are the paths consumer code should use.
 
 | Namespace | Flat public routes |
 |---|---|
@@ -55,7 +55,7 @@ claim that a CUDA device is usable.
 ### Flat paths vs. source-only nested aliases
 
 The current source tree (`src/sdk.ts`) additionally defines **nested aliases** that
-are *not* in the canonical `0.31.0` tarball. They are aliases to the same frozen
+are *not* in the canonical `0.1.0` tarball. They are aliases to the same frozen
 routes, not new implementations, but a consumer pinned to the published package
 must use the flat paths above:
 

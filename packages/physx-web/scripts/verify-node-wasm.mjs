@@ -207,6 +207,7 @@ process.stdout.write("RESULT_JSON:" + JSON.stringify({
 `;
 
 let consumerOut = "";
+let examplesOut = "";
 let tarball = "";
 let observations = null;
 
@@ -233,7 +234,18 @@ check("clean consumer installs the tarball offline", () => {
   run(npm, ["install", join(work, tarball), "--offline", "--no-audit", "--no-fund", "--ignore-scripts"], consumer, env);
   writeFileSync(join(consumer, "test.mjs"), CHILD_TEST);
   consumerOut = run(process.execPath, ["test.mjs"], consumer, env);
+  const quickstart = run(process.execPath,
+    ["node_modules/physx-web/examples/node-wasm-quickstart.mjs"], consumer, env);
+  const capabilities = run(process.execPath,
+    ["node_modules/physx-web/examples/capabilities.mjs"], consumer, env);
+  examplesOut = quickstart + "\n" + capabilities;
   return "bare specifier imported and physics exercised from installed package";
+});
+
+check("documented package examples run from clean consumer", () => {
+  assert(examplesOut.includes('"backend":"cpu-wasm"'), `WASM quickstart output missing: ${examplesOut}`);
+  assert(examplesOut.includes('"m31C"'), `capability example output missing: ${examplesOut}`);
+  return "WASM quickstart and capability report executed from installed tarball";
 });
 
 check("consumer ran real physics with no overrides", () => {
