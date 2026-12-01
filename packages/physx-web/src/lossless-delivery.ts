@@ -46,7 +46,8 @@ export interface DeliveryOptions {
   maxAssetBytes?: number;
   /** Optional caller-owned persistent cache; corrupt entries are discarded. */
   persistentCache?: import('./asset-cache.js').AssetCache;
-  /** Auto uses a module Worker when supported; main is an explicit fallback. */
+  /** Auto uses a bounded module Worker when supported; main is an explicit fallback. */
+  gzipMode?: 'auto' | 'worker' | 'main';
   zstdMode?: 'auto' | 'worker' | 'main';
   meshoptMode?: 'auto' | 'worker' | 'main';
   /** Maximum retries after a network interruption; byte-range resume requires encodedByteLength. */
@@ -69,6 +70,11 @@ export interface DeliveryTelemetry {
   persistentFailures: number;
   workerDecodes: number;
   mainThreadDecodes: number;
+  workerDecodedBytes: number;
+  /** In-flight transferred input plus declared output buffers, excluding codec internals. */
+  workerBufferBytesInFlight: number;
+  /** High-water mark for the in-flight transferred input plus output-buffer reservation. */
+  workerBufferBytesPeak: number;
   resumedDownloads: number;
   preemptedDownloads: number;
   /** Sums of per-request elapsed times; concurrent operations can overlap. */
@@ -199,48 +205,77 @@ async function digestBytes(bytes: Uint8Array): Promise<string> {
     .map((value) => value.toString(16).padStart(2, "0")).join("");
 }
 
-async function canonicalBytes(response: Response, asset: DeliveryAsset, onPayload: (bytes: number) => void,
-  signal: AbortSignal, zstdMode: 'auto' | 'worker' | 'main', meshoptMode: 'auto' | 'worker' | 'main', onDecode: (worker: boolean) => void,
-  onTiming: (kind: 'decode' | 'hash', ms: number) => void): Promise<Uint8Array> {
-  if (!response.ok) throw new Error(`asset ${asset.id} HTTP ${response.status}`);
-  // A .gz payload is an asset encoding, not an HTTP Content-Encoding response.
-  if (asset.encoding !== "identity" && response.headers.get("content-encoding")) {
-    throw new Error(`asset ${asset.id} must not use HTTP Content-Encoding with manifest compression`);
-  }
-  const readBounded = async (stream: ReadableStream<Uint8Array>, maximum: number): Promise<Uint8Array> => {
-    const reader = stream.getReader();
-    const chunks: Uint8Array[] = [];
-    let length = 0;
-    try {
-      for (;;) {
-        const next = await reader.read();
-        if (next.done) break;
-        length += next.value.byteLength;
-        if (length > maximum) throw new Error(`asset ${asset.id} exceeds declared byte budget`);
-        chunks.push(next.value);
-      }
-    } catch (error) {
-      await reader.cancel().catch(() => undefined);
-      throw error;
-    } finally {
-      reader.releaseLock();
+async function readExactStream(stream: ReadableStream<Uint8Array>, size: number, assetId: string): Promise<Uint8Array> {
+  const output = new Uint8Array(size);
+  const reader = stream.getReader();
+  let offset = 0;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      if (next.value.byteLength > size - offset) throw new Error(`asset ${assetId} exceeds declared byte length`);
+      output.set(next.value, offset);
+      offset += next.value.byteLength;
     }
-    const bytes = new Uint8Array(length);
-    let offset = 0;
-    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-    return bytes;
-  };
-  const payload = response.body
-    ? await readBounded(response.body, asset.byteLength * 2 + 65536)
-    : new Uint8Array(await response.arrayBuffer());
-  onPayload(payload.byteLength);
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally { reader.releaseLock(); }
+  if (offset !== size) throw new Error(`asset ${assetId} decoded length mismatch`);
+  return output;
+}
+
+async function decodeInWorker(payload: Uint8Array, asset: DeliveryAsset, signal: AbortSignal,
+  kind: 'gzip' | 'zstd' | 'meshopt', decoderUrl: string | undefined,
+  onWorkerBufferDelta: (bytes: number) => void): Promise<Uint8Array> {
+  const worker = new Worker(new URL('./zstd-worker.js', import.meta.url), { type: 'module' });
+  const transferable = payload.byteOffset === 0 && payload.byteLength === payload.buffer.byteLength
+    ? payload.buffer as ArrayBuffer : payload.slice().buffer as ArrayBuffer;
+  const reservedBytes = transferable.byteLength + asset.byteLength;
+  onWorkerBufferDelta(reservedBytes);
+  try {
+    return await new Promise<Uint8Array>((resolve, reject) => {
+      const onAbort = () => reject(signal.reason);
+      const cleanup = () => signal.removeEventListener('abort', onAbort);
+      signal.addEventListener('abort', onAbort, { once: true });
+      worker.onmessage = (event: MessageEvent<{ bytes?: ArrayBuffer; error?: string }>) => {
+        cleanup();
+        if (signal.aborted) { reject(signal.reason); return; }
+        if (event.data.error || !(event.data.bytes instanceof ArrayBuffer)) {
+          reject(new Error(event.data.error ?? 'invalid decoder worker output'));
+        } else resolve(new Uint8Array(event.data.bytes));
+      };
+      worker.onerror = event => { cleanup(); reject(new Error(event.message)); };
+      if (signal.aborted) { cleanup(); reject(signal.reason); return; }
+      worker.postMessage({ decoderUrl, payload: transferable, size: asset.byteLength,
+        kind, stride: asset.meshoptStride }, [transferable]);
+    });
+  } finally {
+    worker.terminate();
+    onWorkerBufferDelta(-reservedBytes);
+  }
+}
+
+async function canonicalBytes(payload: Uint8Array, asset: DeliveryAsset,
+  signal: AbortSignal, gzipMode: 'auto' | 'worker' | 'main', zstdMode: 'auto' | 'worker' | 'main',
+  meshoptMode: 'auto' | 'worker' | 'main', onDecode: (worker: boolean, bytes: number) => void,
+  onWorkerBufferDelta: (bytes: number) => void,
+  onTiming: (kind: 'decode' | 'hash', ms: number) => void): Promise<Uint8Array> {
   if (payload.byteLength > asset.byteLength * 2 + 65536) throw new Error(`asset ${asset.id} exceeds declared transfer budget`);
   let bytes = payload;
   const decodeStart = performance.now();
   if (asset.encoding === "gzip") {
-    if (typeof DecompressionStream === "undefined") throw new Error("gzip DecompressionStream unavailable");
-    const stream = new Blob([payload]).stream().pipeThrough(new DecompressionStream("gzip"));
-    bytes = await readBounded(stream, asset.byteLength);
+    const canWorker = typeof Worker !== 'undefined' && typeof DecompressionStream !== 'undefined';
+    if (gzipMode === 'worker' && !canWorker) throw new Error('gzip worker decoding is unavailable');
+    if (gzipMode !== 'main' && canWorker) {
+      bytes = await decodeInWorker(payload, asset, signal, 'gzip', undefined, onWorkerBufferDelta);
+      onDecode(true, bytes.byteLength);
+    } else {
+      if (typeof DecompressionStream === 'undefined') throw new Error("gzip DecompressionStream unavailable");
+      const stream = new Blob([payload]).stream().pipeThrough(new DecompressionStream("gzip"));
+      bytes = await readExactStream(stream, asset.byteLength, asset.id);
+      onDecode(false, bytes.byteLength);
+    }
   } else if (asset.encoding === "zstd" || asset.encoding === "meshopt") {
     // Use the decoder already shipped by the pinned optional Three.js package.
     // The output capacity is the manifest's bounded canonical byte length;
@@ -252,24 +287,8 @@ async function canonicalBytes(response: Response, asset: DeliveryAsset, onPayloa
     if (mode === 'worker' && !canWorker) throw new Error(`${asset.encoding} worker decoding is unavailable`);
     if (mode !== 'main' && canWorker) {
       const decoderUrl = resolver!(specifier);
-      const worker = new Worker(new URL('./zstd-worker.js', import.meta.url), { type: 'module' });
-      try {
-        bytes = await new Promise<Uint8Array>((resolve, reject) => {
-          const onAbort = () => reject(signal.reason);
-          signal.addEventListener('abort', onAbort, { once: true });
-          worker.onmessage = (event: MessageEvent<{ bytes?: ArrayBuffer; error?: string }>) => {
-            signal.removeEventListener('abort', onAbort);
-            if (event.data.error || !(event.data.bytes instanceof ArrayBuffer)) reject(new Error(event.data.error ?? 'invalid worker output'));
-            else resolve(new Uint8Array(event.data.bytes));
-          };
-          worker.onerror = (event) => { signal.removeEventListener('abort', onAbort); reject(new Error(event.message)); };
-          if (signal.aborted) { signal.removeEventListener('abort', onAbort); reject(signal.reason); return; }
-          const transferable = payload.slice().buffer as ArrayBuffer;
-          worker.postMessage({ decoderUrl, payload: transferable, size: asset.byteLength,
-            kind:asset.encoding, stride:asset.meshoptStride }, [transferable]);
-        });
-        onDecode(true);
-      } finally { worker.terminate(); }
+      bytes = await decodeInWorker(payload, asset, signal, asset.encoding, decoderUrl, onWorkerBufferDelta);
+      onDecode(true, bytes.byteLength);
     } else {
       if(asset.encoding==='meshopt') {
         const module=await loadModule<{MeshoptDecoder:{ready:Promise<void>;decodeVertexBuffer(target:Uint8Array,count:number,stride:number,source:Uint8Array):void}}>(specifier);
@@ -284,7 +303,7 @@ async function canonicalBytes(response: Response, asset: DeliveryAsset, onPayloa
         await decoder.init();
         bytes = decoder.decode(payload, asset.byteLength);
       }
-      onDecode(false);
+      onDecode(false, bytes.byteLength);
     }
   }
   if (asset.encoding !== 'identity') onTiming('decode', performance.now() - decodeStart);
@@ -307,6 +326,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   const cacheBudgetBytes = options.cacheBudgetBytes ?? 64 * 1024 * 1024;
   const transientBudgetBytes = options.transientBudgetBytes ?? 128 * 1024 * 1024;
   const maxAssetBytes = options.maxAssetBytes ?? 16 * 1024 * 1024;
+  const gzipMode = options.gzipMode ?? 'auto';
   const zstdMode = options.zstdMode ?? 'auto';
   const meshoptMode = options.meshoptMode ?? 'auto';
   const downloadRetries = options.downloadRetries ?? 2;
@@ -315,7 +335,8 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     || !Number.isSafeInteger(cacheBudgetBytes) || cacheBudgetBytes < 0
     || !Number.isSafeInteger(transientBudgetBytes) || transientBudgetBytes < 65536 || transientBudgetBytes > 1536 * 1024 * 1024
     || !Number.isSafeInteger(maxAssetBytes) || maxAssetBytes < 1 || maxAssetBytes > MAX_CHUNK_BYTES
-    || !['auto', 'worker', 'main'].includes(zstdMode) || !['auto', 'worker', 'main'].includes(meshoptMode)
+    || !['auto', 'worker', 'main'].includes(gzipMode) || !['auto', 'worker', 'main'].includes(zstdMode)
+    || !['auto', 'worker', 'main'].includes(meshoptMode)
     || !Number.isSafeInteger(downloadRetries) || downloadRetries < 0 || downloadRetries > 8) {
     throw new RangeError("invalid delivery concurrency or memory budget");
   }
@@ -343,6 +364,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   let persistentHits = 0;
   let persistentFailures = 0;
   let workerDecodes = 0, mainThreadDecodes = 0;
+  let workerDecodedBytes=0, workerBufferBytesInFlight=0, workerBufferBytesPeak=0;
   let resumedDownloads = 0;
   let preemptedDownloads = 0, resumableBytes = 0;
   let outstandingLoads = 0;
@@ -354,7 +376,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   };
 
   const download = async (asset: DeliveryAsset, signal: AbortSignal,
-    resume?: { parts: Uint8Array[]; length: number }): Promise<Response> => {
+    resume?: { parts: Uint8Array[]; length: number }): Promise<Uint8Array> => {
     const maximum = asset.encodedByteLength ?? asset.byteLength * 2 + 65536;
     let parts: Uint8Array[] = resume?.parts ?? [];
     let length = resume?.length ?? 0;
@@ -400,7 +422,10 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
         const payload = new Uint8Array(length);
         let offset = 0;
         for (const part of parts) { payload.set(part, offset); offset += part.byteLength; }
-        return new Response(payload);
+        // Drop references to the received stream chunks before decompression
+        // and cache work begin; payload now owns the assembled transfer bytes.
+        parts.length = 0;
+        return payload;
       } catch (error) {
         if (signal.aborted && signal.reason === PREEMPT_DOWNLOAD && asset.encodedByteLength !== undefined) {
           throw new PreemptedDownload({ parts, length });
@@ -430,7 +455,9 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
       cacheBytes -= cache.get(oldest)?.byteLength ?? 0;
       cache.delete(oldest);
     }
-    cache.set(sha256, value.slice());
+    // value is manager-owned canonical output, never returned directly.
+    // Retaining it avoids a second full-size copy; public loads still clone.
+    cache.set(sha256, value);
     cacheBytes += value.byteLength;
   };
   const pump = (): void => {
@@ -463,14 +490,15 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
       void (async () => {
         try {
           const networkStart=performance.now();
-          let response: Response;
-          try { response = await download(task.asset, task.requestController.signal, resume); }
+          let payload: Uint8Array;
+          try { payload = await download(task.asset, task.requestController.signal, resume); }
           finally { networkMs+=performance.now()-networkStart; }
           let bytes: Uint8Array;
           try {
-            bytes = await canonicalBytes(response, task.asset,
-              () => {}, task.controller.signal, zstdMode, meshoptMode,
-              (worker) => { if (worker) workerDecodes++; else mainThreadDecodes++; },
+            bytes = await canonicalBytes(payload, task.asset,
+              task.controller.signal, gzipMode, zstdMode, meshoptMode,
+              (worker, decoded) => { if (worker) workerDecodes++; else mainThreadDecodes++; if(worker) workerDecodedBytes+=decoded; },
+              delta => { workerBufferBytesInFlight+=delta; workerBufferBytesPeak=Math.max(workerBufferBytesPeak,workerBufferBytesInFlight); },
               (kind, ms) => { if(kind==='decode') {decompressionMs+=ms; decompressedBytes+=task.asset.byteLength;} else hashMs+=ms; });
           } catch (error) {
             integrityFailures++;
@@ -486,7 +514,9 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
             finally { persistentCacheMs+=performance.now()-cacheStart; }
           }
           if (task.controller.signal.aborted) throw task.controller.signal.reason;
-          task.resolve(bytes.slice());
+          // awaitShared returns a fresh copy for each caller. The task promise
+          // stays private to the manager, so another clone here was redundant.
+          task.resolve(bytes);
         } catch (error) {
           if (error instanceof PreemptedDownload && !task.controller.signal.aborted) {
             const partial = error.partial;
@@ -663,6 +693,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     getTelemetry: () => ({ transferredBytes, decodedBytes, cacheBytes, cacheHits, requests,
       integrityFailures, activeRequests: active, queuedRequests: pending.length, outstandingLoads,
       reservedTransientBytes: reservedTransientBytes+resumableBytes, transientBudgetBytes, persistentHits, persistentFailures, workerDecodes, mainThreadDecodes, resumedDownloads, preemptedDownloads,
-      networkMs, decompressionMs, decompressedBytes, hashMs, persistentCacheMs }),
+      networkMs, decompressionMs, decompressedBytes, hashMs, persistentCacheMs,
+      workerDecodedBytes,workerBufferBytesInFlight,workerBufferBytesPeak }),
   };
 }

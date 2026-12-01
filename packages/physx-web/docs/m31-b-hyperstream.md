@@ -234,3 +234,87 @@ claim a fix. MX450 remains unqualified; only Intel gen-12lp was observed.
 Benchmark JSON under `build/m32-3-play-*` is local evidence and is not shipped.
 No lossy setting is enabled; canonical-byte and GPU texture readback checks
 passed.
+
+### M31.B memory and latency closure (2026-12-01)
+
+The delivery manager now routes gzip through its existing bounded decoder
+worker by default when the browser supports module workers and
+`DecompressionStream`; `{ gzipMode: 'main' }` retains an explicit fallback and
+`{ gzipMode: 'worker' }` fails closed when worker support is absent. The worker
+receives the complete transfer buffer by ownership transfer, feeds it into
+`DecompressionStream` as a single `ReadableStream` chunk (without constructing
+a full-input `Blob` copy), allocates exactly the manifest-declared canonical
+output once, copies each decoded chunk into that fixed output as it arrives,
+checks its exact length, and transfers the output back. Existing SHA-256
+verification still precedes cache insertion and delivery. Zstandard and
+Meshoptimizer share the same worker lifecycle and transfer accounting.
+
+The verified buffer lifetime is: network chunks are temporarily held until the
+transfer completes; one exact assembled transfer buffer is produced and the
+chunk references are released; worker-compatible buffers are transferred
+without a second full-input copy; one canonical output buffer is decoded and
+hashed; the in-memory content-addressed cache retains that manager-owned
+buffer without cloning; IndexedDB still makes its isolated durable copy; and
+each public caller receives its own copy. The decoded output is bounded by the
+manifest byte length. Preempted partial ranges retain only the bounded chunks
+needed for validated resumption. The worker high-water counter measures the
+compressed input plus declared output reservations across active workers; it
+does not include browser codec internals. Chrome does not expose worker-local
+heap, and `measureUserAgentSpecificMemory()` was unavailable in this run, so
+the worker value below is an accounted buffer reservation rather than a claim
+of total worker-process memory.
+
+The same large generated fixture was replayed in counterbalanced A/B/C/D and
+D/C/B/A order, one WebGPU browser at a time, at 2 MB/s and 80 ms emulated
+latency. Each mode produced the same 123-frame trajectory SHA-256
+`f4046face627e7a981395dbf0a60751267b7bb93a346ffbc14edcf311c3d5cf7` and
+rendered-frame SHA-256
+`e3177eb9fd1f5268071a6873c098405479ed05eb051befae50d578adb392d02c`.
+Numbers below are medians of the two counterbalanced observations; individual
+values are in the local `build/m32-3-play-JYJdYQ/isolation/` JSON artifacts.
+
+| Mode | RAF p95 | RAF gaps >50 ms / 123 frames | Largest RAF gap | Simulation p95 | State readback p95 | Peak JS heap | GPU-completed FPS | Post-start fence p95 | Worker decode evidence |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| A resident | 49.95 ms | 4 | 775 ms | 28.95 ms | 6.4 ms | 202 MiB | 24.60 | 4.05 ms | 37 / 124,723,318 B |
+| B download only | 50.15 ms | 8.5 | 375 ms | 32.35 ms | 8.95 ms | 45.8 MiB | 25.17 | 5.45 ms | 4 / 18,169 B (initial scene only) |
+| C download + decode | 75.1 ms | 25.5 | 383 ms | 51.55 ms | 17.2 ms | 179 MiB | 21.26 | 5.8 ms | 37 / 124,723,318 B |
+| D full production preparation | 91.75 ms | 35 | 383 ms | 60.1 ms | 27.3 ms | 308 MiB | 18.82 | 4.9 ms | 37 / 124,723,318 B |
+
+The measured incremental regression is material: C versus download-only B adds
+25 ms RAF p95 and 17 gaps over 50 ms; D versus C adds 16.65 ms p95 and 9.5
+gaps. Decode completion is worker-only in C/D (37 worker decodes, zero main
+thread decodes), but simulation and state-readback p95 also rise substantially.
+This supports CPU/memory contention from full-asset preparation, even with
+main-thread decoding removed. Post-start fences remain around 4–6 ms p95, so
+the data does not support attributing the C/D difference to sustained GPU
+completion latency. D's upload submission measured 171–213 ms cumulatively
+across the run; that sum spans all yielded preparation work and does not
+establish upload time as the cause of individual RAF gaps. The A runs still
+show cold/baseline long gaps (600–950 ms), so raw maximum gaps alone are not
+attributable to streaming. The tested >50 ms acceptance remains unmet.
+
+Worker decoded bytes matched the complete 124,723,318 B canonical tier in C/D.
+The active transferred-input-plus-output reservation peaked at 11,105,075 B
+(10.59 MiB) in C/D and returned to zero after work; B peaked at 17,621 B.
+Sampled `performance.memory` heap peaks were 179 MiB in C and 308 MiB in D,
+down from the preceding zero-gzip-worker C (309–313 MiB) and D (410–490 MiB)
+observations. These heap and historical comparisons are browser-specific and
+do not include a separately measured worker heap or GPU driver allocation.
+Cold-profile IndexedDB operation-time sums were 2.05–2.38 s for C/D and
+overlap concurrent requests; they are not wall-clock cache latency. The
+targeted browser cache gate passed offline persistent reuse, corrupt-entry
+repair, v1 migration, quota eviction, Zstandard and Meshoptimizer worker
+reconstruction, incremental chunk reuse (275 B transferred), and interrupted
+Range recovery (49,152 canonical bytes, 2 requests). The same-profile runtime
+restart gate passed 45/45 warm hits with zero runtime bytes after a cold
+45-request, 200,884-byte load.
+
+`npm run typecheck`, `npm run build`, package verification (16/16), the clean
+packaged Node consumer (11/11), lossless delivery, scheduling, urgent
+preemption, and M29 provider selftests passed. The browser isolation driver now
+fails if C/D do not report real worker decodes, transferred output bytes, a
+nonzero bounded reservation peak, zero outstanding worker buffers at completion,
+and actual background assets decoded. MX450 and worker-private heap remain
+unqualified/unobservable in this environment. **M31.B remains PARTIAL** because
+streaming still adds frequent >50 ms gaps; no new concurrency or simulation
+settings were selected from these measurements.

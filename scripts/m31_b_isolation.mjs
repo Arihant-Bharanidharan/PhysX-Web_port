@@ -27,6 +27,16 @@ for (const isolation of conditions) {
   const marker = result.text.lastIndexOf('M31_B_ISOLATION_PASS');
   const payload = result.text.slice(marker + 'M31_B_ISOLATION_PASS'.length).trim().replace(/^\\n/, '');
   const parsed = JSON.parse(payload);
+  if (['C', 'D'].includes(isolation)) {
+    const telemetry=parsed.telemetry;
+    if (!telemetry || telemetry.workerDecodes < 1 || telemetry.workerDecodedBytes < 1 ||
+        telemetry.workerBufferBytesInFlight !== 0 || telemetry.workerBufferBytesPeak < 1) {
+      throw new Error(`condition ${isolation} did not prove bounded worker decoding: ${JSON.stringify(telemetry)}`);
+    }
+    if (isolation === 'C' && parsed.backgroundDecode?.assetCount < 1) {
+      throw new Error('condition C did not decode its background assets');
+    }
+  }
   results.push(parsed);
   fs.writeFileSync(`${outputDir}/${round}-${isolation}.json`, JSON.stringify(parsed, null, 2));
   process.stdout.write(JSON.stringify({ condition: isolation, frames: parsed.scenarioFrames,
