@@ -40,6 +40,10 @@ try {
 } finally { clearInterval(timer); }
 if(result.passed) {
   const measurements=JSON.parse(result.text.split('\n').slice(1).join('\n'));
+  if(process.platform==='win32' && workingSetSamples===0) throw Error('Chrome process memory was not sampled');
+  for(const mode of ['progressive','eager','warm']) {
+    if(!Number.isFinite(measurements[mode]?.agentMemoryBytes)) throw Error(`user-agent memory unavailable for ${mode}`);
+  }
   measurements.processMemory={sampledWorkingSetBytes,workingSetSamples,
     note:'Maximum sampled sum of this Chrome process tree working sets; shared pages may be counted more than once, and GPU driver memory is excluded.'};
   writeFileSync(join(fixture,'results.json'),JSON.stringify(measurements,null,2));
