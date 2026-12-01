@@ -15,7 +15,9 @@ asset-cache startup. Asset byte counts exclude SDK and renderer modules; the
 separate Resource Timing count includes requested same-origin resources. Heap
 numbers are browser-reported JavaScript heap samples. When supported, one
 user-agent memory snapshot is taken after gameplay; it is not a peak or total
-process/GPU memory measure. The runs are sequential in one browser, so GPU shader and driver caches
+process/GPU memory measure. On Windows the runner also samples the sum of the
+Chrome process-tree working sets across the complete three-mode run; shared
+pages may be counted more than once and GPU driver memory is excluded. The runs are sequential in one browser, so GPU shader and driver caches
 and run order can affect latency; they do not establish a speedup. Frame timing
 includes physics, readback, rendering, and an explicit GPU queue-completion
 wait. The fixture is intentionally small and is not a production game benchmark.
@@ -46,3 +48,9 @@ steps after five warmups. On this run, fast-mode baseline/optimized throughput
 was 18.0/109.0 steps/s and deterministic throughput was 72.0/101.9 steps/s;
 the two sampled body states matched exactly in each mode. These single,
 sequential samples are not a statistically controlled hardware speedup claim.
+
+A separate instrumented run recorded post-game user-agent memory snapshots of
+21.0, 21.0, and 21.0 MB for progressive, eager, and warm respectively. Across
+the entire three-mode run, 23 operating-system samples yielded a maximum sum
+of Chrome process working sets of 1.21 GB. That sum may double-count shared
+pages, excludes GPU driver allocations, and is not a per-mode or exact peak.

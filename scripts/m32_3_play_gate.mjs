@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFile } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { runBrowserGate } from './m31_browser_gate.mjs';
@@ -17,11 +17,33 @@ run('npm',['install','--prefix',fixture,'--offline','--ignore-scripts','--omit=o
 mkdirSync(join(fixture,'node_modules'),{recursive:true});
 cpSync(resolve('packages/physx-web/node_modules/three'),join(fixture,'node_modules/three'),{recursive:true});
 process.env.PHYSX_M32_ISOLATE='1';
-const result=await runBrowserGate({tag:'m32-3-play',exampleRelPath:'examples/m32-3-play',
-  passMarker:'M32_3_PLAY_INTEGRATION_PASS',failMarker:'M32_3_PLAY_INTEGRATION_FAIL',
-  timeoutMs:180000,query:`fixture=${name}&test=1`});
+// Sample the working sets of this gate's own Chrome process tree. This is a
+// sampled sum, not a GPU-driver allocation or an exact instantaneous peak;
+// shared pages can be counted in more than one process.
+let sampledWorkingSetBytes=0, workingSetSamples=0, sampling=false;
+const sampleProcesses=()=>{
+  if(process.platform!=='win32' || sampling) return;
+  sampling=true;
+  const command=`$p=@(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'"); $ids=@($p | Where-Object ParentProcessId -eq ${process.pid} | ForEach-Object ProcessId); for($i=0;$i -lt $ids.Count;$i++){ $parentId=$ids[$i]; $ids+=@($p | Where-Object ParentProcessId -eq $parentId | ForEach-Object ProcessId) }; if($ids.Count){($p | Where-Object { $_.ProcessId -in $ids } | Measure-Object WorkingSetSize -Sum).Sum}`;
+  execFile('powershell.exe',['-NoProfile','-NonInteractive','-Command',command],{timeout:10000,windowsHide:true},(error,stdout)=>{
+    sampling=false;
+    const value=Number(stdout.trim());
+    if(!error && Number.isFinite(value) && value>0) { sampledWorkingSetBytes=Math.max(sampledWorkingSetBytes,value); workingSetSamples++; }
+  });
+};
+const timer=setInterval(sampleProcesses,2000);
+let result;
+try {
+  result=await runBrowserGate({tag:'m32-3-play',exampleRelPath:'examples/m32-3-play',
+    passMarker:'M32_3_PLAY_INTEGRATION_PASS',failMarker:'M32_3_PLAY_INTEGRATION_FAIL',
+    timeoutMs:180000,query:`fixture=${name}&test=1`});
+} finally { clearInterval(timer); }
 if(result.passed) {
-  writeFileSync(join(fixture,'results.json'),JSON.stringify(JSON.parse(result.text.split('\n').slice(1).join('\n')),null,2));
+  const measurements=JSON.parse(result.text.split('\n').slice(1).join('\n'));
+  measurements.processMemory={sampledWorkingSetBytes,workingSetSamples,
+    note:'Maximum sampled sum of this Chrome process tree working sets; shared pages may be counted more than once, and GPU driver memory is excluded.'};
+  writeFileSync(join(fixture,'results.json'),JSON.stringify(measurements,null,2));
+  console.log(`Chrome process memory: ${JSON.stringify(measurements.processMemory)}`);
   console.log(`Results: ${join(fixture,'results.json')}`);
 }
 if(!result.passed) process.exitCode=1;
