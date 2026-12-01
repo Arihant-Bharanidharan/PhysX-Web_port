@@ -148,8 +148,12 @@ than hidden, and none of them supports an unrestricted accuracy claim:
   direct/indirect irradiance are approximated for small-scale scenes only. This
   is a **finite-wavelength, finite-LUT numerical model, not unrestricted spectral
   atmospheric transport**. Sun direction comes from upstream
-  `getSunDirectionECEF`; the decorative `Sky.js` / `SkyMesh.js` factories remain
-  separate Preetham approximations.
+  `getSunDirectionECEF`; supported coefficients, world-to-unit scale,
+  ray-scattering samples and LUT dimensions can be changed through the public
+  handle, then regenerated through the upstream pipeline. The in-memory LUT
+  textures are reused within a context; there is no persistent cross-context
+  cache. The decorative `Sky.js` / `SkyMesh.js` factories remain separate
+  Preetham approximations.
 - **Contact shadows (`PHYSX_CONTACT_SHADOWS_PASS`).** A dedicated depth-only
   `RenderTarget` plus the upstream `GaussianBlurNode` `gaussianBlur` factory
   (sigma 4 → kernel size 11, `premultipliedAlpha:false`), following the official

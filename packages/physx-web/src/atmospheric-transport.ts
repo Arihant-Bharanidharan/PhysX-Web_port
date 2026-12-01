@@ -39,6 +39,7 @@ export interface AtmosphereDensityLayer {
 
 /** Supported numeric fields of the pinned upstream AtmosphereParameters API. */
 export interface AtmosphericNumericalParameters {
+  readonly worldToUnit?: number;
   readonly solarIrradiance?: Vec3Tuple;
   readonly sunAngularRadius?: number;
   readonly bottomRadius?: number;
@@ -258,14 +259,14 @@ function applyNumericalParameters(parameters: any, overrides: AtmosphericNumeric
     }
   }
   const scalarFields = [
-    "sunAngularRadius", "bottomRadius", "topRadius", "miePhaseFunctionG", "minCosLight",
+    "worldToUnit", "sunAngularRadius", "bottomRadius", "topRadius", "miePhaseFunctionG", "minCosLight",
   ] as const;
   for (const key of scalarFields) {
     const value = overrides[key];
     if (value !== undefined) { requireFinite(value, key); parameters[key] = value; }
   }
-  if (parameters.sunAngularRadius <= 0 || parameters.bottomRadius <= 0 || parameters.topRadius <= parameters.bottomRadius) {
-    throw new RangeError("sunAngularRadius and bottomRadius must be positive, and topRadius must exceed bottomRadius");
+  if (parameters.worldToUnit <= 0 || parameters.sunAngularRadius <= 0 || parameters.bottomRadius <= 0 || parameters.topRadius <= parameters.bottomRadius) {
+    throw new RangeError("worldToUnit, sunAngularRadius and bottomRadius must be positive, and topRadius must exceed bottomRadius");
   }
   if (parameters.miePhaseFunctionG < -1 || parameters.miePhaseFunctionG > 1 ||
       parameters.minCosLight < -1 || parameters.minCosLight > 1) {
@@ -295,13 +296,11 @@ export async function createAtmosphericTransport(
 
   let atmosphere: any;
   let geospatial: any;
-  let geospatialWebGPU: any;
   let threeWebGPU: any;
   try {
-    [atmosphere, geospatial, geospatialWebGPU, threeWebGPU] = await Promise.all([
+    [atmosphere, geospatial, threeWebGPU] = await Promise.all([
       load<any>(ATMOSPHERE_WEBGPU),
       load<any>(GEOSPATIAL),
-      load<any>(GEOSPATIAL_WEBGPU),
       load<any>(THREE_WEBGPU),
     ]);
   } catch {
@@ -319,7 +318,7 @@ export async function createAtmosphericTransport(
     typeof skyFactory !== "function" ||
     typeof geospatial?.Ellipsoid !== "function" ||
     typeof geospatial?.Geodetic !== "function" ||
-    typeof geospatialWebGPU?.isFloatLinearSupported !== "function" ||
+    typeof geospatial?.isFloatLinearSupported !== "function" ||
     typeof threeWebGPU?.FloatType !== "number" ||
     typeof threeWebGPU?.HalfFloatType !== "number"
   ) return null;
@@ -374,9 +373,9 @@ export async function createAtmosphericTransport(
   if (typeof options.sunDirectionECEF === "object") {
     const { x, y, z } = options.sunDirectionECEF;
     applySun(x, y, z);
-  } else if (options.sunDate instanceof Date && typeof geospatial.getSunDirectionECEF === "function") {
+  } else if (options.sunDate instanceof Date && typeof atmosphere.getSunDirectionECEF === "function") {
     try {
-      const sun = geospatial.getSunDirectionECEF(options.sunDate, context.sunDirectionECEF?.value);
+      const sun = atmosphere.getSunDirectionECEF(options.sunDate, context.sunDirectionECEF?.value);
       if (sun && typeof sun.x === "number") applySun(sun.x, sun.y, sun.z);
     } catch { /* leave the upstream default sun direction in place */ }
   }
@@ -415,9 +414,9 @@ export async function createAtmosphericTransport(
     },
     setSunDate(date: Date): void {
       if (disposed || !(date instanceof Date) ||
-          typeof geospatial.getSunDirectionECEF !== "function") return;
+          typeof atmosphere.getSunDirectionECEF !== "function") return;
       try {
-        const sun = geospatial.getSunDirectionECEF(date, context.sunDirectionECEF?.value);
+        const sun = atmosphere.getSunDirectionECEF(date, context.sunDirectionECEF?.value);
         if (sun && typeof sun.x === "number") applySun(sun.x, sun.y, sun.z);
       } catch { /* keep the previous real sun direction */ }
     },
@@ -435,7 +434,7 @@ export async function createAtmosphericTransport(
         throw new Error("render the atmosphere once before requesting upstream LUT regeneration");
       }
       parameters.update?.();
-      const textureType = geospatialWebGPU.isFloatLinearSupported(renderer)
+      const textureType = geospatial.isFloatLinearSupported(renderer)
         ? (lut.textureType ?? threeWebGPU.FloatType)
         : threeWebGPU.HalfFloatType;
       // The upstream setup path is normally called from NodeBuilder.setup.

@@ -188,7 +188,10 @@ async function run() {
     sunDate: noon,
     cameraGeodetic: { longitude: 0, latitude: 0, height: 0 },
     correctAltitude: true,
-    raymarchScattering: true,
+    // Keep optional STBN raymarch disabled in this offline gate. The core
+    // Bruneton aerial-perspective and precomputed LUT path remains exercised;
+    // the upstream STBN default points at a remote binary outside this fixture.
+    raymarchScattering: false,
     higherOrderScatteringTexture: true,
   });
   assert(atm && atm.context instanceof atmModule.AtmosphereContext,
@@ -334,16 +337,27 @@ async function run() {
   // their baseline uses the pinned library defaults above.
   const initialResolution = atm.getLutResolution();
   results.lut.initialResolution = initialResolution;
+  const initialAbsorption = [atm.parameters.absorptionExtinction.x,
+    atm.parameters.absorptionExtinction.y, atm.parameters.absorptionExtinction.z];
+  const initialAlbedo = [atm.parameters.groundAlbedo.x,
+    atm.parameters.groundAlbedo.y, atm.parameters.groundAlbedo.z];
+  const initialWorldToUnit = atm.parameters.worldToUnit;
   assert(initialResolution.transmittance[0] > 0 && initialResolution.scattering.radius > 0,
     'public facade reports the actual upstream LUT dimensions');
   const beforeNumericalControl = await renderReadback('atmosphere');
-  const priorAbsorption = atm.parameters.absorptionExtinction;
+  const priorAbsorption = {
+    x: atm.parameters.absorptionExtinction.x,
+    y: atm.parameters.absorptionExtinction.y,
+    z: atm.parameters.absorptionExtinction.z,
+  };
   atm.updateNumericalParameters({
     absorptionExtinction: [priorAbsorption.x + 0.04, priorAbsorption.y + 0.04, priorAbsorption.z + 0.04],
     groundAlbedo: [0.8, 0.7, 0.6],
+    worldToUnit: initialWorldToUnit * 1.1,
   });
   assert(Math.abs(atm.parameters.groundAlbedo.x - 0.8) < 1e-6 &&
-    atm.parameters.absorptionExtinction.x > priorAbsorption.x,
+    atm.parameters.absorptionExtinction.x > priorAbsorption.x &&
+    Math.abs(atm.parameters.worldToUnit - initialWorldToUnit * 1.1) < 1e-9,
     'public numerical controls update genuine upstream Bruneton parameters');
   await atm.regenerateLUT(renderer);
   const afterNumericalControl = await renderReadback('atmosphere');
@@ -376,10 +390,32 @@ async function run() {
   assert(resolutionDelta && resolutionDelta.signatureAbs > 0,
     'resized and regenerated upstream LUTs changed the real GPU framebuffer');
 
+  // Restore canonical settings and ensure a full recompute converges back to
+  // the pre-change frame. Keep the same sunset, camera and sample state so the
+  // comparison isolates LUT parameters and dimensions only.
+  atm.updateNumericalParameters({
+    absorptionExtinction: initialAbsorption,
+    groundAlbedo: initialAlbedo,
+    worldToUnit: initialWorldToUnit,
+  });
+  atm.setLutResolution(initialResolution);
+  atm.setScatteringSampleCount(4, 14);
+  camera.position.set(0, 100, 0);
+  camera.lookAt(0, 100, -1);
+  camera.updateMatrixWorld(true);
+  await atm.regenerateLUT(renderer);
+  const convergedFrame = await renderReadback('atmosphere');
+  const convergenceDelta = delta(beforeNumericalControl, convergedFrame);
+  results.lut.convergenceDelta = convergenceDelta;
+  results.lut.convergenceTolerance = Math.max(256, beforeNumericalControl.signature * 0.0001);
+  assert(convergenceDelta && convergenceDelta.signatureAbs <= results.lut.convergenceTolerance,
+    'restoring canonical coefficients and dimensions converged back to the original frame');
+
   atm.setScatteringSampleCount(8, 20);
   assert(atm.context.scatteringSampleCount.value.x === 8 &&
     atm.context.scatteringSampleCount.value.y === 20,
     'public ray-scattering sample controls update the upstream uniform');
+  assert(results.frame.readbacks >= 9, 'at least nine genuine 64x64 GPU readbacks completed');
   assert(results.gpuFrameTimeMs === null && results.gpuMemoryBytes === null &&
     results.denoiseReconstructionMs === null, 'unmeasured metrics remain null in final result');
 

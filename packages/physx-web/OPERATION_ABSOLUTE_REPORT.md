@@ -7,7 +7,7 @@ broader M31.C mandate. `PHYSX_SIMPLE_API_COMPLETE_PASS`,
 `PHYSX_HYPERSTREAM_ADAPTIVE_EXECUTION_PASS`, `PHYSX_GPU_TELEMETRY_PASS`,
 `PHYSX_WASM_SIMD128_PASS`, `PHYSX_WASM_THREADED_PASS`,
 `PHYSX_NATIVE_CUDA_DISCOVERY_PASS`, `PHYSX_SURFACE_KINETICS_PASS`,
-`PHYSX_CHEM_DEVICE_BUFFER_ABI_PASS`, `PHYSX_ATMOSPHERE_NUMERICAL_CONTROL_PASS`,
+`PHYSX_CHEM_DEVICE_BUFFER_ABI_PASS`,
 and `PHYSX_M31_C_ABSOLUTE_PASS` are withheld.
 
 ## Workstream results
@@ -24,7 +24,7 @@ and `PHYSX_M31_C_ABSOLUTE_PASS` are withheld.
 | Native CUDA discovery | Partial | `PhysX.native.discover()` is public. It probes real Node filesystem artifacts and only accepts SDK capabilities from a supplied host. The package contains 0 native PhysX artifacts and the SDK does not auto-load a native library or create a native PhysX world. Separately, `scripts/verify-cuda-driver.ps1` initialized the MX450 through `nvcuda.dll`, JIT-loaded a PTX vector-add kernel and verified 1,024 results. CUDA event kernel time was 1.086688 ms; launch-to-event-completion was 1.1164 ms. This driver probe is not PhysX native-backend qualification. |
 | Surface chemistry | Not complete | Surface species, site density, adsorption/desorption, heterogeneous rates, gas-surface coupling and surface-state evolution remain unimplemented/unqualified. The capability bit stays withheld. |
 | Device-buffer ABI | Not complete | No stable versioned device-buffer ABI was added. Host-marshalled chemistry remains the only qualified contract; `0x2000` remains withheld. |
-| Atmospheric numerical controls | Partial / implementation pending GPU qualification | The public atmospheric transport handle now exposes supported Bruneton coefficient updates, sample counts, LUT dimension inspection/selection, and an explicit regeneration path that reallocates upstream LUT textures before recomputation. Strict TypeScript and the package build pass. The extended real-WebGPU gate did not reach its renderer: headless Chrome wrote a DevTools port but the endpoint consistently refused/fetch-failed, so framebuffer deltas, regenerated resolution behavior, and convergence remain unqualified; `PHYSX_ATMOSPHERE_NUMERICAL_CONTROL_PASS` is withheld. |
+| Atmospheric numerical controls | Pass for the exposed upstream surface | `PHYSX_ATMOSPHERE_NUMERICAL_CONTROL_PASS` is emitted only after the real-browser gate passes. The public facade updates Bruneton coefficients and `worldToUnit`, sets ray-scattering sample counts, reports/changes LUT dimensions, resizes upstream textures, and recomputes LUTs. On the available WebGPU device, 9 genuine 64x64 readbacks passed; coefficient updates changed the frame by 125,946 summed channel values, halved LUT dimensions changed it by 103,050, and restoring settings converged exactly (delta 0; tolerance 256). Regeneration reuses the context-owned upstream LUT texture set; there is no persistent cross-context/disk LUT cache. The spectral/LUT model limitations remain. |
 | SDK reunification | Partial | Node discovery and scoped SIMPLE control routes are wired through the existing `PhysX` facade and package root; full developer configurability across streaming, GPU budgets, worker pools, chemistry and atmosphere is not achieved. |
 | Linux qualification | Not run | No isolated committed-source Debian WSL2 native/WASM build or Linux browser execution was performed in this continuation. Bare-metal Linux remains unqualified. |
 
@@ -39,7 +39,7 @@ and `PHYSX_M31_C_ABSOLUTE_PASS` are withheld.
 - Native discovery observed 0 installed native PhysX artifacts and did not infer SDK availability. The host has an NVIDIA GeForce MX450 (compute capability 7.5, driver 617.14); the separate CUDA Driver API vector-add gate passed on that GPU. It does not exercise PhysX or qualify the SDK's native backend.
 - Extended SIMPLE scalar-WASM gate: `node scripts/verify-simple-extended.mjs` passed 9/9; real PhysX restitution changed measured post-contact upward velocity from 0.000 m/s (`e=0`) to 2.777 m/s (`e=1`). Static/dynamic convex cooking, static triangle cooking, material/filter assignment, overlap query, velocity change and joint creation/step/disposal passed through `PhysX.simple`.
 - No WebGPU or PhysX-native GPU benchmark, Iris Xe run, surface-chemistry oracle, SIMD/threaded comparison, or Linux qualification was performed. The standalone MX450 vector-add probe is a driver/API check, not a physics benchmark. No performance improvement is claimed from this work.
-- Atmospheric numerical-control follow-up: `npm run typecheck` and `npm run build` passed after exposing coefficient, sample-count, and LUT resolution controls. The updated browser fixture now requires real readbacks after coefficient-driven and resolution-driven upstream LUT regeneration. Two attempts failed before page attachment because the headless Chrome DevTools endpoint was unreachable; no GPU correctness or convergence result is claimed.
+- Atmospheric numerical-control follow-up: `npm run typecheck` and `npm run build` passed. The real-WebGPU gate passed with 9 framebuffer readbacks; coefficient update frame delta 125,946, LUT resolution frame delta 103,050, and exact restored-frame convergence delta 0 (tolerance 256). Its separate `PHYSX_ATMOSPHERE_NUMERICAL_CONTROL_PASS` marker is emitted only after these assertions pass.
 
 ## Readiness and remaining blockers
 

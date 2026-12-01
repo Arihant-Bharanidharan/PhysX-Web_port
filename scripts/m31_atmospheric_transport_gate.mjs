@@ -108,8 +108,8 @@ if (payload) {
   }
 
   check(results.frame?.width === 64 && results.frame?.height === 64 &&
-    Number.isFinite(results.frame?.readbacks) && results.frame.readbacks >= 8,
-    'at least eight genuine 64x64 GPU framebuffer readbacks were performed');
+    Number.isFinite(results.frame?.readbacks) && results.frame.readbacks >= 9,
+    'at least nine genuine 64x64 GPU framebuffer readbacks were performed');
 
   const baseline = results.baseline;
   check(baseline?.pixelCount === 64 * 64 && baseline?.channels === baseline.pixelCount * 4 &&
@@ -148,6 +148,10 @@ if (payload) {
   check(Number.isFinite(results.lut?.resolutionDelta?.signatureAbs) &&
     results.lut.resolutionDelta.signatureAbs > 0,
     'regenerated LUT resolution changed a GPU-completed framebuffer');
+  check(Number.isFinite(results.lut?.convergenceDelta?.signatureAbs) &&
+    Number.isFinite(results.lut?.convergenceTolerance) &&
+    results.lut.convergenceDelta.signatureAbs <= results.lut.convergenceTolerance,
+    'canonical parameter and LUT restoration converged within the stated pixel tolerance');
 }
 
 const gatePassed = problems.length === 0;
@@ -155,5 +159,6 @@ console.log('=== DRIVER SUMMARY: ' + (gatePassed ? 'ALL_ASSERTIONS_PASSED' : pro
 if (problems.length) {
   for (const p of problems) console.log('  FAILED: ' + p);
 }
+if (gatePassed) console.log('PHYSX_ATMOSPHERE_NUMERICAL_CONTROL_PASS');
 console.log(JSON.stringify({ gatePassed, failedAsserts: problems.length }));
 process.exitCode = gatePassed ? 0 : 1;
