@@ -26,6 +26,10 @@ if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 655
 function createServer() {
   const interrupted = new Set();
   return http.createServer((request, response) => {
+    if (process.env.PHYSX_M32_ISOLATE === '1') {
+      response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+      response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+    }
     let requestPath = decodeURIComponent(request.url.split("?")[0]);
     if (requestPath === "/" || requestPath.endsWith("/")) requestPath += "index.html";
     const filename = path.resolve(root, `.${requestPath}`);

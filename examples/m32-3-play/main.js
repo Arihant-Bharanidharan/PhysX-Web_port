@@ -71,6 +71,14 @@ async function main() {
   await loadVisual('0,0,0');
   let frameCount=0, spikes=0, maxFrame=0, completedFrameMs=0, firstRenderAt=null,
     last=performance.now(), peakJsHeap=performance.memory?.usedJSHeapSize ?? null;
+  let agentMemoryBytes=null, memoryMeasurementError=null;
+  const sampleMemory=async()=>{
+    if(!performance.measureUserAgentSpecificMemory) return;
+    try {
+      const sample=await performance.measureUserAgentSpecificMemory();
+      agentMemoryBytes=sample.bytes;
+    } catch(error) { memoryMeasurementError=String(error); }
+  };
   async function frame(force=[0,0,0], impulse=false) {
     const tick=performance.now();
     await world.step(1/60,[impulse ? {body:player,impulse:force} : {body:player,force}]);
@@ -143,9 +151,11 @@ async function main() {
     await ensure('1,0,0');
     assert(world.getRegionResidency('1,0,0').state==='ACTIVE','second collision region did not activate');
     await frame();
+    await sampleMemory();
     const entries=mode==='progressive'?{}:JSON.parse(sessionStorage.getItem('m32-3-comparison') || '{}');
     entries[mode]={firstRenderedMs:firstRenderAt,firstPlayableMs,startupBytes,startupNetworkBytes,
       completeBytes:delivery.getTelemetry().transferredBytes,telemetry:delivery.getTelemetry(),frameCount,spikes,maxFrame,peakJsHeap,
+      agentMemoryBytes,memoryMeasurementError,
       completedFrameMs,completedFramesPerSecond:frameCount*1000/completedFrameMs,renderedColors:colors.size,
       playerStartX:before.posX,playerEndX:current.posX,playerEndZ:current.posZ,collisionVelocity,
       active:world.listResidentRegions(),visualRegions:[...visualRegions],

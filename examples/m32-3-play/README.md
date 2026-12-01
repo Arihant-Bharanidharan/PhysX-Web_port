@@ -13,8 +13,9 @@ must expose WebGPU; physics and rendering share one GPU device.
 The gate compares the same scene at cold progressive, cold eager, and warm
 asset-cache startup. Asset byte counts exclude SDK and renderer modules; the
 separate Resource Timing count includes requested same-origin resources. Heap
-numbers are browser-reported JavaScript heap samples, not total process or GPU
-memory. The runs are sequential in one browser, so GPU shader and driver caches
+numbers are browser-reported JavaScript heap samples. When supported, one
+user-agent memory snapshot is taken after gameplay; it is not a peak or total
+process/GPU memory measure. The runs are sequential in one browser, so GPU shader and driver caches
 and run order can affect latency; they do not establish a speedup. Frame timing
 includes physics, readback, rendering, and an explicit GPU queue-completion
 wait. The fixture is intentionally small and is not a production game benchmark.

@@ -16,6 +16,7 @@ run('npm',['install','--prefix',fixture,'--offline','--ignore-scripts','--omit=o
   '--no-audit','--no-fund','--cache',resolve('build/npm-cache'),join(fixture,'physx-web-0.31.0.tgz')]);
 mkdirSync(join(fixture,'node_modules'),{recursive:true});
 cpSync(resolve('packages/physx-web/node_modules/three'),join(fixture,'node_modules/three'),{recursive:true});
+process.env.PHYSX_M32_ISOLATE='1';
 const result=await runBrowserGate({tag:'m32-3-play',exampleRelPath:'examples/m32-3-play',
   passMarker:'M32_3_PLAY_INTEGRATION_PASS',failMarker:'M32_3_PLAY_INTEGRATION_FAIL',
   timeoutMs:180000,query:`fixture=${name}&test=1`});
