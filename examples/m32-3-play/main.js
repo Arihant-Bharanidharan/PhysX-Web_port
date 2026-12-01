@@ -5,10 +5,19 @@ const params=new URLSearchParams(location.search), fixture=params.get('fixture')
 const base=`/build/${fixture}/assets`, started=0;
 const order=params.get('order')==='eager-first'?['eager','progressive','warm']:['progressive','eager','warm'];
 let mode=params.get('mode') ?? (automated?order[0]:'auto');
+const requestedMode=mode;
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const assert=(condition,message)=>{ if(!condition) throw Error(message); };
 const startupMarks={moduleGraphReady:performance.now()};
 const mark=name=>{startupMarks[name]=performance.now();};
+const gcEvents=[];
+let gcInstrumentationSupported=false;
+try {
+  if(PerformanceObserver.supportedEntryTypes?.includes('gc')) {
+    const observer=new PerformanceObserver(list=>{for(const entry of list.getEntries()) gcEvents.push({startTime:entry.startTime,duration:entry.duration,kind:entry.detail?.kind??null});});
+    observer.observe({type:'gc',buffered:true}); gcInstrumentationSupported=true;
+  }
+} catch {}
 
 async function main() {
   // These module and network operations are independent of the manifest and
@@ -24,8 +33,12 @@ async function main() {
   const manifest=await (await fetch(`${base}/manifest.json`)).json();
   mark('manifestParsed');
   const connection=navigator.connection;
-  const estimatedBandwidth=Number.isFinite(connection?.downlink) && connection.downlink>0 ? connection.downlink*125000 : 10_000_000;
-  const estimatedLatency=Number.isFinite(connection?.rtt) ? connection.rtt : 20;
+  const bandwidthOverride=automated&&params.has('testBandwidth')?Number(params.get('testBandwidth')):NaN;
+  const latencyOverride=automated&&params.has('testLatency')?Number(params.get('testLatency')):NaN;
+  const estimatedBandwidth=Number.isFinite(bandwidthOverride)&&bandwidthOverride>0?bandwidthOverride:
+    Number.isFinite(connection?.downlink) && connection.downlink>0 ? connection.downlink*125000 : 10_000_000;
+  const estimatedLatency=Number.isFinite(latencyOverride)&&latencyOverride>=0?latencyOverride:
+    Number.isFinite(connection?.rtt) ? connection.rtt : 20;
   const automatic=mode==='auto';
   const cacheBudget=manifest.tier==='large'?192*1024*1024:manifest.tier==='medium'?64*1024*1024:2*1024*1024;
   const cache=await PhysX.assets.createIndexedDBAssetCache({name:'m32-3-play-cache',budgetBytes:cacheBudget});
@@ -60,11 +73,13 @@ async function main() {
     maxResidentRegions:3,gpuMemoryBudgetBytes:32768,deterministic:true});
   world.registerRegionProvider(provider);
   world.setInterestPoint('player',{position:[1,1,3],priority:100});
+  const regionActivationMs=[];
   const ensure=async key=>{
+    const ensureStarted=performance.now();
     for(let i=0;i<500;i++) {
       await world.updateStreaming();
       const state=world.getRegionResidency(key).state;
-      if(state==='ACTIVE') return;
+      if(state==='ACTIVE') { const end=performance.now(); regionActivationMs.push({region:key,start:ensureStarted,end,durationMs:end-ensureStarted}); return; }
       if(state==='FAILED') throw Error(`region ${key} failed`);
       await sleep(5);
     }
@@ -72,6 +87,8 @@ async function main() {
   };
   await ensure('0,0,0');
   mark('firstRegionActive');
+  mark('pipelinePreparationStarted');
+  const pipelinePreparation=world.scene?.preparePipelines?.();
   const player=await world.scene.createBody({mass:1,position:[1,1,3],shape:{type:'sphere',radius:.5},
     restitution:.1,staticFriction:.6,dynamicFriction:.5});
   const T=await threePromise;
@@ -101,6 +118,8 @@ async function main() {
   const uploader=striped?await PhysX.assets.createBoundedTextureUploader(device,{maxBytesPerFrame:1024*1024}):null;
   let maxUploadBytes=0, uploadCalls=0, readbackFixture=null, largeReadbackFixture=null;
   let workerParsingMs=0, textureUploadSubmitMs=0;
+  const preparationEvents=[];
+  const recordPreparation=(kind,start,end)=>preparationEvents.push({kind,start,end,durationMs:end-start});
   async function parseExtra(kind,bytes) {
     const started=performance.now();
     const worker=new Worker(new URL('./asset-worker.js',import.meta.url),{type:'module'});
@@ -111,7 +130,7 @@ async function main() {
         const buffer=bytes.buffer;
         worker.postMessage({kind,bytes:buffer},[buffer]);
       });
-    } finally { worker.terminate(); workerParsingMs+=performance.now()-started; }
+    } finally { worker.terminate(); const end=performance.now(); workerParsingMs+=end-started; recordPreparation(`parse:${kind}`,started,end); }
   }
   let uploadTail=Promise.resolve();
   const loadVisual=async key=>{
@@ -121,6 +140,7 @@ async function main() {
     for(const visual of visuals) {
       const pixels=await delivery.loadChunks(visual.chunks,visual.sha256,visual.byteLength);
       const upload=uploadTail.then(async()=>{
+      const uploadStart=performance.now();
       const width=visual.width??64, height=visual.height??64;
       let texture;
       // queue.writeTexture and later renders share one GPU queue; their order is
@@ -144,6 +164,7 @@ async function main() {
         textureUploadSubmitMs+=performance.now()-uploadStarted;
         maxUploadBytes=Math.max(maxUploadBytes,pixels.byteLength); uploadCalls++;
       }
+      recordPreparation('gpu-upload',uploadStart,performance.now());
       return texture;
       });
       uploadTail=upload.then(()=>{}); textures.push(await upload);
@@ -172,10 +193,12 @@ async function main() {
   };
   await Promise.all([eagerAssets,criticalAssets]); mark('eagerAssetsReady');
   await loadVisual('0,0,0');
+  if(pipelinePreparation) await pipelinePreparation;
+  mark('pipelinePreparationDone');
   mark('firstVisualUploaded');
   let frameCount=0, spikes=0, maxFrame=0, frameSubmissionWorkMs=0, firstRenderAt=null, firstFrameStarted=null,
-    last=performance.now(), peakJsHeap=performance.memory?.usedJSHeapSize ?? null;
-  const frameTimes=[];
+    last=performance.now(), lastRafTimestamp=null, peakJsHeap=performance.memory?.usedJSHeapSize ?? null;
+  const frameTimes=[], rafIntervals=[], rafSamples=[], frameTimelines=[], framePhases={simulationMs:[],stateReadbackMs:[],renderSubmitMs:[],gpuCompletionMs:[]};
   let agentMemoryBytes=null, memoryMeasurementError=null;
   const sampleMemory=async()=>{
     if(!performance.measureUserAgentSpecificMemory) return;
@@ -185,26 +208,44 @@ async function main() {
     } catch(error) { memoryMeasurementError=String(error); }
   };
   async function frame(force=[0,0,0], impulse=false) {
+    const rafTimestamp=automated?await new Promise(resolve=>requestAnimationFrame(resolve)):performance.now();
     const tick=performance.now();
+    const timeline={rafTimestamp,phases:{}};
     if(firstFrameStarted===null) firstFrameStarted=tick;
+    const phaseStart=performance.now();
     await world.step(1/60,[impulse ? {body:player,impulse:force} : {body:player,force}]);
+    timeline.phases.simulation={start:phaseStart,end:performance.now()};
+    framePhases.simulationMs.push(timeline.phases.simulation.end-phaseStart);
     if(frameCount===0) mark('firstPhysicsStepDone');
+    const readbackStart=performance.now();
     const state=await world.scene.getState();
+    timeline.phases.stateReadback={start:readbackStart,end:performance.now()};
+    framePhases.stateReadbackMs.push(timeline.phases.stateReadback.end-readbackStart);
     if(frameCount===0) mark('firstPhysicsReadbackDone');
     const index=world.scene.getBodyIdentities().findIndex(x=>x.id===player.id);
     assert(index>=0,'player disappeared');
     const p=state.bodies[index];
     playerMesh.position.set(p.posX,p.posY,p.posZ);
     camera.position.set(p.posX-5,p.posY+6,p.posZ+10); camera.lookAt(p.posX+3,p.posY,p.posZ);
-    renderer.render(scene,camera);
+    const renderStart=performance.now(); renderer.render(scene,camera);
+    timeline.phases.renderSubmit={start:renderStart,end:performance.now()};
+    framePhases.renderSubmitMs.push(timeline.phases.renderSubmit.end-renderStart);
     if(frameCount===0) mark('firstRenderSubmitted');
     // First-playable measurement requires a completed frame. Later frames can
     // queue in order; the benchmark fences the entire run before reporting.
+    const gpuWaitStart=performance.now();
     if(frameCount===0 || params.get('sync')==='1') await device.queue.onSubmittedWorkDone();
+    timeline.phases.gpuCompletion={start:gpuWaitStart,end:performance.now(),waited:frameCount===0||params.get('sync')==='1'};
+    framePhases.gpuCompletionMs.push(timeline.phases.gpuCompletion.waited?timeline.phases.gpuCompletion.end-gpuWaitStart:0);
     if(firstRenderAt===null) firstRenderAt=performance.now()-started;
-    const elapsed=performance.now()-tick, gap=performance.now()-last; last=performance.now();
-    maxFrame=Math.max(maxFrame,elapsed,gap); if(gap>50) spikes++; frameCount++; frameSubmissionWorkMs+=elapsed; frameTimes.push(elapsed);
+    const elapsed=performance.now()-tick, gap=performance.now()-last;
+    const previousRafTimestamp=lastRafTimestamp;
+    const rafGap=automated&&previousRafTimestamp!==null?rafTimestamp-previousRafTimestamp:null;
+    last=performance.now(); lastRafTimestamp=rafTimestamp;
+    maxFrame=Math.max(maxFrame,elapsed,gap,rafGap??0); if(rafGap!==null&&rafGap>50) spikes++; frameCount++; frameSubmissionWorkMs+=elapsed; frameTimes.push(elapsed);
+    if(rafGap!==null) { rafIntervals.push(rafGap); rafSamples.push({start:previousRafTimestamp,end:rafTimestamp,intervalMs:rafGap}); }
     if(peakJsHeap!==null) peakJsHeap=Math.max(peakJsHeap,performance.memory.usedJSHeapSize);
+    frameTimelines.push(timeline);
     return p;
   }
   let current=await frame();
@@ -298,19 +339,42 @@ async function main() {
     await sampleMemory();
     const entries=mode===order[0]?{}:JSON.parse(sessionStorage.getItem('m32-3-comparison') || '{}');
     const sortedFrames=[...frameTimes].sort((a,b)=>a-b);
+    const sortedRaf=[...rafIntervals].sort((a,b)=>a-b);
+    const summarize=samples=>{const sorted=[...samples].sort((a,b)=>a-b);return {count:sorted.length,
+      medianMs:sorted.length?sorted[Math.floor((sorted.length-1)*.5)]:null,
+      p95Ms:sorted.length?sorted[Math.floor((sorted.length-1)*.95)]:null,maxMs:sorted.length?sorted[sorted.length-1]:null};};
+    const framePhaseSummary=Object.fromEntries(Object.entries(framePhases).map(([key,value])=>[key,summarize(value)]));
     const resources=performance.getEntriesByType('resource').map(r=>({name:new URL(r.name).pathname,
       transferSize:r.transferSize,duration:r.duration})).sort((a,b)=>b.transferSize-a.transferSize).slice(0,15);
+    const rafStallDiagnostics=rafSamples.filter(sample=>sample.intervalMs>50).map(sample=>({
+      ...sample,
+      overlappingFramePhases:frameTimelines.flatMap(frame=>Object.entries(frame.phases)
+        .filter(([,phase])=>phase.start<sample.end&&phase.end>sample.start)
+        .map(([kind,phase])=>({frameRafTimestamp:frame.rafTimestamp,kind,durationMs:phase.end-phase.start,waited:phase.waited??undefined}))),
+      overlappingPreparation:preparationEvents.filter(event=>event.start<sample.end&&event.end>sample.start),
+      overlappingLongTasks:(globalThis.__m32LongTasks??[]).filter(task=>task.start<sample.end&&task.start+task.duration>sample.start),
+      overlappingGcEvents:gcEvents.filter(event=>event.startTime<sample.end&&event.startTime+event.duration>sample.start),
+      overlappingAssetRequests:performance.getEntriesByType('resource').filter(resource=>
+        new URL(resource.name).pathname.includes('/assets/')&&resource.startTime<sample.end&&resource.responseEnd>sample.start)
+        .map(resource=>({name:new URL(resource.name).pathname,transferSize:resource.transferSize,duration:resource.duration})),
+    }));
     const deliveryTelemetry=delivery.getTelemetry();
+    const pipelineCalls=(globalThis.__m31GpuCalls??[]).filter(call=>call.name==='createComputePipelineAsync');
     const hitCount=deliveryTelemetry.cacheHits+deliveryTelemetry.persistentHits;
     const cacheHitRate=hitCount/(hitCount+deliveryTelemetry.requests||1);
     const decompressionBytesPerSecond=deliveryTelemetry.decompressionMs>0?
       deliveryTelemetry.decompressedBytes*1000/deliveryTelemetry.decompressionMs:null;
-    entries[mode]={firstRenderedMs:firstRenderAt,firstPlayableMs,startupBytes,startupNetworkBytes,runtimeTransferBytes,runtimeCacheHits,startupMarks,
-      gpuStartupCalls,cacheHitRate,decompressionBytesPerSecond,
+    const resultKey=requestedMode==='auto'?'auto':mode;
+    entries[resultKey]={requestedMode,selectedMode:mode,firstRenderedMs:firstRenderAt,firstPlayableMs,startupBytes,startupNetworkBytes,runtimeTransferBytes,runtimeCacheHits,startupMarks,
+      gpuStartupCalls,pipelineCallsAfterFirstPlayable:pipelineCalls.filter(call=>call.start>firstPlayableMs),cacheHitRate,decompressionBytesPerSecond,
       adaptiveInputs:{bandwidthBytesPerSecond:estimatedBandwidth,latencyMs:estimatedLatency,decodeBytesPerSecond:100_000_000},adaptive,
-      longTasks:globalThis.__m32LongTasks,largestResources:resources,
+      longTasks:globalThis.__m32LongTasks,gcEvents,gcInstrumentationSupported,largestResources:resources,rafStallDiagnostics,
       completeBytes:deliveryTelemetry.transferredBytes,telemetry:deliveryTelemetry,frameCount,scenarioFrames,spikes,maxFrame,peakJsHeap,
       frameMedianMs:sortedFrames[Math.floor((sortedFrames.length-1)*.5)],frameP95Ms:sortedFrames[Math.floor((sortedFrames.length-1)*.95)],
+      rafIntervalMedianMs:summarize(sortedRaf).medianMs,
+      rafIntervalP95Ms:summarize(sortedRaf).p95Ms,
+      largestRafIntervalMs:summarize(sortedRaf).maxMs,
+      streamingIntervalsOver50Ms:spikes,framePhaseSummary,
       agentMemoryBytes,memoryMeasurementError,
       frameSubmissionWorkMs,completedFrameMs,completedFramesPerSecond:frameCount*1000/completedFrameMs,renderedColors:colors.size,frameDigest,
       workerParsingMs,textureUploadSubmitMs,maxUploadBytes,uploadCalls,striped,
@@ -318,7 +382,15 @@ async function main() {
       playerStartX:before.posX,playerEndX:current.posX,playerEndZ:current.posZ,collisionVelocity,
       active:world.listResidentRegions(),visualRegions:[...visualRegions],
       prefetchOrder,parsedExtras,adapter:backend.device,cache:await cache.inspect(),engineMemory:world.getStreamingStats().memory};
+    entries[resultKey].regionActivationMs=regionActivationMs;
+    entries[resultKey].preparationEvents=preparationEvents;
     sessionStorage.setItem('m32-3-comparison',JSON.stringify(entries));
+    if(params.has('single')) {
+      assert(requestedMode==='auto','single mode is reserved for automatic-selection measurements');
+      assert(entries.auto.adaptive?.mode===entries.auto.selectedMode,'automatic selection was not applied to execution');
+      output.textContent='M31_B_AUTO_MODE_PASS\n'+JSON.stringify(entries.auto);
+      await world.destroy(); renderer.dispose(); for(const texture of ownedGpuTextures) texture.destroy(); cache.close(); return;
+    }
     if(mode===order[order.length-1]) {
       assert(entries.progressive && entries.eager && entries.warm,'comparison is incomplete');
       assert(entries.progressive.startupBytes<entries.progressive.completeBytes,'progressive startup loaded the whole world');

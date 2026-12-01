@@ -104,22 +104,72 @@ recovery, exact lossless decoding, bounded texture uploads, lazy optional fluid
 loading, strict package build, and substantial constrained-network first-playable
 improvement on medium and large generated fixtures.
 
-Remaining blockers:
+### M31.B latency follow-up (2026-12-01)
 
-- The streaming frame-stall goal remains unmet. Per-phase measurements inside
-  physics step/readback/render intervals are not separated, leaving non-startup
-  spike sources unresolved.
-- No locked pre-change package/harness run isolates the delta from each
-  optimization. Eager/progressive results establish a delivery comparison, not
-  the individual before/after impact of every code change.
-- The adaptive demo's real automatic-mode first-playable behavior is not yet
-  measured. Under the shaped small fixture it chose progressive, while the
-  policy selftest selects eager under a high-bandwidth/low-latency estimate.
-- No externally licensed representative media set was benchmarked; the bounded
-  geometry/texture/audio/keyframe fixtures were generated locally.
-- Cold compute-pipeline creation dominates the first physics step; no
-  prewarm optimization was implemented. Only one Intel gen-12lp adapter was
-  qualified. NVIDIA MX450 and other devices remain unqualified.
+Implementation adds per-device, per-entry-point in-flight promise caching for
+M24/M25 pipelines, including M20 rigid and M25 coupling kernels. Rejected
+compilations clear their cache entry for retry. `scene.preparePipelines()` compiles
+the measured gameplay kernels without dispatching simulation work; LIGHTSPEED
+starts preparation after first-region activation and overlaps it with visual
+setup. The profiled large run observed all 18 compute-pipeline calls before the
+first playable frame and zero afterward. Cold results varied: one run spent
+1,749 ms in pipeline preparation and summed asynchronous pipeline promise times
+to 6,944 ms; another spent 272 ms in preparation and summed 758 ms. These sums
+overlap and are API wait durations, not GPU CPU-time. Later same-process mode
+samples summed 157 ms and 67 ms. WebGPU persistent binaries are not assumed.
+
+The delivery API now accepts `{ urgent: true }`; required M29-region loads use
+it. An urgent load can interrupt only a lower-priority active transfer with a
+declared encoded length, retain a bounded partial response, and resume through a
+validated HTTP byte range. Exact SHA-256 verification remains after decoding.
+The targeted interruption test observed three requests, one preemption, one
+range resume, zero integrity failures, and exact canonical bytes. Existing
+deadline-ordering and adaptive-policy selftests also pass.
+
+Automatic-mode browser runs selected progressive on the measured constrained
+connection for all tiers: small 2.648 s, medium 2.704 s, and large 2.395 s to
+first playable; each loaded 452 asset bytes before gameplay. A small-tier test
+with a 100 MB/s, 1 ms estimator input selected and executed eager mode in
+2.620 s, loading all 50,937 canonical bytes before play. The adaptive-policy
+selftest independently selects eager for small high-bandwidth input and
+progressive for a large asset.
+
+Three of four attempted counterbalanced observations completed on the locked
+124,723,318 B generated fixture. Progressive first-playable was 2.511, 0.555,
+and 0.574 s; eager was 33.107, 33.052, and 33.326 s; warm was 0.528, 0.499,
+and 1.091 s. Asset bytes before play were 452 B progressive, 40,610,346 B
+eager, and 0 B warm. The fourth progressive-first leg reached a 4.633 s
+first-playable result but timed out before the browser gate completed, so this
+is an incomplete counterbalanced series, not a qualification result. All nine
+completed mode observations retained render SHA-256
+`e3177eb9fd1f5268071a6873c098405479ed05eb051befae50d578adb392d02c`.
+
+Progressive large-tier frame-work p95 values in the three completed trials were
+32.3, 29.5, and 30.5 ms (median 30.5 ms), compared with the prior report's 63.2
+ms median. The final profiled run recorded a 50.5 ms frame-work p95, 66.6 ms
+RAF-interval p95, 535 ms maximum RAF interval, and 63 RAF intervals over 50 ms
+across 942 frames. Therefore the requested no-streaming-stalls-over-50-ms
+target is **NOT MET**. Attribution shows the 535 ms interval included a 306 ms
+first-frame GPU fence, 129 ms render submission, and a 130 ms main-thread long
+task; another 405 ms interval included a 397 ms simulation step. Other stalls
+overlapped asset requests and GPU uploads, but overlap is not proof of cause.
+GC timing is unavailable in this Chrome build. The generated fixture's
+simulation/readback costs and the remaining upload/network correlation need
+further isolation before claiming a streaming-specific maximum.
+
+The package built with strict TypeScript in a clean isolated worktree; the
+targeted preemption, scheduling, and adaptive tests passed. Fresh package
+creation and offline installation in generated clean consumers passed during
+the browser gates. The base checkout's separate dirty WASM changes currently
+fail TypeScript on `WasmSession` interface mismatches; they were preserved and
+excluded from this M31.B verification. No MX450 was available; only an Intel
+gen-12lp adapter was observed. Fixtures remain generated geometry, textures,
+audio, and keyframes; no licensed third-party media or AAA-game performance is
+claimed.
+
+Remaining blockers are the unmet >50 ms interval target and the incomplete
+fourth counterbalanced leg. MX450 and other unobserved adapters remain
+unqualified.
 
 Benchmark JSON under `build/m32-3-play-*` is local evidence and is not shipped.
 No lossy setting is enabled; canonical-byte and GPU texture readback checks

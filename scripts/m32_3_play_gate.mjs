@@ -6,6 +6,8 @@ import { runBrowserGate } from './m31_browser_gate.mjs';
 const fixture=mkdtempSync(resolve('build/m32-3-play-'));
 const name=basename(fixture);
 const tier=process.argv.includes('--large')?'large':process.argv.includes('--medium')?'medium':'small';
+const autoMode=process.argv.includes('--auto')||process.argv.includes('--auto-fast');
+const autoFast=process.argv.includes('--auto-fast');
 if(process.argv.includes('--shaped')) {
   process.env.PHYSX_M31_B_BYTES_PER_SECOND='2000000';
   process.env.PHYSX_M31_B_LATENCY_MS='40';
@@ -46,14 +48,17 @@ const timer=setInterval(sampleProcesses,2000);
 let result;
 try {
   result=await runBrowserGate({tag:'m32-3-play',exampleRelPath:`build/${name}/example`,
-    passMarker:'M32_3_PLAY_INTEGRATION_PASS',failMarker:'M32_3_PLAY_INTEGRATION_FAIL',
-    timeoutMs:180000,query:`fixture=${name}&test=1${process.argv.includes('--runtime-cache')?'&runtimeCache=1':''}${process.argv.includes('--gpu-profile')?'&gpuProfile=1':''}`});
+    passMarker:autoMode?'M31_B_AUTO_MODE_PASS':'M32_3_PLAY_INTEGRATION_PASS',failMarker:'M32_3_PLAY_INTEGRATION_FAIL',
+    timeoutMs:180000,query:`fixture=${name}&test=1${autoMode?'&mode=auto&single=1':''}${autoFast?'&testBandwidth=100000000&testLatency=1':''}${process.argv.includes('--runtime-cache')?'&runtimeCache=1':''}${process.argv.includes('--gpu-profile')?'&gpuProfile=1':''}`});
 } finally { clearInterval(timer); }
 if(result.passed) {
   const measurements=JSON.parse(result.text.split('\n').slice(1).join('\n'));
+  if(autoFast && (tier!=='small' || measurements.selectedMode!=='eager'))
+    throw Error(`fast automatic mode did not select eager for the small tier: ${measurements.selectedMode}`);
   if(process.platform==='win32' && workingSetSamples===0) throw Error('Chrome process memory was not sampled');
-  for(const mode of ['progressive','eager','warm']) {
-    if(!Number.isFinite(measurements[mode]?.agentMemoryBytes)) throw Error(`user-agent memory unavailable for ${mode}`);
+  const memoryRows=autoMode?{auto:measurements}:measurements;
+  for(const mode of (autoMode?['auto']:['progressive','eager','warm'])) {
+    if(!Number.isFinite(memoryRows[mode]?.agentMemoryBytes)) throw Error(`user-agent memory unavailable for ${mode}`);
   }
   measurements.processMemory={sampledWorkingSetBytes,workingSetSamples,
     note:'Maximum sampled sum of this Chrome process tree working sets; shared pages may be counted more than once, and GPU driver memory is excluded.'};

@@ -70,6 +70,7 @@ export interface DeliveryTelemetry {
   workerDecodes: number;
   mainThreadDecodes: number;
   resumedDownloads: number;
+  preemptedDownloads: number;
   /** Sums of per-request elapsed times; concurrent operations can overlap. */
   networkMs: number;
   decompressionMs: number;
@@ -89,6 +90,8 @@ export interface DeliverySchedule {
   priority?: number;
   /** Absolute performance.now() deadline; omitted means no deadline. */
   deadlineMs?: number;
+  /** Allows this request to pause lower-priority range-addressable prefetches. */
+  urgent?: boolean;
 }
 
 export interface ProgressiveDelivery {
@@ -113,6 +116,9 @@ interface Pending {
   priority: number;
   deadlineMs: number;
   controller: AbortController;
+  requestController: AbortController;
+  resume?: { parts: Uint8Array[]; length: number };
+  entry?: InFlight;
   resolve: (bytes: Uint8Array) => void;
   reject: (error: unknown) => void;
 }
@@ -120,6 +126,15 @@ interface InFlight {
   promise: Promise<Uint8Array>;
   controller: AbortController;
   waiters: number;
+  priority: number;
+  task: Pending;
+}
+
+const PREEMPT_DOWNLOAD = 'physx-web:download-preempted';
+class PreemptedDownload extends Error {
+  constructor(readonly partial: { parts: Uint8Array[]; length: number }) {
+    super(PREEMPT_DOWNLOAD);
+  }
 }
 
 function assertManifest(manifest: DeliveryManifest): { assets: Map<string, DeliveryAsset>; regions: Map<string, DeliveryRegion> } {
@@ -315,6 +330,8 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   const cache = new Map<string, Uint8Array>(); // key = canonical SHA-256, insertion order = LRU
   const inFlight = new Map<string, InFlight>(); // canonical SHA-256 key
   const pending: Pending[] = [];
+  const activeTasks = new Set<Pending>();
+  const maxResumableBytes = Math.min(16 * 1024 * 1024, Math.floor(transientBudgetBytes / 4));
   let cacheBytes = 0;
   let active = 0;
   let reservedTransientBytes = 0;
@@ -327,6 +344,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   let persistentFailures = 0;
   let workerDecodes = 0, mainThreadDecodes = 0;
   let resumedDownloads = 0;
+  let preemptedDownloads = 0, resumableBytes = 0;
   let outstandingLoads = 0;
   let networkMs=0, decompressionMs=0, decompressedBytes=0, hashMs=0, persistentCacheMs=0;
   const timedDigest = async (bytes: Uint8Array): Promise<string> => {
@@ -335,10 +353,11 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     finally { hashMs+=performance.now()-started; }
   };
 
-  const download = async (asset: DeliveryAsset, signal: AbortSignal): Promise<Response> => {
+  const download = async (asset: DeliveryAsset, signal: AbortSignal,
+    resume?: { parts: Uint8Array[]; length: number }): Promise<Response> => {
     const maximum = asset.encodedByteLength ?? asset.byteLength * 2 + 65536;
-    let parts: Uint8Array[] = [];
-    let length = 0;
+    let parts: Uint8Array[] = resume?.parts ?? [];
+    let length = resume?.length ?? 0;
     for (let attempt = 0; ; attempt++) {
       const start = asset.encodedByteLength === undefined ? 0 : length;
       if (start === 0) { parts = []; length = 0; }
@@ -383,6 +402,9 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
         for (const part of parts) { payload.set(part, offset); offset += part.byteLength; }
         return new Response(payload);
       } catch (error) {
+        if (signal.aborted && signal.reason === PREEMPT_DOWNLOAD && asset.encodedByteLength !== undefined) {
+          throw new PreemptedDownload({ parts, length });
+        }
         if (signal.aborted || attempt >= downloadRetries) throw error;
         // Never reuse a complete or unbounded partial representation.
         if (asset.encodedByteLength === undefined || length >= maximum) { parts = []; length = 0; }
@@ -416,7 +438,8 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
       let index=-1;
       for(let i=0;i<pending.length;i++) {
         const task=pending[i];
-        if(!task.controller.signal.aborted && reservedTransientBytes+reservation(task.asset)>transientBudgetBytes) continue;
+        const reusable = task.resume?.length ?? 0;
+        if(!task.controller.signal.aborted && reservedTransientBytes+resumableBytes-reusable+reservation(task.asset)>transientBudgetBytes) continue;
         if(index<0 || task.controller.signal.aborted ||
           task.deadlineMs<pending[index].deadlineMs ||
           (task.deadlineMs===pending[index].deadlineMs && task.priority>pending[index].priority)) index=i;
@@ -428,13 +451,20 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
         task.reject(task.controller.signal.reason);
         continue;
       }
+      if (task.resume) {
+        resumableBytes -= task.resume.length;
+      }
+      const resume = task.resume;
+      task.resume = undefined;
+      if (task.requestController.signal.aborted) task.requestController = new AbortController();
       active++;
+      activeTasks.add(task);
       reservedTransientBytes += reservation(task.asset);
       void (async () => {
         try {
           const networkStart=performance.now();
           let response: Response;
-          try { response = await download(task.asset, task.controller.signal); }
+          try { response = await download(task.asset, task.requestController.signal, resume); }
           finally { networkMs+=performance.now()-networkStart; }
           let bytes: Uint8Array;
           try {
@@ -458,14 +488,35 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
           if (task.controller.signal.aborted) throw task.controller.signal.reason;
           task.resolve(bytes.slice());
         } catch (error) {
-          task.reject(error);
+          if (error instanceof PreemptedDownload && !task.controller.signal.aborted) {
+            const partial = error.partial;
+            if (partial.length > 0 && partial.length <= maxResumableBytes - resumableBytes) {
+              task.resume = partial;
+              resumableBytes += partial.length;
+            }
+            preemptedDownloads++;
+            pending.push(task);
+          } else {
+            task.reject(error);
+          }
         } finally {
           active--;
+          activeTasks.delete(task);
           reservedTransientBytes -= reservation(task.asset);
           pump();
         }
       })();
     }
+  };
+  const preemptForUrgent = (priority: number): void => {
+    if (pending.length >= maxPending) return;
+    let candidate: Pending | undefined;
+    for (const task of activeTasks) {
+      if (task.asset.encodedByteLength === undefined || task.requestController.signal.aborted ||
+        task.priority >= priority || (task.entry && task.entry.priority >= priority)) continue;
+      if (!candidate || task.priority < candidate.priority) candidate = task;
+    }
+    candidate?.requestController.abort(PREEMPT_DOWNLOAD);
   };
   const awaitShared = async (entry: InFlight, signal?: AbortSignal): Promise<Uint8Array> => {
     entry.waiters++;
@@ -524,25 +575,35 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     if (racedCache) return racedCache;
     const existing = inFlight.get(asset.sha256);
     if (existing) {
+      existing.priority=Math.max(existing.priority,priority);
+      existing.task.priority=Math.max(existing.task.priority,priority);
       const queued=pending.find(task=>task.controller===existing.controller);
       if(queued) { queued.priority=Math.max(queued.priority,priority); queued.deadlineMs=Math.min(queued.deadlineMs,deadlineMs); }
       return await awaitShared(existing, signal);
     }
     if(pending.length>=maxPending) throw new RangeError('delivery queue capacity exceeded');
     const controller = new AbortController();
-    const promise = new Promise<Uint8Array>((resolve, reject) => {
-      controller.signal.addEventListener("abort", () => {
-        const queued = pending.findIndex((task) => task.controller === controller);
-        if (queued >= 0) pending.splice(queued, 1);
-        reject(controller.signal.reason);
-        pump();
-      }, { once: true });
-      pending.push({ asset, controller, resolve, reject, priority, deadlineMs });
+    let resolveTask!: (bytes: Uint8Array) => void, rejectTask!: (error: unknown) => void;
+    const promise = new Promise<Uint8Array>((resolve, reject) => { resolveTask = resolve; rejectTask = reject; });
+    const task: Pending = { asset, controller, requestController: new AbortController(), resolve: resolveTask,
+      reject: rejectTask, priority, deadlineMs };
+    const entry: InFlight = { promise, controller, waiters: 0, priority, task };
+    task.entry = entry;
+    controller.signal.addEventListener("abort", () => {
+      const queued = pending.findIndex((candidate) => candidate.controller === controller);
+      if (queued >= 0) {
+        const [removed] = pending.splice(queued, 1);
+        if (removed.resume) resumableBytes -= removed.resume.length;
+      }
+      task.requestController.abort(controller.signal.reason);
+      rejectTask(controller.signal.reason);
       pump();
-    });
-    const entry: InFlight = { promise, controller, waiters: 0 };
+    }, { once: true });
     inFlight.set(asset.sha256, entry);
     void promise.then(() => inFlight.delete(asset.sha256), () => inFlight.delete(asset.sha256));
+    pending.push(task);
+    if(schedule.urgent) preemptForUrgent(priority);
+    pump();
     return await awaitShared(entry, signal);
     } finally { outstandingLoads--; }
   };
@@ -553,7 +614,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   };
   const stageRegion = async (id: string, signal?: AbortSignal): Promise<VerifiedRegion> => {
     const region = regionFor(id);
-    const values = await Promise.all(region.required.map((asset) => load(asset, signal, {priority:1})));
+    const values = await Promise.all(region.required.map((asset) => load(asset, signal, {priority:1,urgent:true})));
     return { id, required: new Map(region.required.map((asset, index) => [asset, values[index]])) };
   };
   return {
@@ -561,7 +622,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     loadChunks: async (ids, sha256, byteLength, signal) => {
       if (!Array.isArray(ids) || !/^[0-9a-f]{64}$/.test(sha256) ||
         !Number.isSafeInteger(byteLength) || byteLength < 0 ||
-        reservedTransientBytes + byteLength + largestReservation > transientBudgetBytes) {
+        reservedTransientBytes + resumableBytes + byteLength + largestReservation > transientBudgetBytes) {
         throw new RangeError('invalid or over-budget assembled asset');
       }
       reservedTransientBytes += byteLength;
@@ -601,7 +662,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
     clearCache: () => { cache.clear(); cacheBytes = 0; },
     getTelemetry: () => ({ transferredBytes, decodedBytes, cacheBytes, cacheHits, requests,
       integrityFailures, activeRequests: active, queuedRequests: pending.length, outstandingLoads,
-      reservedTransientBytes, transientBudgetBytes, persistentHits, persistentFailures, workerDecodes, mainThreadDecodes, resumedDownloads,
+      reservedTransientBytes: reservedTransientBytes+resumableBytes, transientBudgetBytes, persistentHits, persistentFailures, workerDecodes, mainThreadDecodes, resumedDownloads, preemptedDownloads,
       networkMs, decompressionMs, decompressedBytes, hashMs, persistentCacheMs }),
   };
 }

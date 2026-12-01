@@ -8909,21 +8909,28 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
     };
 
     // ---- M24 pipeline dispatcher -------------------------------------------
-    const m24RunPipeline = async (entryPoint, workgroups, resources) => {
-      if (dead || lost) throw new Error(`WebGPU device unavailable (${lost ? lost.message : "scene dead"})`);
+    const m24GetPipeline = (entryPoint) => {
       let pipelinePromise = m24PipelineCache[entryPoint];
       if (!pipelinePromise) {
-        const shader = device.createShaderModule({ label: `physx-web-${entryPoint}`, code: M24_ROLLBACK_WGSL });
-        const info = await shader.getCompilationInfo();
-        const errors = info.messages.filter((m) => m.type === "error");
-        if (errors.length) {
-          throw new Error(`${entryPoint} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
-        }
-        pipelinePromise = device.createComputePipelineAsync({
-          label: `physx-web-${entryPoint}`, layout: "auto", compute: { module: shader, entryPoint },
-        });
+        pipelinePromise = (async () => {
+          const shader = device.createShaderModule({ label: `physx-web-${entryPoint}`, code: M24_ROLLBACK_WGSL });
+          const info = await shader.getCompilationInfo();
+          const errors = info.messages.filter((m) => m.type === "error");
+          if (errors.length) {
+            throw new Error(`${entryPoint} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
+          }
+          return device.createComputePipelineAsync({
+            label: `physx-web-${entryPoint}`, layout: "auto", compute: { module: shader, entryPoint },
+          });
+        })();
         m24PipelineCache[entryPoint] = pipelinePromise;
+        void pipelinePromise.catch(() => { if (m24PipelineCache[entryPoint] === pipelinePromise) delete m24PipelineCache[entryPoint]; });
       }
+      return pipelinePromise;
+    };
+    const m24RunPipeline = async (entryPoint, workgroups, resources) => {
+      if (dead || lost) throw new Error(`WebGPU device unavailable (${lost ? lost.message : "scene dead"})`);
+      const pipelinePromise = m24GetPipeline(entryPoint);
       const pipeline = await pipelinePromise;
       const indices = M24_ENTRY_BINDINGS[entryPoint];
       if (!indices) throw new Error(`M24 entry point ${entryPoint} has no binding map`);
@@ -8946,22 +8953,29 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       6: m20.contactBodyMapBuffer, 7: m24Contacts, 8: m24Counters,
       9: m24Shapes, 10: m24Joints,
     });
+    const m25GetPipeline = (entryPoint) => {
+      let pipelinePromise = m25PipelineCache[entryPoint];
+      if (!pipelinePromise) {
+        pipelinePromise = (async () => {
+          const shader = device.createShaderModule({ label: `physx-web-${entryPoint}`, code: M25_DETERMINISTIC_WGSL });
+          const info = await shader.getCompilationInfo();
+          const errors = info.messages.filter((m) => m.type === "error");
+          if (errors.length) {
+            throw new Error(`${entryPoint} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
+          }
+          return device.createComputePipelineAsync({
+            label: `physx-web-${entryPoint}`, layout: "auto", compute: { module: shader, entryPoint },
+          });
+        })();
+        m25PipelineCache[entryPoint] = pipelinePromise;
+        void pipelinePromise.catch(() => { if (m25PipelineCache[entryPoint] === pipelinePromise) delete m25PipelineCache[entryPoint]; });
+      }
+      return pipelinePromise;
+    };
     const m25RunPipeline = async (entryPoint, workgroups) => {
       if (dead || lost) throw new Error(`WebGPU device unavailable (${lost ? lost.message : "scene dead"})`);
       if (!m25) throw new Error("M25 deterministic pipelines requested on a FAST scene");
-      let pipelinePromise = m25PipelineCache[entryPoint];
-      if (!pipelinePromise) {
-        const shader = device.createShaderModule({ label: `physx-web-${entryPoint}`, code: M25_DETERMINISTIC_WGSL });
-        const info = await shader.getCompilationInfo();
-        const errors = info.messages.filter((m) => m.type === "error");
-        if (errors.length) {
-          throw new Error(`${entryPoint} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
-        }
-        pipelinePromise = device.createComputePipelineAsync({
-          label: `physx-web-${entryPoint}`, layout: "auto", compute: { module: shader, entryPoint },
-        });
-        m25PipelineCache[entryPoint] = pipelinePromise;
-      }
+      const pipelinePromise = m25GetPipeline(entryPoint);
       const pipeline = await pipelinePromise;
       const indices = M25_ENTRY_BINDINGS[entryPoint];
       if (!indices) throw new Error(`M25 entry point ${entryPoint} has no binding map`);
@@ -9028,23 +9042,29 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       device.queue.writeBuffer(coupling.paramsBuffer, 0, buf);
     };
 
+    const couplingGetPipeline = (entryPoint) => {
+      let pipelinePromise = coupling.pipelineCache[entryPoint];
+      if (!pipelinePromise) {
+        pipelinePromise = (async () => {
+          const shader = device.createShaderModule({ label: `physx-web-${entryPoint}`, code: M25_COUPLING_DET_WGSL });
+          const info = await shader.getCompilationInfo();
+          const errors = info.messages.filter((m) => m.type === "error");
+          if (errors.length) {
+            throw new Error(`${entryPoint} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
+          }
+          return device.createComputePipelineAsync({
+            label: `physx-web-${entryPoint}`, layout: "auto", compute: { module: shader, entryPoint },
+          });
+        })();
+        coupling.pipelineCache[entryPoint] = pipelinePromise;
+        void pipelinePromise.catch(() => { if (coupling.pipelineCache[entryPoint] === pipelinePromise) delete coupling.pipelineCache[entryPoint]; });
+      }
+      return pipelinePromise;
+    };
     const couplingRun = async (entryPoint, workgroups, elementStateBuffer) => {
       if (dead || lost) throw new Error(`WebGPU device unavailable (${lost ? lost.message : "scene dead"})`);
       if (!coupling) throw new Error("M25 coupling requested on a FAST scene");
-      let pipelinePromise = coupling.pipelineCache[entryPoint];
-      if (!pipelinePromise) {
-        const shader = device.createShaderModule({ label: `physx-web-${entryPoint}`, code: M25_COUPLING_DET_WGSL });
-        const info = await shader.getCompilationInfo();
-        const errors = info.messages.filter((m) => m.type === "error");
-        if (errors.length) {
-          throw new Error(`${entryPoint} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
-        }
-        pipelinePromise = device.createComputePipelineAsync({
-          label: `physx-web-${entryPoint}`, layout: "auto", compute: { module: shader, entryPoint },
-        });
-        coupling.pipelineCache[entryPoint] = pipelinePromise;
-      }
-      const pipeline = await pipelinePromise;
+      const pipeline = await couplingGetPipeline(entryPoint);
       const resources = {
         0: m20.bodiesBuffer, 1: m24Shapes, 2: coupling.bodiesBuffer,
         3: elementStateBuffer, 4: coupling.elementInvMassBuffer, 5: coupling.elementRadiiBuffer,
@@ -9888,6 +9908,23 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       get deviceInfo() { return { vendor: summary.vendor, architecture: summary.architecture,
         device: summary.device, description: summary.description }; },
       get m23Scene() { return m23Scene; },
+
+      /** Compile the built-in compute pipelines without submitting simulation
+       * work. Hosts may run this during scene initialization while assets load. */
+      async preparePipelines() {
+        assertAlive();
+        const prepared = Object.keys(M24_ENTRY_BINDINGS);
+        await Promise.all(prepared.map((entryPoint) => m24GetPipeline(entryPoint)));
+        const deterministic = [];
+        if (m25) {
+          deterministic.push(...Object.keys(M25_ENTRY_BINDINGS));
+          await Promise.all(deterministic.map((entryPoint) => m25GetPipeline(entryPoint)));
+        }
+        const couplingPipelines = coupling ? Object.keys(COUPLING_ENTRY_BINDINGS) : [];
+        if (coupling) await Promise.all(couplingPipelines.map((entryPoint) => couplingGetPipeline(entryPoint)));
+        const rigidPipelines = await B.prepareM20Pipelines();
+        return { m24: prepared, m25: deterministic, coupling: couplingPipelines, m20: rigidPipelines };
+      },
 
       /** M27 render interop: expose the *actual* production GPU buffers owned by
        *  this scene. No copies, no readbacks, no CPU mirror. A renderer running
@@ -12737,7 +12774,7 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
 
     /** Internal: create M20 pipeline (lazily), bind group, dispatch. Bindings order:
      *  0=bodies, 1=bodyAccums, 2=constraints, 3=params, 4=m19Contacts, 5=contactBodyMap. */
-    async m20RunPipeline(pipelinePromiseVarName, label, entryPoint, workgroups, resources, contactsBuffer, contactBodyMapBuffer, deferCompletion = false) {
+    async m20GetPipeline(pipelinePromiseVarName, label, entryPoint) {
       let pipelinePromise;
       switch (pipelinePromiseVarName) {
         case "m20ConstraintPrepPipelinePromise": pipelinePromise = m20ConstraintPrepPipelinePromise; break;
@@ -12748,12 +12785,14 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         default: throw new Error(`unknown M20 pipeline ${pipelinePromiseVarName}`);
       }
       if (!pipelinePromise) {
-        const shader = device.createShaderModule({ label, code: M20_SOLVER_WGSL });
-        const compilation = await shader.getCompilationInfo();
-        const errors = compilation.messages.filter((m) => m.type === "error");
-        if (errors.length) throw new Error(`${label} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
-        const wgslEntry = entryPoint.endsWith("PipelinePromise") ? entryPoint.slice(0, -"PipelinePromise".length) : entryPoint;
-        pipelinePromise = device.createComputePipelineAsync({ label, layout: "auto", compute: { module: shader, entryPoint: wgslEntry } });
+        pipelinePromise = (async () => {
+          const shader = device.createShaderModule({ label, code: M20_SOLVER_WGSL });
+          const compilation = await shader.getCompilationInfo();
+          const errors = compilation.messages.filter((m) => m.type === "error");
+          if (errors.length) throw new Error(`${label} WGSL compilation failed: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
+          const wgslEntry = entryPoint.endsWith("PipelinePromise") ? entryPoint.slice(0, -"PipelinePromise".length) : entryPoint;
+          return device.createComputePipelineAsync({ label, layout: "auto", compute: { module: shader, entryPoint: wgslEntry } });
+        })();
         switch (pipelinePromiseVarName) {
           case "m20ConstraintPrepPipelinePromise": m20ConstraintPrepPipelinePromise = pipelinePromise; break;
           case "m20ClearAccumsPipelinePromise": m20ClearAccumsPipelinePromise = pipelinePromise; break;
@@ -12761,8 +12800,30 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
           case "m20ApplyAccumsPipelinePromise": m20ApplyAccumsPipelinePromise = pipelinePromise; break;
           case "m20BodyIntegrationPipelinePromise": m20BodyIntegrationPipelinePromise = pipelinePromise; break;
         }
+        void pipelinePromise.catch(() => {
+          switch (pipelinePromiseVarName) {
+            case "m20ConstraintPrepPipelinePromise": if (m20ConstraintPrepPipelinePromise === pipelinePromise) m20ConstraintPrepPipelinePromise = null; break;
+            case "m20ClearAccumsPipelinePromise": if (m20ClearAccumsPipelinePromise === pipelinePromise) m20ClearAccumsPipelinePromise = null; break;
+            case "m20IterativeSolverPipelinePromise": if (m20IterativeSolverPipelinePromise === pipelinePromise) m20IterativeSolverPipelinePromise = null; break;
+            case "m20ApplyAccumsPipelinePromise": if (m20ApplyAccumsPipelinePromise === pipelinePromise) m20ApplyAccumsPipelinePromise = null; break;
+            case "m20BodyIntegrationPipelinePromise": if (m20BodyIntegrationPipelinePromise === pipelinePromise) m20BodyIntegrationPipelinePromise = null; break;
+          }
+        });
       }
-      const pipeline = await pipelinePromise;
+      return pipelinePromise;
+    },
+
+    async prepareM20Pipelines() {
+      const definitions = [
+        ["m20ConstraintPrepPipelinePromise", "physx-web-m20-constraint-prep", "m20ConstraintPrep"],
+        ["m20BodyIntegrationPipelinePromise", "physx-web-m20-body-integration", "m20BodyIntegration"],
+      ];
+      await Promise.all(definitions.map(([name, label, entry]) => this.m20GetPipeline(name, label, entry)));
+      return definitions.map(([, label]) => label);
+    },
+
+    async m20RunPipeline(pipelinePromiseVarName, label, entryPoint, workgroups, resources, contactsBuffer, contactBodyMapBuffer, deferCompletion = false) {
+      const pipeline = await this.m20GetPipeline(pipelinePromiseVarName, label, entryPoint);
       // Each M20 entry point only uses a subset of the module-scope bindings.
       // Pass only the bindings that exist in the pipeline's bind group layout.
       const bindingIndices = {
