@@ -59,7 +59,7 @@ export interface DeliveryOptions {
   persistentCache?: import('./asset-cache.js').AssetCache;
   /** Automatic presets; explicit concurrency and memory budgets take precedence. */
   resourceProfile?: DeliveryResourceProfile;
-  /** Fixed is intended for controlled comparisons; adaptive is the production default. */
+  /** Fixed preserves baseline throughput by default; adaptive remains opt-in. */
   backgroundPolicy?: 'adaptive' | 'fixed';
   /** Maximum simultaneous predictive/background assets; urgency keeps a foreground lane. */
   maxBackgroundConcurrency?: number;
@@ -374,7 +374,7 @@ export function createProgressiveDelivery(manifest: DeliveryManifest, options: D
   const hardwareConcurrency = typeof navigator !== 'undefined' && Number.isFinite(navigator.hardwareConcurrency)
     ? Math.max(1, navigator.hardwareConcurrency) : 4;
   const requestedProfile = options.resourceProfile ?? 'auto';
-  const backgroundPolicy = options.backgroundPolicy ?? 'adaptive';
+  const backgroundPolicy = options.backgroundPolicy ?? 'fixed';
   const resourceProfile = requestedProfile === 'auto'
     ? hardwareConcurrency >= 16 ? 'desktop' : hardwareConcurrency <= 4 ? 'integrated' : 'discrete'
     : requestedProfile;

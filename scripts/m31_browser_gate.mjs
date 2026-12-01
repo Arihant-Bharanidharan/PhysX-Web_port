@@ -143,6 +143,8 @@ export async function runBrowserGate({
   timeoutMs = 300000,
   query = "m31_headless=1",
   blockExternal = true,
+  traceFile,
+  traceCategories = "devtools.timeline,blink.user_timing,v8,disabled-by-default-v8.gc,renderer.scheduler,cc,gpu,disabled-by-default-memory-infra,loading",
 } = {}) {
   if (!exampleRelPath || !passMarker || !failMarker) {
     throw new Error("runBrowserGate requires exampleRelPath, passMarker and failMarker");
@@ -162,7 +164,12 @@ export async function runBrowserGate({
     const cdp = connectCdp(target.webSocketDebuggerUrl);
     await once(cdp.socket, "open");
     const consoleLines = [];
+    const traceEvents = [];
+    let finishTrace;
+    const traceComplete = new Promise((resolve) => { finishTrace = resolve; });
     cdp.addListener((message) => {
+      if (message.method === "Tracing.dataCollected") traceEvents.push(...(message.params?.value ?? []));
+      if (message.method === "Tracing.tracingComplete") finishTrace?.();
       if (message.method === "Runtime.consoleAPICalled") {
         const line = (message.params.args ?? []).map((a) => a.value ?? a.description ?? "").join(" ");
         consoleLines.push(`[${message.params.type}] ${line}`);
@@ -192,6 +199,7 @@ export async function runBrowserGate({
     await cdp.send("Page.enable");
     await cdp.send("Log.enable");
     await cdp.send("Network.enable");
+    if (traceFile) await cdp.send("Tracing.start", { categories: traceCategories, transferMode: "ReportEvents" });
     // Prove the package needs no mandatory CDN: fail every page request that
     // is not same-origin (plus inline data:/blob: URLs). If any decoder or
     // module resolves only through the network, the page cannot pass.
@@ -230,6 +238,13 @@ export async function runBrowserGate({
       }
       await new Promise((r) => setTimeout(r, 500));
     }
+    if (traceFile) {
+      await cdp.send("Tracing.end");
+      await Promise.race([traceComplete, new Promise((resolve) => setTimeout(resolve, 15000))]);
+      fs.mkdirSync(path.dirname(path.resolve(traceFile)), { recursive: true });
+      fs.writeFileSync(traceFile, JSON.stringify({ traceEvents }));
+      process.stdout.write(`[${tag}] wrote ${traceEvents.length} Chrome trace events to ${traceFile}\n`);
+    }
     const elapsed = ((Date.now() - started) / 1000).toFixed(1);
     const passed = text.startsWith(passMarker);
     const timedOut = !passed && !text.startsWith(failMarker);
@@ -239,7 +254,7 @@ export async function runBrowserGate({
       for (const line of consoleLines.slice(-60)) process.stdout.write(`  ${line}\n`);
     }
     process.stdout.write(`\n[${tag}] ${passed ? "PASS" : timedOut ? "TIMEOUT" : "FAIL"} in ${elapsed}s\n`);
-    return { passed, timedOut, text, consoleLines, elapsed, pageUrl };
+    return { passed, timedOut, text, consoleLines, elapsed, pageUrl, traceFile, traceEventCount: traceEvents.length };
   } finally {
     session.cleanup();
   }

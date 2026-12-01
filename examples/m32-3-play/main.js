@@ -67,10 +67,11 @@ async function main() {
   const initialVisualIds=new Set(regionVisualAssetIds('0,0,0'));
   const isolationVisualIds=[...new Set(manifest.regions.filter(region=>region.id!=='0,0,0')
     .flatMap(region=>region.optional??[]).filter(id=>!initialVisualIds.has(id)))];
-  const delivery=await PhysX.assets.createProgressiveDelivery(selectedManifest,{persistentCache:cache,
+  const delivery=await PhysX.assets.createProgressiveDelivery(selectedManifest,{persistentCache:params.has('profileDisableIdb')?undefined:cache,
     maxConcurrent:isolation?isolationConcurrency:2,
     resourceProfile:params.get('resourceProfile')??'auto',
-    backgroundPolicy:params.get('backgroundPolicy')??'adaptive',
+    backgroundPolicy:params.get('backgroundPolicy')??'fixed',
+    gzipMode:params.get('decodeMode')??'auto',zstdMode:params.get('decodeMode')??'auto',meshoptMode:params.get('decodeMode')??'auto',
     maxBackgroundConcurrency:params.has('backgroundConcurrency')?Number(params.get('backgroundConcurrency')):undefined,
     maxBackgroundBytesInFlight:params.has('backgroundBytes')?Number(params.get('backgroundBytes')):undefined,
     cacheBudgetBytes:manifest.tier==='large'?192*1024*1024:64*1024*1024});
@@ -157,6 +158,7 @@ async function main() {
     const regionSceneObjects=[];
     for(const visual of visuals) {
       const pixels=await delivery.loadChunks(visual.chunks,visual.sha256,visual.byteLength,undefined,{priority:-1,background:true});
+      if(params.has('profileNoGpuUploads')&&key!=='0,0,0') continue;
       const upload=uploadTail.then(async()=>{
       const uploadStart=performance.now();
       const width=visual.width??64, height=visual.height??64;

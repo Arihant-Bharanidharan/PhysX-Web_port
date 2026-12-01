@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
 import os from 'node:os';
+import path from 'node:path';
 import { runBrowserGate } from './m31_browser_gate.mjs';
 
 const fixture = process.argv[2] ?? 'm32-3-play-JYJdYQ';
@@ -65,7 +66,8 @@ for (const isolation of conditions) {
     passMarker: 'M31_B_ISOLATION_PASS',
     failMarker: 'M32_3_PLAY_INTEGRATION_FAIL',
     timeoutMs: 180000,
-    query: `fixture=${fixture}&test=1&isolation=${isolation}&isolationConcurrency=${process.env.ISOLATION_CONCURRENCY ?? '2'}&testBandwidth=2000000&testLatency=80&backgroundPolicy=${process.env.ISOLATION_POLICY??'adaptive'}&resourceProfile=${process.env.ISOLATION_PROFILE??'auto'}${process.env.ISOLATION_BACKGROUND_CONCURRENCY?`&backgroundConcurrency=${process.env.ISOLATION_BACKGROUND_CONCURRENCY}`:''}`,
+    query: `fixture=${fixture}&test=1&isolation=${isolation}&isolationConcurrency=${process.env.ISOLATION_CONCURRENCY ?? '2'}&testBandwidth=2000000&testLatency=80&backgroundPolicy=${process.env.ISOLATION_POLICY??'fixed'}&resourceProfile=${process.env.ISOLATION_PROFILE??'auto'}${process.env.ISOLATION_BACKGROUND_CONCURRENCY?`&backgroundConcurrency=${process.env.ISOLATION_BACKGROUND_CONCURRENCY}`:''}${process.env.ISOLATION_DECODE_MODE?`&decodeMode=${process.env.ISOLATION_DECODE_MODE}`:''}${process.env.ISOLATION_NO_IDB?'&profileDisableIdb=1':''}${process.env.ISOLATION_NO_GPU_UPLOADS?'&profileNoGpuUploads=1':''}`,
+    traceFile: process.env.M31_TRACE_DIR ? path.resolve(process.env.M31_TRACE_DIR, `${policyName}-${round}-${isolation}.json`) : undefined,
   }); } finally {
     clearInterval(cpuTimer);
     while(sampling) await new Promise(resolve=>setTimeout(resolve,50));

@@ -10,6 +10,7 @@ const manifest={version:1,assets,regions:[]};
 const pending=new Map();
 let active=0,peak=0;
 const delivery=createProgressiveDelivery(manifest,{resourceProfile:'desktop',maxConcurrent:4,
+  backgroundPolicy:'adaptive',
   maxBackgroundConcurrency:3,maxBackgroundBytesInFlight:180000,transientBudgetBytes:1024*1024,
   fetcher:(url)=>new Promise(resolve=>{
     active++; peak=Math.max(peak,active);
@@ -47,7 +48,7 @@ assert(peak<=4,'urgent plus background exceeded the configured total concurrency
 
 const starvePending=new Map();
 const starvation=createProgressiveDelivery({version:1,assets:[assets[0]],regions:[]},{resourceProfile:'integrated',
-  maxConcurrent:2,maxBackgroundDeferralMs:100,transientBudgetBytes:1024*1024,
+  backgroundPolicy:'adaptive',maxConcurrent:2,maxBackgroundDeferralMs:100,transientBudgetBytes:1024*1024,
   fetcher:url=>new Promise(resolve=>starvePending.set(url,()=>resolve(new Response(canonical.get(url)))))});
 starvation.reportFrameMetrics({frameIntervalMs:70,simulationMs:50,stateReadbackMs:15,renderSubmitMs:2});
 const deferred=starvation.load('bg-0',undefined,{background:true});
@@ -60,7 +61,7 @@ assert.equal(starvation.getTelemetry().transferredBytes,4096);
 
 let staleStartedAt=0;
 const stale= createProgressiveDelivery({version:1,assets:[assets[0]],regions:[]},{resourceProfile:'integrated',
-  maxConcurrent:2,maxBackgroundDeferralMs:100,transientBudgetBytes:1024*1024,
+  backgroundPolicy:'adaptive',maxConcurrent:2,maxBackgroundDeferralMs:100,transientBudgetBytes:1024*1024,
   fetcher:url=>{staleStartedAt=Date.now();return Promise.resolve(new Response(canonical.get(url)));}});
 stale.reportFrameMetrics({frameIntervalMs:70,simulationMs:50,stateReadbackMs:15,renderSubmitMs:2});
 await new Promise(resolve=>setTimeout(resolve,120));
@@ -71,7 +72,12 @@ assert(staleStartedAt-staleRequestAt<100,'idle frame telemetry should release st
 const defaults=createProgressiveDelivery({version:1,assets:[],regions:[]},{resourceProfile:'integrated'}).getTelemetry();
 assert.equal(defaults.resourceProfile,'integrated');
 assert.equal(defaults.backgroundConcurrencyCeiling,1);
+assert.equal(defaults.backgroundPolicy,'fixed','the known-faster fixed policy must remain the SDK default');
+const optInAdaptive=createProgressiveDelivery({version:1,assets:[],regions:[]},
+  {resourceProfile:'integrated',backgroundPolicy:'adaptive'}).getTelemetry();
+assert.equal(optInAdaptive.backgroundPolicy,'adaptive','developers must retain explicit adaptive control');
 console.log('M31_B_FRAME_POLICY_SELFTEST_PASS',JSON.stringify({profile:delivery.getTelemetry().resourceProfile,
   finalConcurrency:delivery.getTelemetry().backgroundConcurrencyLimit,
   backgroundByteLimit:delivery.getTelemetry().maxBackgroundBytesInFlight,
+  defaultPolicy:defaults.backgroundPolicy,adaptiveOptIn:optInAdaptive.backgroundPolicy,
   urgentMaxConcurrent:peak,starvationDeferredMs:120,idleRestartDelayMs:staleStartedAt-staleRequestAt}));
