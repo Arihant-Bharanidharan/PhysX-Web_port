@@ -397,6 +397,8 @@ const fluidsRoutes = Object.freeze({
 
 const chemistryRoutes = Object.freeze({
   create: chemistry.createChemistry,
+  deviceBuffersV1: chemistry.chemistryDeviceBufferAbiV1,
+  advanceDeviceBuffersV1: chemistry.advanceChemistryDeviceBuffersV1,
   capabilitiesFor: chemistry.capabilitiesFor,
   assertCapability: chemistry.assertCapability,
   status: chemistry.chemistryStatus,

@@ -186,6 +186,11 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
     limitation: "BROWSER_GPU mask 0x180f; same generated mechanism as WASM_HOST, no separate GPU chemistry solver claim.", verified: true, chemistry: true,
   },
   {
+    id: "chem.webgpu-device-buffer-v1", label: "Versioned M30 WebGPU caller-buffer chemistry execution",
+    backend: "webgpu", source: "platform/web/m30_chemistry.js:610-746", gate: "PHYSX_M30_GPU_CHEMISTRY_PASS",
+    limitation: "WebGPU STORAGE buffers are validated on-device, advanced in place, and synchronized before completion. Caller initialization bytes are excluded from per-call transfer counts. Native CUDA device-pointer execution is not implemented; the 0x2000 native device-buffer capability remains withheld.", verified: true, chemistry: true,
+  },
+  {
     id: "chem.wasm-host", label: "WASM host generated gas-phase chemistry (mask 0x180f)",
     backend: "cpu-wasm", source: "platform/web/pxw_chemistry_contract.js:44-46,66-72", gate: "PHYSX_M30_GPU_CHEMISTRY_PASS",
     limitation: "Host compatibility path (DETAILED_CPU), not a distinct WASM-GPU solver.", verified: true, chemistry: true,
@@ -498,7 +503,7 @@ export const CHEMISTRY_WITHHELD_NATIVE_GPU: readonly string[] = Object.freeze([
 export const CAPABILITY_MILESTONES: CapabilityMilestones = Object.freeze({
   m31A: "PASS within qualified scope",
   m31B: "PARTIAL: constrained-network startup improved; streaming frame-stall target remains open",
-  m31C: "PARTIAL: packaged scalar-WASM SIMPLE controls plus mesh/material/filter/overlap/fixed/revolute routes pass; compound colliders, SIMD/threaded WASM, native execution, GPU telemetry, surface/device chemistry and Linux qualification remain open; atmospheric numerical controls now pass their real-WebGPU regeneration and convergence gate",
+  m31C: "PARTIAL: scalar-WASM SIMPLE controls and M23 WebGPU query telemetry are verified; M30 WebGPU device-buffer chemistry now passes exact host-parity and zero-state-staging checks; compound colliders, SIMD/threaded WASM, native CUDA execution/ABI, full GPU telemetry, surface kinetics and Linux qualification remain open; atmospheric numerical controls pass their real-WebGPU regeneration and convergence gate",
   m32: "PARTIAL",
   m33: "Deferred to V1.1",
   fullLegacyRegression: "NOT RUN",

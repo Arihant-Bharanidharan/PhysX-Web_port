@@ -122,9 +122,44 @@ export interface PxwChemistryHandle {
   readState(): Promise<unknown> | unknown;
   getCapabilities(): PxwChemistryRuntimeCapabilities;
   getDiagnostics?(): Record<string, unknown>;
+  getDeviceBufferAbiV1?(): PxwChemistryDeviceBufferAbiV1;
+  advanceDeviceBufferV1?(request: PxwChemistryDeviceBufferRequestV1): Promise<PxwChemistryDeviceBufferResultV1>;
   checkpoint(): Promise<unknown> | unknown;
   restore(handle: unknown): Promise<unknown> | unknown;
   destroy(): unknown;
+}
+
+export interface PxwChemistryDeviceBufferSetV1 {
+  readonly state: unknown;
+  readonly e0: unknown;
+  readonly heat: unknown;
+}
+export interface PxwChemistryDeviceBufferRequestV1 {
+  readonly version: 1;
+  readonly dt: number;
+  readonly buffers: PxwChemistryDeviceBufferSetV1;
+}
+export interface PxwChemistryDeviceBufferAbiV1 {
+  readonly version: 1;
+  readonly backend: "webgpu";
+  readonly ownership: "engine-owned-borrowed";
+  readonly device: unknown;
+  readonly buffers: PxwChemistryDeviceBufferSetV1;
+  readonly state: Readonly<Record<string, string | number>>;
+  readonly activeCells: number;
+  readonly capacity: number;
+  readonly synchronizedBy: string;
+}
+export interface PxwChemistryDeviceBufferResultV1 {
+  readonly version: 1;
+  readonly backend: "webgpu";
+  readonly stateUpdatedInPlace: true;
+  readonly hostStateBytesStaged: 0;
+  readonly hostToDeviceBytes: number;
+  readonly deviceToHostBytes: 0;
+  readonly callerBufferInitializationBytesExcluded: true;
+  readonly queueCompleted: true;
+  readonly diagnostics: Record<string, unknown>;
 }
 
 export interface PxwChemistryRuntimeCapabilities {

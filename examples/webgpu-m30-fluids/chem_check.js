@@ -14,6 +14,7 @@ import {
   pxwChemCreate, buildMechanism,
   PXW_CHEM_BACKEND, PXW_CHEM_CAPS, PXW_CHEM_VERIFIED_CAPS,
 } from "../../platform/web/pxw_chemistry.js?m30_chem_check=1";
+import { PhysX } from "../../packages/physx-web/dist/index.js";
 
 const EXPECTED_DIGEST = "0123bcaa6f1a8e2fe4769797a807e1164411a73c6396cfa295375b736179d8f7";
 const R_GAS = 8314.46261815324; // J/(kmol*K), same constant used by the generator
@@ -216,6 +217,77 @@ export async function runChemistryGate(backend, { test, note }) {
     catch { refused = true; }
     assert(refused, "unverified capability request was not refused");
     note(`unified caps=0x${cap.caps.toString(16)} backend=${cap.backendId}; JACOBIAN/surface/reactor bits unset`);
+  });
+
+  await test("public V1 device-buffer ABI executes caller GPU buffers without state staging", async () => {
+    const active = [0];
+    const initialY = mech.referenceState.Y;
+    const initialT = mech.referenceState.T;
+    const dt = 2e-6;
+    gpu.setActiveCells(active);
+    gpu.setCellState(0, initialY, initialT);
+    await gpu.advance(dt);
+    const baselineReadbackBefore = gpu.getDiagnostics().deviceToHostBytes;
+    const expected = await gpu.readState();
+    const baselineReadbackBytes = gpu.getDiagnostics().deviceToHostBytes - baselineReadbackBefore;
+    assert(baselineReadbackBytes > 0, "host-marshalled comparison did not record a device-to-host transfer");
+
+    const handle = await PhysX.chemistry.create({
+      backend: PXW_CHEM_BACKEND.BROWSER_GPU,
+      target: { device, fluid },
+      requiredCaps: PXW_CHEM_VERIFIED_CAPS[PXW_CHEM_BACKEND.BROWSER_GPU],
+      profile: "DETAILED_GPU", maxActiveCells: 4, substeps: 20000, maxStep: 2.5e-8,
+    });
+    const state = device.createBuffer({ size: 72 * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+    const e0 = device.createBuffer({ size: 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+    const heat = device.createBuffer({ size: 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+    try {
+      await handle.initialize(mech);
+      handle.setActiveCells([0]);
+      handle.bindFluidBuffers(fluid.getChemistryBuffers());
+      const abi = PhysX.chemistry.deviceBuffersV1(handle);
+      assert(abi.version === 1 && abi.backend === "webgpu" &&
+        abi.ownership === "engine-owned-borrowed" && abi.buffers.state.size >= 72 * 4,
+      "public V1 ABI descriptor has wrong version/ownership/layout");
+
+      const input = new Float32Array(72);
+      input.set(initialY, 0);
+      input[64] = initialT;
+      device.queue.writeBuffer(state, 0, input);
+      const result = await PhysX.chemistry.advanceDeviceBuffersV1(handle, {
+        version: 1, dt, buffers: { state, e0, heat },
+      });
+      assert(result.hostStateBytesStaged === 0 && result.deviceToHostBytes === 0 &&
+        result.queueCompleted === true && result.stateUpdatedInPlace === true &&
+        result.callerBufferInitializationBytesExcluded === true,
+      "V1 execution staged state or returned before GPU/fluid work completed");
+      assert(result.hostToDeviceBytes < input.byteLength,
+        `V1 execution unexpectedly uploaded state-sized data (${result.hostToDeviceBytes} B)`);
+
+      // This deliberate post-measurement readback verifies numerical parity;
+      // it is caller-requested verification, not work performed by the ABI.
+      const actual = await readBuffer(device, state);
+      for (let i = 0; i < initialY.length; i++) {
+        assert(actual[i] === expected.Y[i], `V1 GPUBuffer Y[${i}] differs from host-marshalled solver result`);
+      }
+      assert(actual[64] === expected.T[0] && actual[67] === expected.heat[0],
+        "V1 GPUBuffer T/heat differs from host-marshalled solver result");
+
+      let undersizedRejected = false;
+      try {
+        await PhysX.chemistry.advanceDeviceBuffersV1(handle, {
+          version: 1, dt, buffers: { state: e0, e0, heat },
+        });
+      } catch (error) { undersizedRejected = /state must be a STORAGE GPUBuffer/.test(String(error?.message)); }
+      assert(undersizedRejected, "V1 ABI accepted an undersized input/output buffer");
+      note(`Device-buffer V1: caller buffers updated in place; per-step D2H=0 B vs host-marshalled readState=${baselineReadbackBytes} B, state staging=0 B, control uploads=${result.hostToDeviceBytes} B (external 288 B caller initialization excluded); post-gate numerical comparison was bit-exact`);
+    } finally {
+      state.destroy(); e0.destroy(); heat.destroy();
+      handle.destroy();
+    }
   });
 
   await test("invalid mechanism is rejected (no silent fallback)", () => {

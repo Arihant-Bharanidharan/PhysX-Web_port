@@ -475,8 +475,11 @@ export function m30CreateChemistryBackend(device, fluid, options = {}) {
   let stateBuf = null, e0Buf = null, heatBuf = null, cellSlotBuf = null, paramBuf = null;
   let coeffBuffers = null, pipelines = {}, groups = {};
   let fluidBuffers = null;
+  const externalGroups = new WeakMap();
+  const externalCoupleGroups = new WeakMap();
   let diagnostics = { backend: profile, activeCells: 0, substeps: nSub, transfersBytes: 0,
-    gpuBytes: 0, steps: 0, lastHeat: 0, lastT: 0 };
+    gpuBytes: 0, steps: 0, lastHeat: 0, lastT: 0,
+    hostToDeviceBytes: 0, deviceToHostBytes: 0, deviceBufferAbiCalls: 0 };
   let bufferList = [];
 
   function mkBuf(bytes, label, uniform = false) {
@@ -484,7 +487,10 @@ export function m30CreateChemistryBackend(device, fluid, options = {}) {
       usage: usage.STORAGE | usage.COPY_DST | usage.COPY_SRC | (uniform ? usage.UNIFORM : 0) });
     bufferList.push(b); return b;
   }
-  function upload(buf, data) { device.queue.writeBuffer(buf, 0, data); }
+  function upload(buf, data) {
+    device.queue.writeBuffer(buf, 0, data);
+    diagnostics.hostToDeviceBytes += data.byteLength;
+  }
   function referenceDensity() {
     const rs = M.mechanism.referenceState ?? {};
     if (Number.isFinite(rs.rho) && rs.rho > 0) return rs.rho;
@@ -591,6 +597,7 @@ export function m30CreateChemistryBackend(device, fluid, options = {}) {
     for (let i = 0; i < M.nSp; i++) arr[i] = Y[i];
     arr[SLOT_T] = T;
     device.queue.writeBuffer(stateBuf, slot * STRIDE * 4, arr);
+    diagnostics.hostToDeviceBytes += arr.byteLength;
     return { slot, temperature: T };
   }
 
@@ -603,7 +610,60 @@ export function m30CreateChemistryBackend(device, fluid, options = {}) {
     return { bound: true, cellCount: buffers.cellCount };
   }
 
-  async function advance(dt) {
+  function externalCoreGroup(buffers) {
+    let byEnergy = externalGroups.get(buffers.state);
+    if (!byEnergy) { byEnergy = new WeakMap(); externalGroups.set(buffers.state, byEnergy); }
+    let byHeat = byEnergy.get(buffers.e0);
+    if (!byHeat) { byHeat = new WeakMap(); byEnergy.set(buffers.e0, byHeat); }
+    let group = byHeat.get(buffers.heat);
+    if (!group) {
+      group = device.createBindGroup({ layout: pipelines.integrate.getBindGroupLayout(0),
+        entries: [paramBuf, buffers.state, buffers.e0, coeffBuffers.thermoBuf,
+          coeffBuffers.stoichBuf, coeffBuffers.metaBuf, coeffBuffers.kfBuf,
+          coeffBuffers.k0Buf, coeffBuffers.troeBuf, coeffBuffers.effBuf, buffers.heat]
+          .map((buffer, binding) => ({ binding, resource: { buffer } })) });
+      byHeat.set(buffers.heat, group);
+    }
+    return group;
+  }
+
+  async function validateDeviceBuffersV1(request) {
+    if (!initialized || destroyed || profile !== "DETAILED_GPU") throw chemFail("device-buffer", "requires an initialized DETAILED_GPU backend");
+    if (!request || request.version !== 1 || !request.buffers || typeof request.buffers !== "object") {
+      throw chemFail("device-buffer", "version 1 request and buffers descriptor are required");
+    }
+    const buffers = request.buffers;
+    const required = { state: activeCells.length * STRIDE * 4, e0: activeCells.length * 4, heat: activeCells.length * 4 };
+    for (const [name, minBytes] of Object.entries(required)) {
+      const buffer = buffers[name];
+      if (!buffer || !Number.isInteger(buffer.size) || buffer.size < minBytes ||
+          !Number.isInteger(buffer.usage) || (buffer.usage & usage.STORAGE) === 0) {
+        throw chemFail("device-buffer", `${name} must be a STORAGE GPUBuffer of at least ${minBytes} bytes`);
+      }
+    }
+    if (activeCells.length === 0) throw chemFail("device-buffer", "at least one active chemistry cell is required");
+    if (!(request.dt > 0) || !Number.isFinite(request.dt)) throw chemFail("device-buffer", "dt must be positive and finite");
+    // Bind-group validation is the WebGPU authority for same-device ownership.
+    // Capture validation errors because createBindGroup reports them through
+    // the device error scope instead of necessarily throwing synchronously.
+    let errorScopeOpen = false;
+    try {
+      device.pushErrorScope("validation");
+      errorScopeOpen = true;
+      externalCoreGroup(buffers);
+      const validationError = await device.popErrorScope();
+      errorScopeOpen = false;
+      if (validationError) throw validationError;
+    } catch (error) {
+      if (errorScopeOpen) {
+        try { await device.popErrorScope(); } catch { /* preserve the binding error */ }
+      }
+      throw chemFail("device-buffer", `GPUBuffer device/layout validation failed: ${error?.message ?? String(error)}`);
+    }
+    return buffers;
+  }
+
+  async function advance(dt, deviceBuffers = null) {
     if (!initialized || destroyed) throw chemFail("lifecycle", "backend not active");
     if (!(dt > 0) || !Number.isFinite(dt)) throw chemFail("step", "dt must be positive and finite");
     if (profile === "GRAPHICS") return { profile, bypass: true, dt, steps: ++diagnostics.steps };
@@ -632,6 +692,9 @@ export function m30CreateChemistryBackend(device, fluid, options = {}) {
       return { ...diagnostics };
     }
     if (activeCells.length === 0) return { ...diagnostics, steps: diagnostics.steps+1 };
+    const activeState = deviceBuffers?.state ?? stateBuf;
+    const activeHeat = deviceBuffers?.heat ?? heatBuf;
+    const coreGroup = deviceBuffers ? externalCoreGroup(deviceBuffers) : groups.core;
     // The integrator performs effSub stiffness-safe substeps per cell. Running
     // thousands in one command hangs an integrated GPU (DXGI_ERROR_DEVICE_HUNG
     // / TDR). Stream them in bounded batches, with a queue sync between each
@@ -643,7 +706,7 @@ export function m30CreateChemistryBackend(device, fluid, options = {}) {
     {
       const enc = device.createCommandEncoder({ label: "m30-chem-prepare" });
       const pass = enc.beginComputePass({ label: "m30-chem-prepare" });
-      pass.setPipeline(pipelines.prepare); pass.setBindGroup(0, groups.core);
+      pass.setPipeline(pipelines.prepare); pass.setBindGroup(0, coreGroup);
       pass.dispatchWorkgroups(groupsN);
       pass.end();
       device.queue.submit([enc.finish()]);
@@ -654,18 +717,42 @@ export function m30CreateChemistryBackend(device, fluid, options = {}) {
       writeParams(dt, rho, thisBatch, effSub);
       const enc = device.createCommandEncoder({ label: `m30-chem-integrate-${done}` });
       const pass = enc.beginComputePass({ label: "m30-chem-integrate" });
-      pass.setPipeline(pipelines.integrate); pass.setBindGroup(0, groups.core);
+      pass.setPipeline(pipelines.integrate); pass.setBindGroup(0, coreGroup);
       pass.dispatchWorkgroups(groupsN);
       pass.end();
       device.queue.submit([enc.finish()]);
       await device.queue.onSubmittedWorkDone();
     }
     diagnostics = { ...diagnostics, activeCells: activeCells.length, steps: diagnostics.steps+1 };
-    if (fluidBuffers) await coupleToFluid();
+    if (fluidBuffers) await coupleToFluid({ state: activeState, heat: activeHeat });
     return { ...diagnostics };
   }
 
-  async function coupleToFluid() {
+  async function advanceDeviceBufferV1(request) {
+    const buffers = await validateDeviceBuffersV1(request);
+    diagnostics.deviceBufferAbiCalls += 1;
+    const beforeH2D = diagnostics.hostToDeviceBytes;
+    const beforeD2H = diagnostics.deviceToHostBytes;
+    const result = await advance(request.dt, buffers);
+    await device.queue.onSubmittedWorkDone();
+    return { version: 1, backend: "webgpu", stateUpdatedInPlace: true,
+      hostStateBytesStaged: 0, hostToDeviceBytes: diagnostics.hostToDeviceBytes - beforeH2D,
+      deviceToHostBytes: diagnostics.deviceToHostBytes - beforeD2H,
+      callerBufferInitializationBytesExcluded: true,
+      queueCompleted: true, diagnostics: result };
+  }
+
+  function getDeviceBufferAbiV1() {
+    if (!initialized || destroyed || profile !== "DETAILED_GPU") throw chemFail("device-buffer", "requires an initialized DETAILED_GPU backend");
+    return { version: 1, backend: "webgpu", ownership: "engine-owned-borrowed",
+      device, buffers: { state: stateBuf, e0: e0Buf, heat: heatBuf },
+      state: { strideFloats: STRIDE, speciesCount: M.nSp, speciesOffset: 0,
+        temperatureOffset: SLOT_T, densityOffset: SLOT_RHO, heatOffset: SLOT_HEAT,
+        elementEnergyBuffer: "e0", outputHeatBuffer: "heat", scalarType: "f32" },
+      activeCells: activeCells.length, capacity: maxActive, synchronizedBy: "advanceDeviceBufferV1 promise" };
+  }
+
+  async function coupleToFluid(deviceBuffers = {}) {
     fluidBuffers.assertCurrent();
     upload(cellSlotBuf, cellToSlot);
     if (!pipelines.couple) {
@@ -674,14 +761,31 @@ export function m30CreateChemistryBackend(device, fluid, options = {}) {
       const pl = device.createComputePipeline({ label: "m30-chem-couple", layout: "auto",
         compute: { module, entryPoint: "couple" } });
       pipelines.couple = pl;
+    }
+    const stateBuffer = deviceBuffers.state ?? stateBuf;
+    const heatBuffer = deviceBuffers.heat ?? heatBuf;
+    let coupleGroup = groups.couple;
+    if (stateBuffer !== stateBuf || heatBuffer !== heatBuf) {
+      let byHeat = externalCoupleGroups.get(stateBuffer);
+      if (!byHeat) { byHeat = new WeakMap(); externalCoupleGroups.set(stateBuffer, byHeat); }
+      coupleGroup = byHeat.get(heatBuffer);
+      if (!coupleGroup) {
+        const bindings = [paramBuf, stateBuffer, cellSlotBuf, fluidBuffers.scalar, fluidBuffers.dil,
+          coeffBuffers.thermoBuf, heatBuffer];
+        coupleGroup = device.createBindGroup({ layout: pipelines.couple.getBindGroupLayout(0),
+          entries: bindings.map((b, i) => ({ binding: i, resource: { buffer: b } })) });
+        byHeat.set(heatBuffer, coupleGroup);
+      }
+    } else if (!coupleGroup) {
       const bindings = [paramBuf, stateBuf, cellSlotBuf, fluidBuffers.scalar, fluidBuffers.dil,
         coeffBuffers.thermoBuf, heatBuf];
-      groups.couple = device.createBindGroup({ layout: pl.getBindGroupLayout(0),
+      coupleGroup = device.createBindGroup({ layout: pipelines.couple.getBindGroupLayout(0),
         entries: bindings.map((b, i) => ({ binding: i, resource: { buffer: b } })) });
+      groups.couple = coupleGroup;
     }
     const enc = device.createCommandEncoder({ label: "m30-chem-couple" });
     const pass = enc.beginComputePass();
-    pass.setPipeline(pipelines.couple); pass.setBindGroup(0, groups.couple);
+    pass.setPipeline(pipelines.couple); pass.setBindGroup(0, coupleGroup);
     pass.dispatchWorkgroups(Math.ceil(activeCells.length / 64));
     pass.end();
     device.queue.submit([enc.finish()]);
@@ -703,6 +807,7 @@ export function m30CreateChemistryBackend(device, fluid, options = {}) {
     const copy = new Float32Array(staging.getMappedRange(0, stateBuf.size).slice(0));
     staging.unmap(); staging.destroy();
     diagnostics.transfersBytes += stateBuf.size;
+    diagnostics.deviceToHostBytes += stateBuf.size;
     const slots = Math.min(activeCells.length || maxActive, Math.floor(stateBuf.size / (STRIDE*4)));
     const Y = new Float64Array(slots * M.nSp), T = new Float64Array(slots), heat = new Float64Array(slots);
     for (let s = 0; s < slots; s++) {
@@ -763,6 +868,7 @@ export function m30CreateChemistryBackend(device, fluid, options = {}) {
   }
   return {
     initialize, setActiveCells, setCellState, bindFluidBuffers, advance, readState,
+    getDeviceBufferAbiV1, advanceDeviceBufferV1,
     getCapabilities, getDiagnostics: () => ({ ...diagnostics, ...getCapabilities() }),
     checkpoint, restore, destroy,
   };

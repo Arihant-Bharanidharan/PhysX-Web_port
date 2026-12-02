@@ -50,8 +50,32 @@ Use these instead of assuming a backend supports an operation.
 | `0x800` | `BATCH` | All five; host SoA buffers |
 | `0x1000` | `ENERGY_EXCHANGE` | All except `NATIVE_GPU` |
 
-The proposed `0x2000` device-buffer ABI bit is **not defined or implemented**; this
-binding marshals host SoA buffers only. Do not use it.
+### M30 WebGPU device-buffer ABI V1
+
+The unified `PhysX.chemistry` facade exposes `deviceBuffersV1(handle)` and
+`advanceDeviceBuffersV1(handle, request)` for the real M30 `DETAILED_GPU`
+backend. V1 consumes caller-owned WebGPU `GPUBuffer`s for state, initial-energy
+scratch (`e0`) and heat output; it updates the state buffer in place, validates
+storage usage/size and device compatibility, and resolves only after chemistry
+and any bound fluid coupling complete. The handle also exposes an
+`engine-owned-borrowed` view of its persistent internal buffers. Borrowed buffers
+must not be destroyed by the caller; caller-owned request buffers remain the
+caller's responsibility.
+
+The state layout is float32 with stride 72: `Y[0..63]`, temperature at 64,
+density at 65, heat at 67. Species count is returned by the ABI descriptor; only
+the first 53 GRI-Mech lanes are active in the qualified mechanism. The gate
+compared the WebGPU output bit-for-bit with the existing solver under identical
+integration settings. For that tested single-cell step, the host-marshalled
+comparison read back 73,728 bytes, while the V1 compute call staged 0 state
+bytes and read back 0 bytes; it uploaded 196 bytes of control/coupling data. The
+caller-provided initial state upload (288 bytes) is explicitly excluded from
+those per-call counts. This is not a claim of zero transfer across the whole
+application or a zero-copy CUDA path.
+
+The native CUDA C device-pointer ABI remains unimplemented and unqualified. The
+proposed `0x2000` capability bit stays withheld on every native backend; the
+WebGPU-specific V1 methods do not imply CUDA support.
 
 ## `NATIVE_GPU` boundary
 

@@ -29,9 +29,11 @@ listed here as supported should be treated as unverified.
   explicit state capture only: phase state + volume + `syncState()` +
   `reinitialize()`. Do not assume a reactor network object itself can be
   persisted.
-- **The proposed `0x2000` device-buffer ABI bit is not defined or implemented.**
-  This binding marshals host SoA buffers only; do not promote the bit or assume
-  device-buffer ownership.
+- **Only the WebGPU V1 chemistry device-buffer path is implemented.** M30 can
+  run directly on caller-owned WebGPU storage buffers and exposes a borrowed
+  view of its own persistent buffers. The native CUDA C device-pointer ABI and
+  cross-backend ownership/synchronization contract remain unimplemented, so the
+  proposed `0x2000` capability bit stays withheld on native backends.
 - **`CANTERA_ORACLE` is Node-only by default**, and the Cantera bridge reports
   the kinetics Jacobian as `UNSUPPORTED`; verified Jacobians come from the
   advanced Cantera path, not that bridge.
@@ -180,7 +182,7 @@ always scope-qualified and never implies a full legacy regression:
 |---|---|---|
 | M31.A | PASS within qualified scope | The 12/12 APEX gate contract was re-executed (`PHYSX_M31_A_APEX_SDK_PASS`). No full legacy regression is implied. |
 | M31.B | PARTIAL | Medium/large constrained-network first-playable gains verified; frame-stall goal, locked pre-change comparison, licensed representative assets and MX450 qualification remain open. |
-| M31.C | PARTIAL | Packaged scalar Node WASM and 21 WASM SIMPLE body controls pass the clean-consumer gate. Native discovery reports artifacts but does not load or qualify CUDA. Atmospheric numerical controls and M23 WebGPU query timestamps/transfer telemetry now have focused real-backend verification; renderer/denoiser/reconstruction/CUDA telemetry, full SIMPLE compound coverage, adaptive execution qualification, SIMD/threaded WASM, surface kinetics, device-buffer ABI and Linux source-build qualification remain incomplete or unqualified. |
+| M31.C | PARTIAL | Packaged scalar Node WASM and 21 WASM SIMPLE body controls pass the clean-consumer gate. Native discovery reports artifacts but does not load or qualify CUDA. Atmospheric numerical controls, M23 WebGPU query telemetry, and M30 WebGPU device-buffer chemistry now have focused real-backend verification; renderer/denoiser/reconstruction/CUDA telemetry, native CUDA device-pointer ABI, full SIMPLE compound coverage, adaptive execution qualification, SIMD/threaded WASM, surface kinetics and Linux source-build qualification remain incomplete or unqualified. |
 | M32 | PARTIAL | Lossless delivery, browser-delivery comparison and Linux package paths are recorded; WebGPU equivalence/correctness claims are not promoted here. |
 | M33 | Deferred to V1.1 | No M33 capability is advertised in this inventory. |
 | Full legacy regression | NOT RUN | No unqualified PASS is inferred from a public symbol resolving. |
