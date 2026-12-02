@@ -20,6 +20,17 @@ From `physx-web/advanced`:
 | `renderInterop.getFormats()` | Returns `M27_FORMAT`, `M27_NORMALS_STRATEGY`, `M27_WGSL_SOURCES` |
 | `getFormats()` | General format-descriptor accessor |
 
+Through the unified RAW route, `PhysX.raw.renderInterop.createRenderer` accepts
+`gpuTelemetry: true`. On a frame where `renderScene(..., { gpuTelemetry: true })`
+is also set, `result.telemetry` and `renderer.getGpuTelemetry()` report render-pass
+GPU time from `timestamp-query` when supported, queue completion latency,
+renderer-owned GPU buffer count/bytes, and tracked upload/readback bytes. A
+sample waits for queue completion and reads back 16 timestamp bytes, so leave
+sampling off during ordinary frames. Unsupported timestamp queries return
+`gpuExecutionMs: null` with a reason. These measurements cover the M27 render
+pass only; they do not qualify Three.js rendering, denoising, reconstruction,
+or CUDA execution.
+
 The advanced scene also provides `getRenderInteropResources()`, which requires an
 attached renderer/device.
 

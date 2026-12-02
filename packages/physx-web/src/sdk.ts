@@ -743,16 +743,6 @@ const nativeRoutes = Object.freeze({
     supported: (host: NativeAuthoringHost): readonly string[] =>
       NATIVE_AUTHORING_METHODS.filter((name) => typeof host[name as keyof NativeAuthoringHost] === "function"),
   }),
-  renderInterop: Object.freeze({
-    initializeWebGPUDevice: (options: AnyRecord = {}) =>
-      callSubsystem(rawModules.renderInterop, "initializeWebGPUDevice", options),
-    createRenderInterop: (args: AnyRecord) =>
-      callSubsystem(rawModules.renderInterop, "createRenderInterop", args),
-    getDeviceOwnership: (device: unknown) =>
-      callSubsystem(rawModules.renderInterop, "getDeviceOwnership", device),
-    getDeviceBackend: (device: unknown) =>
-      callSubsystem(rawModules.renderInterop, "getDeviceBackend", device),
-  }),
   modules: rawModules,
 });
 
@@ -761,6 +751,20 @@ const rawRoutes = Object.freeze({
   /** Call a named method on a lazy upstream module. Arguments are passed
    *  through unchanged; the returned object is owned by the caller. */
   call: callSubsystem,
+  renderInterop: Object.freeze({
+    initializeWebGPUDevice: (options: AnyRecord = {}) =>
+      callSubsystem(rawModules.renderInterop, "initializeWebGPUDevice", options),
+    createPhysicsScene: (args: AnyRecord) =>
+      callSubsystem(rawModules.renderInterop, "createPhysicsScene", args),
+    createRenderer: (args: AnyRecord) =>
+      callSubsystem(rawModules.renderInterop, "createRenderer", args),
+    createRenderInterop: (args: AnyRecord) =>
+      callSubsystem(rawModules.renderInterop, "createRenderInterop", args),
+    getDeviceOwnership: (device: unknown) =>
+      callSubsystem(rawModules.renderInterop, "getDeviceOwnership", device),
+    getDeviceBackend: (device: unknown) =>
+      callSubsystem(rawModules.renderInterop, "getDeviceBackend", device),
+  }),
   /** Backend identity/ownership, never a raw pointer. */
   backendIdentity: async (device: unknown) => {
     const m27 = await rawModules.renderInterop();

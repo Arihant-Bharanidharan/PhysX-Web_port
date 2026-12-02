@@ -68,7 +68,9 @@ async function startServer() {
 }
 
 async function startChrome(chromePath, pageUrl) {
-  const profileDir = path.join(repoRoot, "build", "m27-chrome-profile");
+  const profileDir = process.env.PHYSX_M27_CHROME_PROFILE_DIR
+    ? path.resolve(repoRoot, process.env.PHYSX_M27_CHROME_PROFILE_DIR)
+    : path.join(repoRoot, "build", "m27-chrome-profile");
   fs.mkdirSync(profileDir, { recursive: true });
   const devtoolsPortFile = path.join(profileDir, "DevToolsActivePort");
   try { fs.rmSync(devtoolsPortFile, { force: true }); } catch { /* not present */ }

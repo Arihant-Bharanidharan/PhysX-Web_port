@@ -523,7 +523,7 @@ export const CHEMISTRY_WITHHELD_NATIVE_GPU: readonly string[] = Object.freeze([
 export const CAPABILITY_MILESTONES: CapabilityMilestones = Object.freeze({
   m31A: "PASS within qualified scope",
   m31B: "PARTIAL: constrained-network startup improved; streaming frame-stall target remains open",
-  m31C: "PARTIAL: scalar/SIMD/threaded WASM variants pass exact Node trajectory parity, with SIMD128 faster on the bounded fixture and pthread variants opt-in due measured overhead; scalar-WASM SIMPLE controls and M23 WebGPU query telemetry are verified; M30 WebGPU device-buffer chemistry passes exact host-parity and zero-state-staging checks; native CUDA execution/ABI, full GPU telemetry, surface kinetics and Linux qualification remain open; atmospheric numerical controls pass their real-WebGPU regeneration and convergence gate",
+  m31C: "PARTIAL: scalar/SIMD/threaded WASM variants pass exact Node trajectory parity, with SIMD128 faster on the bounded fixture and pthread variants opt-in due measured overhead; scalar-WASM SIMPLE controls, M23 query telemetry and opt-in M27 render timestamp telemetry are verified; M30 WebGPU device-buffer chemistry passes exact host-parity and zero-state-staging checks; native PhysX CUDA execution/ABI, denoising/reconstruction telemetry, surface kinetics and Linux qualification remain open; atmospheric numerical controls pass their real-WebGPU regeneration and convergence gate",
   m32: "PARTIAL",
   m33: "Deferred to V1.1",
   fullLegacyRegression: "NOT RUN",

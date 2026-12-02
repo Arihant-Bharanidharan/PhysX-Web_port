@@ -8,7 +8,7 @@ import {
 import { runM27ScenarioMatrix } from "./scenarios.js";
 
 // M27 — true same-device, zero-copy physics -> WebGPU render interop.
-// Headless mode runs the real 21-scenario GPU matrix and publishes the terminal
+// Headless mode runs the real 22-scenario GPU matrix and publishes the terminal
 // marker as the FIRST output line. Interactive mode steps a real GPU scene and
 // renders it through production buffer bindings with no forward readback/copy.
 

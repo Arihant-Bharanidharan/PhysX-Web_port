@@ -94,11 +94,11 @@ function makeCanvas() {
   return canvas;
 }
 
-async function makeFixture(device) {
+async function makeFixture(device, gpuTelemetry = false) {
   const canvas = makeCanvas();
   const physics = await createPhysicsScene({ device, ...RICH });
   const seeded = await seedPhysics(physics);
-  const renderer = createRenderer({ device, canvas });
+  const renderer = createRenderer({ device, canvas, gpuTelemetry });
   const interop = createRenderInterop({ device, physics, renderer });
   return { canvas, physics, renderer, interop, seeded };
 }
@@ -152,7 +152,7 @@ export async function runM27ScenarioMatrix(backend, { test, note }) {
 
   // 3 — The backend genuinely advertises the feature and exposes raw buffers.
   await test("production resource descriptors expose exact GPUBuffers and strides", async () => {
-    shared = await makeFixture(device);
+    shared = await makeFixture(device, true);
     const res = shared.physics.getRenderInteropResources();
     assert(res.device === device, "resources belong to a different device");
     assert(res.sceneGeneration === shared.physics.sceneGeneration, "resource generation mismatch");
@@ -194,11 +194,58 @@ export async function runM27ScenarioMatrix(backend, { test, note }) {
     assert(r.device === device, "renderer device differs from physics device");
     assert(r.context && r.format, "canvas context not configured");
     const writesBefore = r.counters.queueWriteBytes;
-    await r.renderScene(shared.interop, { validation: true, flush: true });
+    const frame = await r.renderScene(shared.interop, { validation: true, flush: true, gpuTelemetry: true });
     const writesAfter = r.counters.queueWriteBytes;
     assert(writesAfter === writesBefore, `per-frame uniform writes detected: ${writesBefore} -> ${writesAfter}`);
     assert(writesAfter <= 512, `renderer static uploads implausibly large: ${writesAfter} B`);
-    note(`static uniform bytes=${writesAfter} (unchanged across a render)`);
+    const telemetry = frame.telemetry;
+    assert(telemetry.operation === "m27.render", "render telemetry operation label missing");
+    assert(Number.isFinite(telemetry.gpuCompletionLatencyMs) && telemetry.gpuCompletionLatencyMs >= 0,
+      `GPU completion latency missing: ${JSON.stringify(telemetry)}`);
+    assert(telemetry.gpuOwnedBufferBytes > 0 && telemetry.gpuBufferCount > 0, "renderer GPU allocations were not measured");
+    assert(telemetry.gpuUploadBytes >= 16 && telemetry.gpuReadbackBytes >= 16, "renderer transfer counters missing");
+    if (device.features?.has?.("timestamp-query")) {
+      assert(telemetry.gpuTimingSupported && Number.isFinite(telemetry.gpuExecutionMs) && telemetry.gpuExecutionMs >= 0,
+        `timestamp-query supported but render GPU time is missing: ${JSON.stringify(telemetry)}`);
+    } else {
+      assert(!telemetry.gpuTimingSupported && telemetry.reason, "unsupported timestamp-query did not return a reason");
+    }
+    const latestTelemetry = r.getGpuTelemetry();
+    assert(latestTelemetry.operation === telemetry.operation &&
+      latestTelemetry.gpuExecutionMs === telemetry.gpuExecutionMs &&
+      latestTelemetry.gpuCompletionLatencyMs === telemetry.gpuCompletionLatencyMs &&
+      latestTelemetry.gpuOwnedBufferBytes === telemetry.gpuOwnedBufferBytes,
+    "render telemetry snapshot differs from frame result");
+    note(`staticUniformBytes=${writesAfter} gpuExecutionMs=${telemetry.gpuExecutionMs} completionMs=${telemetry.gpuCompletionLatencyMs} rendererBufferBytes=${telemetry.gpuOwnedBufferBytes}`);
+  });
+
+  await test("unified PhysX RAW renderInterop route reports GPU-completed render telemetry", async () => {
+    const { PhysX } = await import("../../packages/physx-web/dist/index.js");
+    const api = PhysX.raw.renderInterop;
+    const sdkDevice = await api.initializeWebGPUDevice({ powerPreference: "high-performance" });
+    const sdkPhysics = await api.createPhysicsScene({ device: sdkDevice, ...BASE });
+    const sdkRenderer = await api.createRenderer({ device: sdkDevice, canvas: makeCanvas(), gpuTelemetry: true });
+    const sdkInterop = await api.createRenderInterop({ device: sdkDevice, physics: sdkPhysics, renderer: sdkRenderer });
+    try {
+      await sdkPhysics.createBody({ mass: 1, position: [0, 1, 0], shape: { type: "sphere", radius: 0.5 } });
+      await sdkPhysics.step(DT);
+      const result = await sdkRenderer.renderScene(sdkInterop, { validation: true, flush: true, gpuTelemetry: true });
+      const telemetry = result.telemetry;
+      assert(telemetry.gpuCompletionLatencyMs >= 0, `completion latency missing: ${JSON.stringify(telemetry)}`);
+      assert(telemetry.gpuOwnedBufferBytes > 0 && telemetry.gpuBufferCount > 0, "public facade did not report its owned GPU buffers");
+      assert(telemetry.gpuReadbackBytes >= 16, "public facade did not report timestamp readback bytes");
+      if (sdkDevice.features?.has?.("timestamp-query")) {
+        assert(telemetry.gpuTimingSupported && telemetry.gpuExecutionMs >= 0,
+          `public facade timestamp result missing: ${JSON.stringify(telemetry)}`);
+      } else {
+        assert(!telemetry.gpuTimingSupported && telemetry.reason, "public facade omitted an unsupported-query reason");
+      }
+      note(`PhysX.raw.renderInterop gpuExecutionMs=${telemetry.gpuExecutionMs} completionMs=${telemetry.gpuCompletionLatencyMs} bufferBytes=${telemetry.gpuOwnedBufferBytes}`);
+    } finally {
+      try { sdkInterop.destroy(); } catch { /* best effort */ }
+      try { sdkRenderer.destroy(); } catch { /* best effort */ }
+      try { await sdkPhysics.destroy(); } catch { /* best effort */ }
+    }
   });
 
   // 6 — Direct path device-identity proof.

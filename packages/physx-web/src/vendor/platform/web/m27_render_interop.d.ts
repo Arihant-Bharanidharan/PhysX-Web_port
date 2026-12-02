@@ -21,7 +21,30 @@ export interface RenderInteropOptions {
   renderer?: object;
   path?: "direct" | "copy";
   materials?: unknown;
+  /** Opt in to timestamp-query render timing and queue completion telemetry. */
+  gpuTelemetry?: boolean;
   [key: string]: unknown;
+}
+export interface RenderTelemetrySnapshot {
+  backend: "webgpu";
+  operation: "m27.render";
+  gpuTimingSupported: boolean;
+  gpuExecutionMs: number | null;
+  gpuCompletionLatencyMs: number | null;
+  gpuOwnedBufferBytes: number;
+  gpuBufferCount: number;
+  gpuUploadBytes: number;
+  gpuReadbackBytes: number;
+  reason: string | null;
+}
+export interface WebGPURenderInteropRenderer {
+  readonly device: object;
+  readonly ownedBufferBytes: number;
+  getGpuTelemetry(): RenderTelemetrySnapshot;
+  renderScene(interop: object, options?: {
+    validation?: boolean; flush?: boolean; capturePixels?: boolean; gpuTelemetry?: boolean;
+  }): Promise<{ telemetry: RenderTelemetrySnapshot; [key: string]: unknown }>;
+  destroy(): { destroyed: boolean };
 }
 export declare function initializeWebGPUDevice(
   options?: DeviceInitOptions,
@@ -32,7 +55,7 @@ export declare function createPhysicsScene(
   options?: RenderInteropOptions,
 ): Promise<object>;
 export declare function attachSceneToDevice(scene: object, device: object): object;
-export declare function createRenderer(options?: RenderInteropOptions): object;
+export declare function createRenderer(options?: RenderInteropOptions): WebGPURenderInteropRenderer;
 export declare function createRenderInterop(
   options?: RenderInteropOptions,
 ): object;

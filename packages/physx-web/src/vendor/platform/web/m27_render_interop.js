@@ -399,7 +399,7 @@ function makeRenderPipeline(device, label, vsCode, fsCode, format) {
 }
 
 /** Create a renderer on the exact same GPUDevice as the physics scene. */
-export function createRenderer({ device, canvas } = {}) {
+export function createRenderer({ device, canvas, gpuTelemetry = false } = {}) {
   const entry = requireRegistered(device, "createRenderer");
   if (!canvas || typeof canvas.getContext !== "function") throw new TypeError("createRenderer: canvas is required");
   if (!globalThis.navigator?.gpu?.getPreferredCanvasFormat) {
@@ -420,6 +420,7 @@ export function createRenderer({ device, canvas } = {}) {
     bindGroupRecreations: 0,
     validationErrors: 0,
     renderCalls: 0,
+    telemetryReadbackBytes: 0,
   };
 
   // Every JS->GPU uniform upload and every GPU->CPU map in this module routes
@@ -442,6 +443,39 @@ export function createRenderer({ device, canvas } = {}) {
     return buffer.mapAsync(mode);
   }
   const ownedBuffers = [];
+  const gpuTelemetryEnabled = gpuTelemetry === true;
+  let timestampQuerySet = null;
+  let timestampResolveBuffer = null;
+  let timestampReadBuffer = null;
+  let telemetryUnavailableReason = gpuTelemetryEnabled
+    ? "timestamp-query is not available from this GPUDevice"
+    : "GPU telemetry was not enabled when the renderer was created";
+  let lastGpuTelemetry = {
+    backend: "webgpu", operation: "m27.render", gpuTimingSupported: false,
+    gpuExecutionMs: null, gpuCompletionLatencyMs: null,
+    gpuOwnedBufferBytes: 0, gpuBufferCount: 0, gpuUploadBytes: 0,
+    gpuReadbackBytes: 0, reason: telemetryUnavailableReason,
+  };
+  if (gpuTelemetryEnabled && device.features?.has?.("timestamp-query")) {
+    try {
+      timestampQuerySet = device.createQuerySet({ label: "m27-render-timestamps", type: "timestamp", count: 2 });
+      timestampResolveBuffer = device.createBuffer({ label: "m27-render-timestamp-resolve", size: 16,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+      ownedBuffers.push(timestampResolveBuffer);
+      timestampReadBuffer = device.createBuffer({ label: "m27-render-timestamp-readback", size: 16,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      ownedBuffers.push(timestampReadBuffer);
+      telemetryUnavailableReason = null;
+    } catch (error) {
+      try { timestampQuerySet?.destroy(); } catch { /* best effort */ }
+      try { timestampResolveBuffer?.destroy(); } catch { /* best effort */ }
+      try { timestampReadBuffer?.destroy(); } catch { /* best effort */ }
+      timestampQuerySet = null;
+      timestampResolveBuffer = null;
+      timestampReadBuffer = null;
+      telemetryUnavailableReason = `timestamp-query resource creation failed: ${error?.message ?? String(error)}`;
+    }
+  }
   const pipelines = {
     rigid: makeRenderPipeline(device, "m27-rigid", WGSL_COMMON + WGSL_RIGID_VS, WGSL_COMMON + WGSL_SHADE, format),
     particles: makeRenderPipeline(device, "m27-particles", WGSL_COMMON + WGSL_PARTICLES_VS, WGSL_COMMON + WGSL_SHADE, format),
@@ -493,12 +527,13 @@ export function createRenderer({ device, canvas } = {}) {
 
   async function renderSceneImpl(interop, options = {}) {
     assertInterop(interop);
-    const { validation = true, flush = true, capturePixels = false } = options;
+    const { validation = true, flush = true, capturePixels = false, gpuTelemetry: sampleGpuTelemetry = false } = options;
+    const measureGpuTelemetry = gpuTelemetryEnabled && sampleGpuTelemetry === true;
     renderPhase = capturePixels ? "validation" : "forward";
     if (validation) device.pushErrorScope("validation");
     const encoder = device.createCommandEncoder({ label: "m27-render" });
     const texture = context.getCurrentTexture();
-    const pass = encoder.beginRenderPass({
+    const passDescriptor = {
       label: "m27-main-pass",
       colorAttachments: [{
         view: texture.createView(),
@@ -506,7 +541,15 @@ export function createRenderer({ device, canvas } = {}) {
         loadOp: "clear",
         storeOp: "store",
       }],
-    });
+    };
+    if (measureGpuTelemetry && timestampQuerySet) {
+      passDescriptor.timestampWrites = {
+        querySet: timestampQuerySet,
+        beginningOfPassWriteIndex: 0,
+        endOfPassWriteIndex: 1,
+      };
+    }
+    const pass = encoder.beginRenderPass(passDescriptor);
     for (const draw of interop.draws) {
       pass.setPipeline(draw.pipeline);
       pass.setBindGroup(0, draw.bindGroup);
@@ -528,9 +571,48 @@ export function createRenderer({ device, canvas } = {}) {
         { buffer: readback, bytesPerRow, rowsPerImage: Math.max(1, canvas.height) },
         { width: Math.max(1, canvas.width), height: Math.max(1, canvas.height) },
       );
+      counters.telemetryReadbackBytes += bytesPerRow * Math.max(1, canvas.height);
     }
+    if (measureGpuTelemetry && timestampQuerySet) {
+      encoder.resolveQuerySet(timestampQuerySet, 0, 2, timestampResolveBuffer, 0);
+      encoder.copyBufferToBuffer(timestampResolveBuffer, 0, timestampReadBuffer, 0, 16);
+      counters.telemetryReadbackBytes += 16;
+    }
+    const completionStart = performance.now();
     device.queue.submit([encoder.finish()]);
-    if (flush) await device.queue.onSubmittedWorkDone();
+    let completionLatencyMs = null;
+    if (flush || measureGpuTelemetry) {
+      await device.queue.onSubmittedWorkDone();
+      completionLatencyMs = performance.now() - completionStart;
+    }
+
+    let gpuExecutionMs = null;
+    let telemetryReason = telemetryUnavailableReason;
+    if (measureGpuTelemetry && timestampQuerySet) {
+      try {
+        await timestampReadBuffer.mapAsync(GPUMapMode.READ);
+        const timestamps = new BigUint64Array(timestampReadBuffer.getMappedRange());
+        if (timestamps.length >= 2 && timestamps[1] >= timestamps[0]) {
+          gpuExecutionMs = Number(timestamps[1] - timestamps[0]) / 1e6;
+          telemetryReason = null;
+        } else {
+          telemetryReason = "GPU returned an invalid render timestamp range";
+        }
+        timestampReadBuffer.unmap();
+      } catch (error) {
+        telemetryReason = `GPU render timestamp readback failed: ${error?.message ?? String(error)}`;
+      }
+    }
+    if (measureGpuTelemetry) {
+      lastGpuTelemetry = {
+        backend: "webgpu", operation: "m27.render", gpuTimingSupported: gpuExecutionMs !== null,
+        gpuExecutionMs, gpuCompletionLatencyMs: completionLatencyMs,
+        gpuOwnedBufferBytes: ownedBuffers.reduce((sum, buffer) => sum + (buffer?.size ?? 0), 0),
+        gpuBufferCount: ownedBuffers.length, gpuUploadBytes: counters.queueWriteBytes,
+        gpuReadbackBytes: counters.telemetryReadbackBytes,
+        reason: telemetryReason,
+      };
+    }
 
     if (validation) {
       const error = await device.popErrorScope();
@@ -576,6 +658,7 @@ export function createRenderer({ device, canvas } = {}) {
       path: interop.path,
       draws: interop.draws.length,
       pixels,
+      telemetry: { ...lastGpuTelemetry },
     };
   }
 
@@ -591,12 +674,14 @@ export function createRenderer({ device, canvas } = {}) {
     writeUniform, // instrumented JS->GPU upload (classifies per-frame sim copies)
     renderScene,
     get ownedBufferBytes() { return ownedBuffers.reduce((n, b) => n + (b?.size ?? 0), 0); },
+    getGpuTelemetry() { return { ...lastGpuTelemetry }; },
     get destroyed() { return destroyed; },
     destroy() {
       if (destroyed) return { destroyed: true };
       destroyed = true;
       for (const b of ownedBuffers) { try { b.destroy(); } catch { /* best effort */ } }
       ownedBuffers.length = 0;
+      try { timestampQuerySet?.destroy(); } catch { /* best effort */ }
       entry.renderers.delete(renderer);
       return { destroyed: true };
     },
