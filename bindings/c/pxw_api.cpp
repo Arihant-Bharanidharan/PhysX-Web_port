@@ -1,6 +1,10 @@
 #include "pxw_api.h"
 
 #include "PxPhysicsAPI.h"
+#if defined(PXW_NATIVE_CUDA)
+#include "cudamanager/PxCudaContextManager.h"
+#include "gpu/PxGpu.h"
+#endif
 #include "extensions/PxDefaultCpuDispatcher.h"
 #include "extensions/PxDefaultSimulationFilterShader.h"
 #include "extensions/PxRigidBodyExt.h"
@@ -100,6 +104,9 @@ struct World {
     PxDefaultErrorCallback error_callback;
     PxFoundation* foundation = nullptr;
     PxPhysics* physics = nullptr;
+#if defined(PXW_NATIVE_CUDA)
+    PxCudaContextManager* cuda_context = nullptr;
+#endif
     std::unique_ptr<PxCookingParams> cooking_params;
     PxDefaultCpuDispatcher* dispatcher = nullptr;
     PxScene* scene = nullptr;
@@ -130,6 +137,9 @@ struct World {
         if (material) material->release();
         if (dispatcher) dispatcher->release();
         if (physics) physics->release();
+#if defined(PXW_NATIVE_CUDA)
+        if (cuda_context) cuda_context->release();
+#endif
         if (foundation) foundation->release();
     }
 };
@@ -357,9 +367,10 @@ extern "C" uint32_t pxwGetWasmWorkerCapacity(void) {
 #endif
 }
 
-extern "C" pxw_world_t pxwCreateWorldWithWorkers(float gravity_x, float gravity_y, float gravity_z, uint32_t worker_count) {
+extern "C" pxw_world_t pxwCreateWorldWithBackendAndWorkers(float gravity_x, float gravity_y, float gravity_z,
+                                                              uint32_t worker_count, uint32_t backend) {
     set_error(PXW_OK);
-    if (!finite(gravity_x) || !finite(gravity_y) || !finite(gravity_z) || worker_count > 16) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    if (!finite(gravity_x) || !finite(gravity_y) || !finite(gravity_z) || worker_count > 16 || backend > PXW_WORLD_BACKEND_CUDA) { set_error(PXW_INVALID_ARGUMENT); return 0; }
 #if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
     if (worker_count != 0) { set_error(PXW_UNSUPPORTED_FEATURE); return 0; }
 #elif defined(__EMSCRIPTEN_PTHREADS__) && defined(PXW_WASM_WORKER_LIMIT)
@@ -368,6 +379,18 @@ extern "C" pxw_world_t pxwCreateWorldWithWorkers(float gravity_x, float gravity_
     std::unique_ptr<World> world(new World());
     world->foundation = PxCreateFoundation(PX_PHYSICS_VERSION, world->allocator, world->error_callback);
     if (!world->foundation) { set_error(PXW_INITIALIZATION_FAILED); return 0; }
+#if defined(PXW_NATIVE_CUDA)
+    if (backend == PXW_WORLD_BACKEND_CUDA) {
+        PxCudaContextManagerDesc cuda_desc;
+        world->cuda_context = PxCreateCudaContextManager(*world->foundation, cuda_desc, nullptr);
+        if (!world->cuda_context || !world->cuda_context->contextIsValid()) {
+            set_error(PXW_INITIALIZATION_FAILED);
+            return 0;
+        }
+    }
+#else
+    if (backend == PXW_WORLD_BACKEND_CUDA) { set_error(PXW_UNSUPPORTED_FEATURE); return 0; }
+#endif
     PxTolerancesScale scale;
     world->physics = PxCreatePhysics(PX_PHYSICS_VERSION, *world->foundation, scale, false, nullptr);
     if (!world->physics) { set_error(PXW_INITIALIZATION_FAILED); return 0; }
@@ -381,6 +404,12 @@ extern "C" pxw_world_t pxwCreateWorldWithWorkers(float gravity_x, float gravity_
     world->gravity = scene_desc.gravity;
     scene_desc.cpuDispatcher = world->dispatcher;
     scene_desc.filterShader = ccd_filter_shader;
+#if defined(PXW_NATIVE_CUDA)
+    if (world->cuda_context) {
+        scene_desc.cudaContextManager = world->cuda_context;
+        scene_desc.flags |= PxSceneFlag::eENABLE_GPU_DYNAMICS | PxSceneFlag::eENABLE_PCM;
+    }
+#endif
     world->scene = world->physics->createScene(scene_desc);
     // M0 is a fall-and-settle baseline, so use a non-bouncy PhysX material.
     world->material = world->physics->createMaterial(0.5f, 0.5f, 0.0f);
@@ -388,6 +417,14 @@ extern "C" pxw_world_t pxwCreateWorldWithWorkers(float gravity_x, float gravity_
     world->controller_manager = PxCreateControllerManager(*world->scene, false);
     if (!world->controller_manager) { set_error(PXW_INITIALIZATION_FAILED); return 0; }
     return store_world(std::move(world));
+}
+
+extern "C" pxw_world_t pxwCreateWorldWithWorkers(float gravity_x, float gravity_y, float gravity_z, uint32_t worker_count) {
+    return pxwCreateWorldWithBackendAndWorkers(gravity_x, gravity_y, gravity_z, worker_count, PXW_WORLD_BACKEND_CPU);
+}
+
+extern "C" pxw_world_t pxwCreateWorldWithBackend(float gravity_x, float gravity_y, float gravity_z, uint32_t backend) {
+    return pxwCreateWorldWithBackendAndWorkers(gravity_x, gravity_y, gravity_z, 0, backend);
 }
 
 extern "C" pxw_world_t pxwCreateWorld(float gravity_x, float gravity_y, float gravity_z) {

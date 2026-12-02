@@ -17,6 +17,9 @@ set(PXW_BLAST_LIB_DIR "" CACHE PATH "Directory containing the native Blast SDK l
 # canonical native reference environment; the broken Windows MinGW toolchain is
 # intentionally excluded by the target guard below.
 option(PXW_ENABLE_NATIVE_CHEMISTRY "Build the optional native TChem/Tines chemistry C ABI" OFF)
+option(PXW_BUILD_NODE_ADDON "Build a Node-API addon over the PhysX-Web C ABI" OFF)
+option(PXW_BUILD_NATIVE_CUDA "Build the optional native PhysX CUDA runtime" OFF)
+set(PXW_NODE_API_INCLUDE_DIR "" CACHE PATH "Directory containing Node-API node_api.h")
 set(PXW_TCHEM_INCLUDE_DIR "" CACHE PATH "TChem include directory (contains tchem/)")
 set(PXW_TINES_INCLUDE_DIR "" CACHE PATH "Tines include directory (contains tines/)")
 set(PXW_KOKKOS_INCLUDE_DIR "" CACHE PATH "Kokkos include directory")
@@ -31,7 +34,19 @@ set(PXW_OPENBLAS_LIBRARY "" CACHE FILEPATH "Full path to libopenblas.a")
 set(PXW_YAML_CPP_LIBRARY "" CACHE FILEPATH "Full path to libyaml-cpp.a")
 
 # M0 is deliberately CPU-only and single-threaded at the browser boundary.
-set(PX_GENERATE_GPU_PROJECTS OFF CACHE BOOL "" FORCE)
+if(PXW_BUILD_NODE_ADDON AND NOT EMSCRIPTEN)
+  if(NOT PXW_NODE_API_INCLUDE_DIR OR NOT EXISTS "${PXW_NODE_API_INCLUDE_DIR}/node_api.h")
+    message(FATAL_ERROR "PXW_BUILD_NODE_ADDON requires PXW_NODE_API_INCLUDE_DIR containing node_api.h")
+  endif()
+  # The module links the upstream static PhysX libraries into a shared Node
+  # addon, so those libraries must be compiled as position-independent code.
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
+if(NOT PXW_BUILD_NATIVE_CUDA)
+  set(PX_GENERATE_GPU_PROJECTS OFF CACHE BOOL "" FORCE)
+else()
+  set(PX_GENERATE_GPU_PROJECTS ON CACHE BOOL "" FORCE)
+endif()
 set(PX_GENERATE_STATIC_LIBRARIES ON CACHE BOOL "" FORCE)
 set(PX_BUILDSNIPPETS OFF CACHE BOOL "" FORCE)
 set(PX_BUILDPVDRUNTIME OFF CACHE BOOL "" FORCE)
@@ -131,6 +146,52 @@ target_include_directories(physx_web_c PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/bindin
 target_link_libraries(physx_web_c PUBLIC PhysXVehicle PhysXCooking PhysXCharacterKinematic PhysXExtensions PhysX PhysXCommon)
 target_compile_definitions(physx_web_c PUBLIC PX_PHYSX_STATIC_LIB)
 target_compile_features(physx_web_c PUBLIC cxx_std_14)
+
+if(PXW_BUILD_NATIVE_CUDA AND NOT EMSCRIPTEN)
+  if(NOT TARGET PhysXGpu)
+    message(FATAL_ERROR "PXW_BUILD_NATIVE_CUDA requires the upstream PhysXGpu target")
+  endif()
+  add_library(physx_web_cuda_c STATIC bindings/c/pxw_api.cpp)
+  target_include_directories(physx_web_cuda_c PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/bindings/c)
+  target_link_libraries(physx_web_cuda_c PUBLIC
+    PhysXVehicle PhysXCooking PhysXCharacterKinematic PhysXExtensions PhysX PhysXCommon PhysXGpu)
+  target_compile_definitions(physx_web_cuda_c PUBLIC PX_PHYSX_STATIC_LIB PXW_NATIVE_CUDA)
+  target_compile_features(physx_web_cuda_c PUBLIC cxx_std_14)
+endif()
+
+if(PXW_BUILD_NODE_ADDON AND NOT EMSCRIPTEN)
+  add_library(physx_web_node_cpu MODULE bindings/node/pxw_node_api.cpp)
+  target_include_directories(physx_web_node_cpu PRIVATE
+    ${PXW_NODE_API_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/bindings/c)
+  target_link_libraries(physx_web_node_cpu PRIVATE physx_web_c)
+  target_compile_definitions(physx_web_node_cpu PRIVATE NODE_GYP_MODULE_NAME=physx_native_cpu)
+  target_compile_features(physx_web_node_cpu PRIVATE cxx_std_17)
+  set_target_properties(physx_web_node_cpu PROPERTIES
+    PREFIX "" SUFFIX ".node" OUTPUT_NAME "physx_native_cpu"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/native")
+  if(PXW_BUILD_NATIVE_CUDA)
+    if(NOT TARGET PhysXGpu)
+      message(FATAL_ERROR "PXW_BUILD_NATIVE_CUDA requires the upstream PhysXGpu target")
+    endif()
+    add_library(physx_web_node_cuda MODULE bindings/node/pxw_node_api.cpp)
+    target_include_directories(physx_web_node_cuda PRIVATE
+      ${PXW_NODE_API_INCLUDE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/bindings/c)
+    target_link_libraries(physx_web_node_cuda PRIVATE physx_web_cuda_c)
+    target_compile_definitions(physx_web_node_cuda PRIVATE
+      NODE_GYP_MODULE_NAME=physx_native_cuda PXW_NODE_BACKEND_CUDA=1)
+    target_compile_features(physx_web_node_cuda PRIVATE cxx_std_17)
+    set_target_properties(physx_web_node_cuda PROPERTIES
+      PREFIX "" SUFFIX ".node" OUTPUT_NAME "physx_native_cuda"
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/native"
+      BUILD_RPATH "$ORIGIN")
+    add_custom_command(TARGET physx_web_node_cuda POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:PhysXGpu>" "$<TARGET_FILE_DIR:physx_web_node_cuda>"
+      COMMENT "Co-locating the upstream PhysX CUDA runtime with the Node addon")
+  endif()
+endif()
 
 if(EMSCRIPTEN)
   add_executable(physx_web_wasm bindings/c/pxw_api.cpp)

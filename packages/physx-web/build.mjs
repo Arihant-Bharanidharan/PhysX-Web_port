@@ -12,7 +12,7 @@
  * or an absolute path.
  */
 
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -51,6 +51,31 @@ execFileSync(process.execPath, [tsc, "-p", join(root, "tsconfig.json"), "--outDi
 const vendorSource = join(root, "src", "vendor");
 if (!existsSync(vendorSource)) fail("src/vendor is missing");
 cpSync(vendorSource, join(dist, "vendor"), { recursive: true });
+
+// Native Node-API artifacts are built separately from the committed C/C++
+// sources. Include only binaries matching the current build's explicit output
+// directory; source packages without them remain usable through WASM/WebGPU.
+const nativeArtifactSource = resolve(root, process.env.PHYSX_NATIVE_ARTIFACT_DIR ?? "../../build/native-node/native");
+if (existsSync(nativeArtifactSource)) {
+  const names = ["physx_native_cpu.node", "physx_native_cuda.node"];
+  for (const name of names) {
+    const from = join(nativeArtifactSource, name);
+    if (existsSync(from)) {
+      const target = join(dist, "native");
+      mkdirSync(target, { recursive: true });
+      cpSync(from, join(target, name));
+    }
+  }
+  const target = join(dist, "native");
+  if (existsSync(nativeArtifactSource) && existsSync(target)) {
+    for (const name of readdirSync(nativeArtifactSource)) {
+      if (/^libPhysXGpu.*\.(so(\..*)?|dylib|dll)$/i.test(name)) {
+        const from = join(nativeArtifactSource, name);
+        if (statSync(from).isFile()) cpSync(from, join(target, name));
+      }
+    }
+  }
+}
 
 // Ship the compression decoders that three.js itself distributes so loaders
 // never fall back to a mandatory CDN. `assets.ts` derives their served URLs
@@ -116,6 +141,7 @@ const required = [
   // Node automatic WASM initialization: a Node-ONLY helper loaded dynamically
   // by wasm-runtime.js. Kept out of browser frontends and package browser maps.
   "dist/node-wasm.js", "dist/node-wasm.d.ts",
+  "dist/node-native-host.js", "dist/node-native-host.d.ts",
   // OPERATION APEX (M31.A): declarative typed scene configuration entry.
   "dist/scene-config.js", "dist/scene-config.d.ts",
   // OPERATION RESONANCE: real Web Audio buses, headless acoustic propagation,

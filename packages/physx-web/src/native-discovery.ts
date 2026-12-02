@@ -1,9 +1,8 @@
 /** Native CUDA discovery (OPERATION ABSOLUTE).
  *
- * This qualifies DISCOVERY LOGIC, not the presence of a CUDA device on the
- * host. The only authoritative signal for device-backed availability is a real
- * caller-injected `NativePhysicsHost`: its `getCapabilities()` result is
- * reported verbatim. On Node, real on-disk artifacts are stat'ed and
+ * This qualifies real host initialization rather than file presence alone.
+ * An explicit host takes precedence; on Node, a packaged Node-API host is also
+ * attempted. On Node, real on-disk artifacts are stat'ed and
  * nvidia-smi reports driver-visible inventory. That inventory is not proof of
  * CUDA execution. Host identity, memory and timing fields are `null` unless an
  * injected host actually reported them. No driver binding or automatic
@@ -23,12 +22,14 @@ export interface NativeDiscoveryOptions {
 }
 
 export interface NativeDiscoveryReport {
-  readonly kind: "native-cuda";
+  readonly kind: "native-cpu" | "native-cuda" | null;
   readonly available: boolean;
   readonly runtime: "node" | "browser" | "unknown";
   readonly reasons: readonly string[];
-  /** True only when a real injected host reported capabilities. */
+  /** True only when the caller supplied the host. */
   readonly hostInjected: boolean;
+  /** True when a packaged Node-API host was loaded. */
+  readonly hostLoaded: boolean;
   /** True when real on-disk artifacts were found (Node only). */
   readonly integrationPresent: boolean;
   readonly artifacts: readonly NativeArtifact[];
@@ -68,8 +69,8 @@ function reportedNumber(value: unknown): number | null {
 export async function discoverNativePhysics(
   options: NativeDiscoveryOptions = {},
 ): Promise<NativeDiscoveryReport> {
-  const host = options.nativeHost;
-  const hostInjected = Boolean(host && host.kind === "native-cuda");
+  let host = options.nativeHost;
+  const hostInjected = Boolean(host);
   const runtime = runtimeKind();
 
   let artifacts: NativeArtifact[] = [];
@@ -85,6 +86,10 @@ export async function discoverNativePhysics(
       artifacts = [...result.artifacts];
       reasons = [...result.reasons];
       nvidiaSmi = result.nvidiaSmi;
+      if (!host) {
+        const packaged = await import("./node-native-host.js");
+        host = (await packaged.loadPackagedNativeHost()) ?? undefined;
+      }
     } catch (error) {
       reasons.push(`native artifact probe failed: ${describe(error)}`);
     }
@@ -95,7 +100,7 @@ export async function discoverNativePhysics(
   let capabilities: BackendCapabilitiesLike | null = null;
   let available = false;
 
-  if (hostInjected && host) {
+  if (host) {
     try {
       const reported = await host.getCapabilities();
       if (reported && typeof reported === "object") {
@@ -103,8 +108,8 @@ export async function discoverNativePhysics(
         available = reported.available === true;
         reasons.push(
           available
-            ? "injected nativeHost reported an available native-cuda backend; device-backed availability is host-authoritative"
-            : "injected nativeHost did not report an available native-cuda backend",
+            ? `${hostInjected ? "caller-provided" : "packaged Node-API"} host reported ${host.kind} available`
+            : `${hostInjected ? "caller-provided" : "packaged Node-API"} host reported unavailable`,
         );
       } else {
         reasons.push("injected nativeHost.getCapabilities() returned no capabilities object");
@@ -113,7 +118,7 @@ export async function discoverNativePhysics(
       reasons.push(`injected nativeHost.getCapabilities() failed: ${describe(error)}`);
     }
   } else {
-    reasons.push("no injected nativeHost with kind 'native-cuda'; device availability is unverified");
+    reasons.push("no usable packaged or caller-provided native host was found");
   }
 
   const device = capabilities ? reportedString(capabilities.device) : null;
@@ -121,11 +126,12 @@ export async function discoverNativePhysics(
   const frameTimeMs = capabilities ? reportedNumber(capabilities.frameTimeMs) : null;
 
   return {
-    kind: "native-cuda",
+    kind: host?.kind ?? null,
     available,
     runtime,
     reasons,
     hostInjected,
+    hostLoaded: Boolean(host),
     integrationPresent: artifacts.length > 0,
     artifacts,
     nvidiaSmi,
@@ -139,8 +145,8 @@ export async function discoverNativePhysics(
 /** Stable human-readable diagnostics built ONLY from a real report. */
 export function describeNativeDiscovery(report: NativeDiscoveryReport): readonly string[] {
   return [
-    `native-cuda: ${report.available ? "available" : "unavailable"} (runtime=${report.runtime})`,
-    `hostInjected=${report.hostInjected} integrationPresent=${report.integrationPresent} artifacts=${report.artifacts.length}`,
+    `${report.kind ?? "native"}: ${report.available ? "available" : "unavailable"} (runtime=${report.runtime})`,
+    `hostInjected=${report.hostInjected} hostLoaded=${report.hostLoaded} integrationPresent=${report.integrationPresent} artifacts=${report.artifacts.length}`,
     `device=${report.device ?? "unknown"} memoryBytes=${report.memoryBytes ?? "unknown"} frameTimeMs=${report.frameTimeMs ?? "unknown"}`,
     ...report.reasons.map((reason) => `- ${reason}`),
   ];

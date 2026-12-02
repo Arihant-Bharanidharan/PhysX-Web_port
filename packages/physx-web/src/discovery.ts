@@ -1,7 +1,7 @@
 /** Unified backend discovery. The same function is exported from the SIMPLE
  *  entry and the capabilities entry. It probes the real WebGPU backend, reports
- *  WASM runtime presence, and reports native CUDA as unavailable unless a host
- *  is injected at session creation. No capability is inferred from docs. */
+ *  WASM runtime presence, and loads the packaged Node-API PhysX host only in
+ *  Node. No capability is inferred from docs. */
 
 import { BackendUnavailableError } from "./errors.js";
 import { loadModule, VENDOR } from "./loader.js";
@@ -60,14 +60,30 @@ export async function discoverBackends(): Promise<BackendReport[]> {
     capabilities: { backend: "cpu-wasm", available: wasmAvailable },
   });
 
-  // 3. Native CUDA — only reachable through an injected native host.
-  reports.push({
-    kind: "native-cuda",
-    selection: "native",
-    available: false,
-    reason: "Native CUDA backend requires an injected nativeHost with kind 'native-cuda'.",
-    capabilities: { backend: "native-cuda", available: false },
-  });
+  // 3. Native PhysX. CUDA is reported only by an addon that initialized a
+  // genuine context; otherwise the installed CPU addon is selected.
+  let native: BackendReport = {
+    kind: "native-cpu", selection: "native", available: false,
+    reason: "No packaged Node-API PhysX host is available in this runtime.",
+    capabilities: { backend: "native-cpu", available: false },
+  };
+  if (onNode) {
+    try {
+      const { loadPackagedNativeHost } = await import("./node-native-host.js");
+      const host = await loadPackagedNativeHost();
+      if (host) {
+        const capabilities = await host.getCapabilities();
+        native = {
+          kind: host.kind, selection: "native", available: capabilities.available === true,
+          reason: capabilities.available === true ? undefined : "Packaged native host reported unavailable.",
+          capabilities,
+        };
+      }
+    } catch (error) {
+      native.reason = `Packaged Node-API host probe failed: ${describe(error)}`;
+    }
+  }
+  reports.push(native);
 
   return reports;
 }

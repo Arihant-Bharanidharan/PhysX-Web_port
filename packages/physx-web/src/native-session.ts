@@ -1,6 +1,5 @@
-/** Native CUDA session. The backend is reachable ONLY through an injected
- *  `NativePhysicsHost`; there is no process launch, no driver binding and no
- *  automatic download in this ESM package.
+/** Native PhysX session. A caller-injected `NativePhysicsHost` takes
+ *  precedence; supported Node installs may load a packaged Node-API host.
  *
  *  M31.A (OPERATION APEX): the host protocol is extended *locally* with
  *  OPTIONAL authoring/serialization methods so the already-public
@@ -61,10 +60,10 @@ export async function createNativeSession(
   options: PhysicsOptions,
 ): Promise<PhysicsSession> {
   const host: NativeAuthoringHost | undefined = options.nativeHost;
-  if (!host || host.kind !== "native-cuda") {
+  if (!host || (host.kind !== "native-cuda" && host.kind !== "native-cpu")) {
     throw new BackendUnavailableError(
       "native",
-      "a nativeHost with kind 'native-cuda' must be injected by the caller",
+      "no packaged or caller-provided native PhysX host is available",
     );
   }
   let capabilities = detail.capabilities;
@@ -84,16 +83,16 @@ export async function createNativeSession(
   if (!Number.isFinite(world)) {
     throw new BackendUnavailableError("native", "nativeHost.createWorld() did not return a finite world handle");
   }
-  return new NativeSession(host, world, { ...detail, available: true, capabilities });
+  return new NativeSession(host, world, { ...detail, kind: host.kind, available: true, capabilities });
 }
 
 export class NativeSession implements PhysicsSession {
-  readonly backend = "native-cuda" as const;
+  readonly backend: "native-cpu" | "native-cuda";
   readonly backendDetail: BackendReport;
   readonly generation = 1;
 
   getGpuTelemetry(): GpuTelemetrySnapshot {
-    return { backend: "native-cuda", operation: null, gpuTimingSupported: false,
+    return { backend: this.backend, operation: null, gpuTimingSupported: false,
       gpuExecutionMs: null, gpuCompletionLatencyMs: null, gpuOwnedBufferBytes: null,
       gpuBufferCount: null, gpuUploadBytes: null, gpuReadbackBytes: null,
       reason: "the configured native host does not expose verified CUDA telemetry" };
@@ -107,6 +106,7 @@ export class NativeSession implements PhysicsSession {
     // A minimal NativePhysicsHost is structurally assignable: the extension
     // members are all optional and checked individually before use.
     this.host = host;
+    this.backend = host.kind;
     this.world = world;
     this.backendDetail = detail;
   }

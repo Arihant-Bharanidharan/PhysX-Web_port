@@ -200,8 +200,16 @@ enum pxw_body_mode_t {
     PXW_BODY_KINEMATIC = 2
 };
 
+enum pxw_world_backend_t {
+    PXW_WORLD_BACKEND_CPU = 0,
+    PXW_WORLD_BACKEND_CUDA = 1
+};
+
 pxw_world_t pxwCreateWorld(float gravity_x, float gravity_y, float gravity_z);
 pxw_world_t pxwCreateWorldWithWorkers(float gravity_x, float gravity_y, float gravity_z, uint32_t worker_count);
+pxw_world_t pxwCreateWorldWithBackend(float gravity_x, float gravity_y, float gravity_z, uint32_t backend);
+pxw_world_t pxwCreateWorldWithBackendAndWorkers(float gravity_x, float gravity_y, float gravity_z,
+                                                uint32_t worker_count, uint32_t backend);
 uint32_t pxwGetWasmWorkerCapacity(void);
 uint32_t pxwGetBackendCapabilities(void);
 uint32_t pxwGetFlowCapabilities(void);

@@ -1,5 +1,5 @@
-/** Minimal ambient declarations for the two Node builtins used by
- *  `node-wasm.ts`. The package intentionally does not depend on `@types/node`;
+/** Minimal ambient declarations for the Node builtins used by Node-only
+ * helpers. The package intentionally does not depend on `@types/node`;
  *  these compile-time-only shims keep strict typechecking active for the Node
  *  helper. tsc never re-emits `.d.ts` inputs, so no Node types leak into the
  *  published declarations or the browser entries. */
@@ -11,6 +11,10 @@ declare module "node:fs/promises" {
 
 declare module "node:url" {
   export function fileURLToPath(url: string | URL): string;
+}
+
+declare module "node:module" {
+  export function createRequire(url: string | URL): (id: string) => unknown;
 }
 
 declare module "node:child_process" {

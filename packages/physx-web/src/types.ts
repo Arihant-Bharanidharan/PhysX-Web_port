@@ -8,7 +8,7 @@
 export type Vec3 = readonly [number, number, number];
 export type Quat = readonly [number, number, number, number];
 export type BodyMode = "static" | "dynamic" | "kinematic";
-export type BackendKind = "cpu-wasm" | "native-cuda" | "webgpu";
+export type BackendKind = "cpu-wasm" | "native-cpu" | "native-cuda" | "webgpu";
 export type BackendSelection = "auto" | "webgpu" | "wasm" | "native";
 export type WasmVariant = "auto" | "scalar" | "simd128" | "threaded" | "simd128-threaded";
 
@@ -61,7 +61,7 @@ export interface BackendCapabilitiesLike {
 }
 
 export interface NativePhysicsHost {
-  readonly kind: "native-cuda";
+  readonly kind: "native-cpu" | "native-cuda";
   getCapabilities(): BackendCapabilitiesLike | Promise<BackendCapabilitiesLike>;
   createWorld(options: { gravity: Vec3 }): Promise<number> | number;
   step(world: number, dt: number): Promise<void> | void;
@@ -93,7 +93,8 @@ export interface PhysicsOptions {
   gravity?: Vec3;
   /** Optional already-registered WebGPU device (M27 ownership rules apply). */
   device?: object;
-  /** REQUIRED when backend === "native". */
+  /** Optional advanced override when backend === "native". If omitted in a
+   * supported Node package install, the packaged Node-API host is discovered. */
   nativeHost?: NativePhysicsHost;
   /** Advanced override: injected real WASM module factory. Takes precedence
    *  over automatic browser/Node discovery when present. */
