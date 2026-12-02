@@ -97,6 +97,21 @@ export async function pxwChemAdvancedCreate(options = {}) {
     reactorStepContinue: (handle, tEnd) =>
       call({ op: "reactor_step_continue", handle, tEnd }),
 
+    // Cantera's separate surface contract. It does not set the shared TChem C
+    // ABI SURFACE_KINETICS bit; callers query this route's backend support.
+    surface: Object.freeze({
+      create: (cfg) => call({ op: "surface_create",
+        mechanism: cfg.mechanism, surface_phase: cfg.surfacePhase,
+        gas_phase: cfg.gasPhase ?? "gas", temperature: cfg.temperature ?? 900,
+        pressure: cfg.pressure, composition: cfg.composition,
+        coverages: cfg.coverages, volume: cfg.volume ?? 1, area: cfg.area ?? 1,
+      }),
+      info: (handle) => call({ op: "surface_info", handle }),
+      rates: (handle) => call({ op: "surface_rates", handle }),
+      advance: (handle, tEnd) => call({ op: "surface_advance", handle, tEnd }),
+      close: (handle) => call({ op: "surface_close", handle }),
+    }),
+
     hasCap: (cap) => pxwChemHasCap(CANTERA_ORACLE_BACKEND, cap) ||
       (LANE_D_VERIFIED_CAPS & cap) === cap,
     caps: () => pxwChemAdvancedCaps(),
@@ -111,7 +126,8 @@ export function pxwChemAdvancedCaps() {
     caps: LANE_D_VERIFIED_CAPS,
     advancedCaps: ADVANCED_CAPS.map((name) => ({ name, bit: PXW_CHEM_CAPS[name] })),
     unclaimed: ["SURFACE_KINETICS"],
-    note: "CANTERA_ORACLE adopted into the canonical contract after independent verification",
+    surface: { backend: "Cantera Interface / ReactorSurface", independentlyGated: true },
+    note: "Gas-phase C ABI mask is separate from the Cantera-only surface API",
   };
 }
 
@@ -120,6 +136,6 @@ export function pxwChemAdvancedStatus() {
     `physx-web-chemistry-advanced: CANTERA_ORACLE=${CANTERA_ORACLE_BACKEND} ` +
     `caps=0x${LANE_D_VERIFIED_CAPS.toString(16).padStart(4, "0")} ` +
     `JACOBIAN|SENSITIVITY|REACTORS|CHECKPOINT advertised ` +
-    `(SURFACE_KINETICS 0x20 unclaimed)`
+    `(surface kinetics exposed by the separately gated Cantera interface route)`
   );
 }

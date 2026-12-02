@@ -16,6 +16,7 @@ import {
 } from "./vendor/platform/web/pxw_chemistry.js";
 import { CHEMISTRY_WITHHELD_NATIVE_GPU } from "./capabilities-data.js";
 import { CapabilityError } from "./errors.js";
+import { pxwChemAdvancedCreate } from "./vendor/platform/web/pxw_chemistry_advanced.js";
 
 export interface ChemistryCreateOptions {
   /** Canonical backend id from PXW_CHEM_BACKEND. Defaults to CANTERA_ORACLE. */
@@ -58,7 +59,137 @@ export interface ChemistryCapabilities {
   withheld: string[];
 }
 
+export interface ChemistrySurfaceOptions {
+  /** Surface kinetics is currently qualified only by the Cantera oracle. */
+  backend?: number;
+  /** Cantera mechanism YAML containing the gas and surface phases. */
+  mechanism: string;
+  surfacePhase: string;
+  gasPhase?: string;
+  temperature?: number;
+  /** Pressure in Pa. */
+  pressure?: number;
+  composition?: string | Readonly<Record<string, number>>;
+  coverages?: string | Readonly<Record<string, number>>;
+  volume?: number;
+  area?: number;
+  interpreter?: string;
+  module?: string;
+  env?: Readonly<Record<string, string>>;
+  /** Optional bridge implementing request(req) and close(). */
+  bridge?: unknown;
+}
+
+export interface ChemistrySurfaceCapabilities {
+  readonly backend: number;
+  readonly supported: boolean;
+  readonly implementation: string | null;
+  readonly reason: string | null;
+}
+
+export interface ChemistrySurfaceSnapshot {
+  readonly handle: number;
+  readonly time: number;
+  readonly gas: Readonly<Record<string, unknown>>;
+  readonly surface: Readonly<Record<string, unknown>>;
+  readonly elementInventoryMoles: Readonly<Record<string, number>>;
+  readonly [key: string]: unknown;
+}
+
+export interface ChemistrySurfaceRates {
+  readonly handle: number;
+  readonly forwardRatesOfProgress: readonly number[];
+  readonly reverseRatesOfProgress: readonly number[];
+  readonly netRatesOfProgress: readonly number[];
+  readonly gasProductionRates: readonly number[];
+  readonly surfaceProductionRates: readonly number[];
+  readonly siteBalanceRate: number;
+  readonly siteBalanceRelativeResidual: number;
+  readonly elementalRateResiduals: Readonly<Record<string, { balanceRate: number; relativeResidual: number }>>;
+  readonly coverages: readonly number[];
+  readonly coverageSum: number;
+}
+
+export interface ChemistrySurfaceHandle {
+  readonly backend: number;
+  readonly id: number;
+  info(): Promise<ChemistrySurfaceSnapshot>;
+  rates(): Promise<ChemistrySurfaceRates>;
+  advance(targetTime: number): Promise<ChemistrySurfaceSnapshot>;
+  close(): Promise<{ readonly handle: number; readonly closed: true }>;
+  dispose(): Promise<{ readonly handle: number; readonly closed: true }>;
+}
+
 const CAP_BITS = Object.entries(PXW_CHEM_CAPS) as Array<[string, number]>;
+
+/** Surface chemistry is a separate Cantera-only route; it does not set the
+ * shared `SURFACE_KINETICS` bit in the gas-phase C ABI mask. */
+export function surfaceCapabilitiesFor(
+  backend: number = PXW_CHEM_BACKEND.CANTERA_ORACLE,
+): ChemistrySurfaceCapabilities {
+  const supported = backend === PXW_CHEM_BACKEND.CANTERA_ORACLE;
+  return {
+    backend,
+    supported,
+    implementation: supported ? "Cantera Interface / ReactorSurface" : null,
+    reason: supported ? null : "Surface kinetics is qualified only through the Node Cantera Interface / ReactorSurface route.",
+  };
+}
+
+/** Create genuine Cantera surface kinetics through the packaged advanced
+ * bridge. The bridge owns the upstream ReactorSurface and gas coupling. */
+export async function createSurfaceKinetics(
+  options: ChemistrySurfaceOptions,
+): Promise<ChemistrySurfaceHandle> {
+  const backend = options.backend ?? PXW_CHEM_BACKEND.CANTERA_ORACLE;
+  const capability = surfaceCapabilitiesFor(backend);
+  if (!capability.supported) {
+    throw new CapabilityError("SURFACE_KINETICS", capability.reason ?? "unsupported backend");
+  }
+  if (!options.mechanism || !options.surfacePhase) {
+    throw new CapabilityError("SURFACE_KINETICS", "a mechanism YAML and surface phase are required");
+  }
+  const advanced = await pxwChemAdvancedCreate({
+    bridge: options.bridge,
+    interpreter: options.interpreter,
+    module: options.module,
+    mechanism: options.mechanism,
+    env: options.env,
+  });
+  let id: number | undefined;
+  let closed = false;
+  try {
+    const created = await advanced.surface.create(options) as { handle: number };
+    id = created.handle;
+    const active = () => {
+      if (closed || id === undefined) throw new CapabilityError("SURFACE_KINETICS", "surface handle is closed");
+      return id;
+    };
+    const close = async () => {
+      if (closed || id === undefined) return { handle: id ?? 0, closed: true as const };
+      const handle = id;
+      try {
+        await advanced.surface.close(handle);
+      } finally {
+        closed = true;
+        advanced.close();
+      }
+      return { handle, closed: true as const };
+    };
+    return {
+      backend,
+      id,
+      info: async () => await advanced.surface.info(active()) as ChemistrySurfaceSnapshot,
+      rates: async () => await advanced.surface.rates(active()) as ChemistrySurfaceRates,
+      advance: async (targetTime: number) => await advanced.surface.advance(active(), targetTime) as ChemistrySurfaceSnapshot,
+      close,
+      dispose: close,
+    };
+  } catch (error) {
+    advanced.close();
+    throw error;
+  }
+}
 
 /** Verified mask and withheld capability names for one canonical backend id. */
 export function capabilitiesFor(backend: number): ChemistryCapabilities {

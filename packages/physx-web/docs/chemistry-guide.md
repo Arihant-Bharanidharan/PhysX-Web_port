@@ -41,7 +41,7 @@ Use these instead of assuming a backend supports an operation.
 | `0x4` | `NET_PRODUCTION` | All five |
 | `0x8` | `RATE_OF_PROGRESS` | All five |
 | `0x10` | `JACOBIAN` | `CANTERA_ORACLE` only |
-| `0x20` | `SURFACE_KINETICS` | Unclaimed on **every** backend |
+| `0x20` | `SURFACE_KINETICS` | Unclaimed in the shared gas-phase C ABI on every backend. A separate Node-only Cantera surface route is qualified below. |
 | `0x40` | `CONST_VOLUME_REACTOR` | `CANTERA_ORACLE` only |
 | `0x80` | `CONST_PRESSURE_REACTOR` | `CANTERA_ORACLE` only |
 | `0x100` | `CSTR` | `CANTERA_ORACLE` only |
@@ -81,6 +81,42 @@ trajectory suite.
 The native CUDA C device-pointer ABI remains unimplemented and unqualified. The
 proposed `0x2000` capability bit stays withheld on every native backend; the
 WebGPU-specific V1 methods do not imply CUDA support.
+
+### Cantera surface kinetics
+
+Surface kinetics is available as an explicitly separate Cantera API; it does
+not set the shared `SURFACE_KINETICS` capability bit. Cantera owns the surface
+phase, site density, coverage, reaction rates, gas-surface coupling and reactor
+integration. This route is Node-only and requires an installed Cantera Python
+environment plus a YAML mechanism containing both requested phases. TChem,
+CUDA, WebGPU and WASM surface kinetics are not supported.
+
+```ts
+import { PhysX } from "physx-web";
+import { PXW_CHEM_BACKEND } from "physx-web/chemistry";
+
+const support = PhysX.chemistry.surface.capabilitiesFor(PXW_CHEM_BACKEND.CANTERA_ORACLE);
+if (!support.supported) throw new Error(support.reason ?? "surface chemistry unavailable");
+const surface = await PhysX.chemistry.surface.create({
+  backend: PXW_CHEM_BACKEND.CANTERA_ORACLE,
+  mechanism: "ptcombust.yaml",
+  gasPhase: "gas",
+  surfacePhase: "Pt_surf",
+  temperature: 900,
+  composition: "H2:2, O2:1, N2:3.76",
+  coverages: "PT(S):0.5, H(S):0.5",
+});
+try {
+  console.log(await surface.rates());
+  console.log(await surface.advance(1e-7));
+} finally {
+  await surface.close();
+}
+```
+
+`node scripts/verify_surface_kinetics.mjs <package-dist> <python> <mechanism>`
+checks the packaged public route, Pt rates, site and elemental conservation,
+gas and coverage evolution, and resource disposal.
 
 ## `NATIVE_GPU` boundary
 

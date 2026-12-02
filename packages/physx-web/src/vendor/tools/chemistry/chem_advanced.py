@@ -81,6 +81,8 @@ class ChemAdvanced:
         self.w = np.asarray(self._proto.molecular_weights, dtype=float)
         self._handles = {}
         self._next_handle = 1
+        self._surface_handles = {}
+        self._next_surface_handle = 1
 
     # ------------------------------------------------------------------ info
     def info(self):
@@ -280,6 +282,175 @@ class ChemAdvanced:
         if obj is None:
             return None
         return obj
+
+    # ---------------------------------------------------- surface kinetics
+    def surface_create(self, mechanism, surface_phase, gas_phase="gas",
+                       temperature=900.0, pressure=None, composition=None,
+                       coverages=None, volume=1.0, area=1.0):
+        """Create an upstream Cantera Interface on a genuinely coupled reactor.
+
+        The gas Solution is deliberately shared with the reactor (`clone=False`)
+        because ReactorSurface requires the exact adjacent phase instance.
+        Cantera owns every rate, coverage integration, and gas coupling step.
+        """
+        mechanism = str(mechanism)
+        surface_phase = str(surface_phase)
+        gas_phase = str(gas_phase)
+        temperature = float(temperature)
+        pressure = float(ct.one_atm if pressure is None else pressure)
+        volume = float(volume)
+        area = float(area)
+        if not mechanism or not surface_phase or not gas_phase:
+            return {"status": STATUS["ARG"], "message": "mechanism and phase names are required"}
+        if not np.all(np.isfinite([temperature, pressure, volume, area])) or \
+                temperature <= 0.0 or pressure <= 0.0 or volume <= 0.0 or area <= 0.0:
+            return {"status": STATUS["ARG"], "message": "temperature, pressure, volume and area must be finite and positive"}
+
+        gas = ct.Solution(mechanism, gas_phase)
+        if composition is not None:
+            gas.TPX = temperature, pressure, composition
+        else:
+            gas.TP = temperature, pressure
+        interface = ct.Interface(mechanism, surface_phase, [gas])
+        interface.TP = temperature, pressure
+        if coverages is not None:
+            interface.coverages = coverages
+
+        reactor = ct.IdealGasReactor(gas, energy="on", volume=volume, clone=False)
+        surface = ct.ReactorSurface(interface, reactor, A=area)
+        network = ct.ReactorNet([reactor])
+        network.initialize()
+
+        handle = self._next_surface_handle
+        self._next_surface_handle += 1
+        self._surface_handles[handle] = {
+            "mechanism": mechanism, "gas": gas, "phase": surface.phase,
+            "reactor": reactor, "surface": surface, "network": network,
+        }
+        return self.surface_info(handle)
+
+    def _surface(self, handle):
+        return self._surface_handles.get(int(handle))
+
+    def _surface_inventory(self, obj):
+        gas = obj["reactor"].phase
+        surface = obj["surface"].phase
+        gas_moles = gas.Y * obj["reactor"].mass / gas.molecular_weights
+        site_moles = (surface.site_density * obj["surface"].area * surface.coverages /
+                      np.asarray([surface.species(i).size for i in range(surface.n_species)]))
+        elements = sorted(set(gas.element_names + surface.element_names))
+        inventory = {}
+        for element in elements:
+            total = 0.0
+            if element in gas.element_names:
+                total += sum(gas_moles[k] * gas.n_atoms(k, element)
+                             for k in range(gas.n_species))
+            if element in surface.element_names:
+                total += sum(site_moles[k] * surface.n_atoms(k, element)
+                             for k in range(surface.n_species))
+            inventory[element] = float(total)
+        return inventory
+
+    def _surface_snapshot(self, handle, obj):
+        gas = obj["reactor"].phase
+        surface = obj["surface"].phase
+        return {
+            "status": STATUS["OK"], "handle": int(handle),
+            "time": float(obj["network"].time),
+            "gas": {"temperature": float(gas.T), "pressure": float(gas.P),
+                    "density": float(gas.density), "massFractions": _list(gas.Y),
+                    "moleFractions": _list(gas.X)},
+            "surface": {"coverages": _list(surface.coverages),
+                        "coverageSum": float(np.sum(surface.coverages)),
+                        "siteDensity": float(surface.site_density)},
+            "elementInventoryMoles": self._surface_inventory(obj),
+        }
+
+    def surface_info(self, handle):
+        obj = self._surface(handle)
+        if obj is None:
+            return {"status": STATUS["HANDLE"], "message": "unknown surface handle"}
+        gas = obj["reactor"].phase
+        surface = obj["surface"].phase
+        result = self._surface_snapshot(handle, obj)
+        result.update({
+            "backend": "Cantera Interface / ReactorSurface",
+            "canteraVersion": ct.__version__, "mechanism": obj["mechanism"],
+            "gasPhase": gas.name, "surfacePhase": surface.name,
+            "gasSpecies": list(gas.species_names),
+            "surfaceSpecies": [
+                {"name": surface.species(i).name,
+                 "size": float(surface.species(i).size),
+                 "composition": dict(surface.species(i).composition)}
+                for i in range(surface.n_species)
+            ],
+            "reactions": surface.reaction_equations(),
+            "surfaceArea": float(obj["surface"].area),
+            "reactorVolume": float(obj["reactor"].volume),
+            "units": {"siteDensity": "kmol/m^2", "ratesOfProgress": "kmol/m^2/s",
+                      "gasProductionRates": "kmol/m^2/s",
+                      "surfaceProductionRates": "kmol/m^2/s"},
+        })
+        return result
+
+    def surface_rates(self, handle):
+        obj = self._surface(handle)
+        if obj is None:
+            return {"status": STATUS["HANDLE"], "message": "unknown surface handle"}
+        gas = obj["reactor"].phase
+        surface = obj["surface"].phase
+        surface_net = np.asarray(surface.get_net_production_rates(surface), dtype=float)
+        gas_net = np.asarray(surface.get_net_production_rates(gas), dtype=float)
+        sizes = np.asarray([surface.species(i).size for i in range(surface.n_species)], dtype=float)
+        site_balance = float(np.dot(surface_net, sizes))
+        site_scale = float(np.dot(np.abs(surface_net), sizes))
+        elemental = {}
+        for element in sorted(set(gas.element_names + surface.element_names)):
+            terms = []
+            if element in gas.element_names:
+                terms.extend(gas_net[k] * gas.n_atoms(k, element)
+                             for k in range(gas.n_species))
+            if element in surface.element_names:
+                terms.extend(surface_net[k] * surface.n_atoms(k, element)
+                             for k in range(surface.n_species))
+            balance = float(sum(terms))
+            scale = float(sum(abs(v) for v in terms))
+            elemental[element] = {"balanceRate": balance,
+                                  "relativeResidual": abs(balance) / max(scale, 1e-300)}
+        values = [surface.forward_rates_of_progress, surface.reverse_rates_of_progress,
+                  surface.net_rates_of_progress, gas_net, surface_net]
+        if not all(np.all(np.isfinite(v)) for v in values):
+            return {"status": STATUS["INTERNAL"], "message": "non-finite surface kinetics result"}
+        return {
+            "status": STATUS["OK"], "handle": int(handle),
+            "forwardRatesOfProgress": _list(surface.forward_rates_of_progress),
+            "reverseRatesOfProgress": _list(surface.reverse_rates_of_progress),
+            "netRatesOfProgress": _list(surface.net_rates_of_progress),
+            "gasProductionRates": _list(gas_net),
+            "surfaceProductionRates": _list(surface_net),
+            "siteBalanceRate": site_balance,
+            "siteBalanceRelativeResidual": abs(site_balance) / max(site_scale, 1e-300),
+            "elementalRateResiduals": elemental,
+            "coverages": _list(surface.coverages),
+            "coverageSum": float(np.sum(surface.coverages)),
+        }
+
+    def surface_advance(self, handle, t_end):
+        obj = self._surface(handle)
+        if obj is None:
+            return {"status": STATUS["HANDLE"], "message": "unknown surface handle"}
+        t_end = float(t_end)
+        if not np.isfinite(t_end) or t_end <= obj["network"].time:
+            return {"status": STATUS["ARG"], "message": "target time must be finite and greater than current time"}
+        obj["network"].advance(t_end)
+        return self._surface_snapshot(handle, obj)
+
+    def surface_close(self, handle):
+        handle = int(handle)
+        if handle not in self._surface_handles:
+            return {"status": STATUS["HANDLE"], "message": "unknown surface handle"}
+        del self._surface_handles[handle]
+        return {"status": STATUS["OK"], "handle": handle, "closed": True}
 
     def reactor_create(self, kind, T, P, Y, **cfg):
         kind = str(kind)
@@ -602,6 +773,18 @@ class ChemAdvanced:
                 return self.reactor_replay(req["checkpoint"])
             if op == "reactor_step_continue":
                 return self.reactor_step_continue(req["handle"], req["tEnd"])
+            if op == "surface_create":
+                cfg = {k: v for k, v in req.items()
+                       if k not in ("op",)}
+                return self.surface_create(**cfg)
+            if op == "surface_info":
+                return self.surface_info(req["handle"])
+            if op == "surface_rates":
+                return self.surface_rates(req["handle"])
+            if op == "surface_advance":
+                return self.surface_advance(req["handle"], req["tEnd"])
+            if op == "surface_close":
+                return self.surface_close(req["handle"])
             return {"status": STATUS["ARG"], "message": "unknown op: %s" % op}
         except Exception as exc:
             return {"status": STATUS["INTERNAL"],

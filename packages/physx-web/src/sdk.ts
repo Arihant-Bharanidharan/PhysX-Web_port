@@ -422,10 +422,18 @@ const chemistryRoutes = Object.freeze({
   assertCapability: chemistry.assertCapability,
   status: chemistry.chemistryStatus,
   advanced: (): Promise<AnyRecord> => rawModules.chemistry(),
+  surface: Object.freeze({
+    capabilitiesFor: chemistry.surfaceCapabilitiesFor,
+    create: chemistry.createSurfaceKinetics,
+  }),
   cantera: Object.freeze({
     create: chemistry.createChemistry,
     capabilitiesFor: chemistry.capabilitiesFor,
     assertCapability: chemistry.assertCapability,
+    surface: Object.freeze({
+      capabilitiesFor: chemistry.surfaceCapabilitiesFor,
+      create: chemistry.createSurfaceKinetics,
+    }),
   }),
 });
 

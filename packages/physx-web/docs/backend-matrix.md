@@ -73,8 +73,11 @@ and heat output are zero on the device, so those bits are deliberately clear.
 
 `CANTERA_ORACLE` is **Node-only by default**. It is the only backend that advertises
 Jacobian, reactor, and sensitivity capability, and it is not available in the
-browser by default. `BROWSER_GPU` and `WASM_HOST` run the same generated mechanism;
-there is no distinct browser WASM-GPU chemistry route.
+browser by default. Its separately gated `PhysX.chemistry.surface` route also
+supports Cantera `Interface` / `ReactorSurface`; this does not set the shared
+`SURFACE_KINETICS` bit and is unsupported by TChem, CUDA, WebGPU and WASM.
+`BROWSER_GPU` and `WASM_HOST` run the same generated mechanism; there is no
+distinct browser WASM-GPU chemistry route.
 
 ## Capability and API-inventory route coverage
 
@@ -127,13 +130,14 @@ Milestone status is scope-qualified: `M31.A` PASS within qualified scope,
 `M31.B` PARTIAL (startup gain verified; frame-stall acceptance open), `M31.C`
 PARTIAL (Node WASM and scalar-WASM mesh/material/filter/overlap, compound body,
 fixed/revolute frames, limits, motor drive and 21 body-control routes verified;
+Cantera Pt gas-surface kinetics verified through the separate Node ReactorSurface route;
 M23 WebGPU query timestamps/transfer telemetry are exposed through the public
 SIMPLE facade; backend parity and remaining workstreams open), `M32` PARTIAL,
 `M33` Deferred to V1.1, full legacy regression NOT RUN.
-All counts in `stats` are derived from the inventory entries themselves (162
-entries: `VERIFIED CALLABLE` 96, `EXPOSED BUT NOT FULLY QUALIFIED` 40,
-`RAW UPSTREAM ACCESS` 11, `EXPERIMENTAL` 11, `MISSING BINDING` 2,
-`BACKEND UNSUPPORTED` 2; verification kinds gate 91, selftest 47, none 26).
+All counts in `stats` are derived from the inventory entries themselves (166
+entries: `VERIFIED CALLABLE` 98, `EXPOSED BUT NOT FULLY QUALIFIED` 40,
+`RAW UPSTREAM ACCESS` 13, `EXPERIMENTAL` 11, `MISSING BINDING` 2,
+`BACKEND UNSUPPORTED` 2; verification kinds gate 93, selftest 47, none 26).
 An earlier manual audit tally recorded 65/44/33; those figures were superseded
 by the counts derived from the authoritative machine-readable entries and are
 not used by any runtime API.

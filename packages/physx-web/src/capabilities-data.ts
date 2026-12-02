@@ -221,6 +221,11 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
     limitation: "CANTERA_ORACLE only; Node bridge by default. Withheld on all four TChem/generated backends.", verified: true, chemistry: true,
   },
   {
+    id: "chem.cantera-surface-kinetics", label: "Cantera Interface / ReactorSurface gas-surface kinetics",
+    backend: "none", source: "tools/chemistry/chem_advanced.py#surface_create,surface_rates,surface_advance; scripts/verify_surface_kinetics.mjs", gate: "PHYSX_SURFACE_KINETICS_PASS",
+    limitation: "Node Cantera only. The shared 0x20 C ABI bit remains withheld; TChem, native CUDA, WebGPU and WASM surface kinetics are unsupported.", verified: true, chemistry: true,
+  },
+  {
     id: "chem.oracle-sensitivity", label: "Finite-difference verified Cantera sensitivity",
     backend: "none", source: "scripts/gate_advanced_chemistry.mjs:105", gate: "PHYSX_CHEMISTRY_SENSITIVITY_PASS",
     limitation: "CANTERA_ORACLE only; partial derivative ddX remains unvalidated.", verified: true, chemistry: true,
@@ -523,7 +528,7 @@ export const CHEMISTRY_WITHHELD_NATIVE_GPU: readonly string[] = Object.freeze([
 export const CAPABILITY_MILESTONES: CapabilityMilestones = Object.freeze({
   m31A: "PASS within qualified scope",
   m31B: "PARTIAL: constrained-network startup improved; streaming frame-stall target remains open",
-  m31C: "PARTIAL: scalar/SIMD/threaded WASM variants pass exact Node trajectory parity, with SIMD128 faster on the bounded fixture and pthread variants opt-in due measured overhead; scalar-WASM SIMPLE controls, M23 query telemetry and opt-in M27 render timestamp telemetry are verified; M30 WebGPU device-buffer chemistry passes exact host-parity and zero-state-staging checks; native PhysX CUDA execution/ABI, denoising/reconstruction telemetry, surface kinetics and Linux qualification remain open; atmospheric numerical controls pass their real-WebGPU regeneration and convergence gate",
+  m31C: "PARTIAL: scalar/SIMD/threaded WASM variants pass exact Node trajectory parity, with SIMD128 faster on the bounded fixture and pthread variants opt-in due measured overhead; scalar-WASM SIMPLE controls, M23 query telemetry and opt-in M27 render timestamp telemetry are verified; M30 WebGPU device-buffer chemistry passes exact host-parity and zero-state-staging checks; separate Cantera-only Pt surface kinetics passes its gas-coupling and conservation gate; native PhysX CUDA execution/ABI, TChem surface chemistry, denoising/reconstruction telemetry and Linux qualification remain open; atmospheric numerical controls pass their real-WebGPU regeneration and convergence gate",
   m32: "PARTIAL",
   m33: "Deferred to V1.1",
   fullLegacyRegression: "NOT RUN",
@@ -653,6 +658,7 @@ export const GATE_MARKERS: readonly string[] = Object.freeze([
   "MIXED_WORLD_DETERMINISM_PASS",
   "PHYSX_GATE_ISOLATION_PASS",
   "PHYSX_CHEM_DEVICE_BUFFER_ABI_PASS",
+  "PHYSX_SURFACE_KINETICS_PASS",
   "PHYSX_M30_GPU_CHEMISTRY_PASS",
   "PHYSX_WEBGPU_CHEMISTRY_PASS",
   "PHYSX_CHEMISTRY_JACOBIAN_PASS",
