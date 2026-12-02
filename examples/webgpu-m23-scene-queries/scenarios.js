@@ -1,5 +1,6 @@
 import { requestWebGPUBackend } from "../../platform/web/webgpu_backend.js?m23_scene_queries_scenarios=1";
 import { boundingRadius } from "./native_oracle.js";
+import { PhysX } from "../../packages/physx-web/dist/index.js";
 
 // M23 acceptance matrix. Expected values below are analytic fixtures or the
 // synchronous native PhysX oracle; none of these functions participate in GPU
@@ -810,6 +811,32 @@ async function scalability(backend, note) {
   }
 }
 
+async function publicFacadeTelemetry() {
+  const session = await PhysX.simple.createWorld({ backend: "webgpu" });
+  try {
+    await PhysX.simple.addSphere(session, { position: [0, 0, 0], radius: 1, mode: "static" });
+    const hit = await PhysX.simple.raycast(session, [-2, 0, 0], [2, 0, 0]);
+    assert(hit?.hit === true, "public WebGPU facade raycast did not hit its PhysX body");
+    const telemetry = PhysX.simple.gpuTelemetry(session);
+    assert(telemetry.backend === "webgpu" && telemetry.operation === "webgpu.m23-scene-query",
+      "public facade did not expose M23 WebGPU operation telemetry");
+    assert(Number.isFinite(telemetry.gpuCompletionLatencyMs) && telemetry.gpuCompletionLatencyMs >= 0 &&
+      Number.isInteger(telemetry.gpuOwnedBufferBytes) && telemetry.gpuOwnedBufferBytes > 0 &&
+      Number.isInteger(telemetry.gpuUploadBytes) && telemetry.gpuUploadBytes > 0 &&
+      Number.isInteger(telemetry.gpuReadbackBytes) && telemetry.gpuReadbackBytes > 0,
+    "public facade returned invalid WebGPU timing or transfer metrics");
+    if (telemetry.gpuTimingSupported) {
+      assert(Number.isFinite(telemetry.gpuExecutionMs) && telemetry.gpuExecutionMs >= 0,
+        "public facade returned invalid GPU timestamp timing");
+    } else {
+      assert(telemetry.gpuExecutionMs === null && typeof telemetry.reason === "string",
+        "public facade must give an explicit reason when timestamp timing is unavailable");
+    }
+  } finally {
+    await PhysX.simple.dispose(session);
+  }
+}
+
 async function safetyAndLifecycle(backend) {
   expectThrow(() => backend.createM23Scene({ shapes: [{ type: "convexMesh", actorId: 1 }] }), "unsupported explicit shape", /unsupported geometry/);
   expectThrow(() => backend.createM23Scene({ shapes: [], pairCapacity: 0 }), "zero pair capacity", /pairCapacity/);
@@ -873,6 +900,7 @@ export async function runM23ScenarioMatrix(backend, oracle, { test, note }) {
   await test("randomized native differential: 256 rays + 256 sweeps + 256 overlaps, moving", () => randomizedDifferential(backend, oracle, note,
     { label: "Moving differential", seed: 0x23b22df, moving: true }));
   await test("scalability and telemetry: 1/16/128/1024/4096/16384 queries", () => scalability(backend, note));
+  await test("public PhysX SIMPLE facade exposes measured WebGPU query telemetry", publicFacadeTelemetry);
   await test("validation, scene growth, foreign handles and idempotent destruction", () => safetyAndLifecycle(backend));
   await test("device loss on a second backend rejects all subsequent GPU work", () => deviceLoss(note));
 }
