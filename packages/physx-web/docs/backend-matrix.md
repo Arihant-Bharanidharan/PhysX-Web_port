@@ -126,12 +126,13 @@ Node WASM and SIMPLE controls gates. The full legacy regression was **NOT RUN**.
 Milestone status is scope-qualified: `M31.A` PASS within qualified scope,
 `M31.B` PARTIAL (startup gain verified; frame-stall acceptance open), `M31.C`
 PARTIAL (Node WASM, scalar-WASM mesh/material/filter/overlap/fixed/revolute routes
-verified; compound colliders and remaining workstreams open), `M32` PARTIAL,
+verified; M23 WebGPU query timestamps/transfer telemetry now exposed through the
+public SIMPLE facade; compound colliders and remaining workstreams open), `M32` PARTIAL,
 `M33` Deferred to V1.1, full legacy regression NOT RUN.
-All counts in `stats` are derived from the inventory entries themselves (151
-entries: `VERIFIED CALLABLE` 89, `EXPOSED BUT NOT FULLY QUALIFIED` 36,
+All counts in `stats` are derived from the inventory entries themselves (152
+entries: `VERIFIED CALLABLE` 89, `EXPOSED BUT NOT FULLY QUALIFIED` 37,
 `RAW UPSTREAM ACCESS` 11, `EXPERIMENTAL` 11, `MISSING BINDING` 2,
-`BACKEND UNSUPPORTED` 2; verification kinds gate 78, selftest 47, none 26).
+`BACKEND UNSUPPORTED` 2; verification kinds gate 79, selftest 47, none 26).
 An earlier manual audit tally recorded 65/44/33; those figures were superseded
 by the counts derived from the authoritative machine-readable entries and are
 not used by any runtime API.
