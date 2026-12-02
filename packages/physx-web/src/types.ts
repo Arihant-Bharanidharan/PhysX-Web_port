@@ -128,6 +128,21 @@ export interface ConvexMeshDesc {
   readonly position?: Vec3;
 }
 
+export type CompoundShapeDesc =
+  | { readonly type: "box"; readonly halfExtents: Vec3; readonly position?: Vec3; readonly rotation?: Quat }
+  | { readonly type: "sphere"; readonly radius: number; readonly position?: Vec3; readonly rotation?: Quat }
+  | { readonly type: "capsule"; readonly radius: number; readonly halfHeight: number; readonly position?: Vec3; readonly rotation?: Quat };
+
+/** A single rigid PhysX actor with multiple independently posed primitive shapes.
+ * Mesh descriptors remain available through addConvexMesh/addTriangleMesh. */
+export interface CompoundBodyDesc {
+  readonly shapes: readonly CompoundShapeDesc[];
+  readonly position?: Vec3;
+  readonly rotation?: Quat;
+  readonly mode?: BodyMode;
+  readonly density?: number;
+}
+
 export interface PhysicsMaterialDesc {
   readonly staticFriction: number;
   readonly dynamicFriction: number;
@@ -144,6 +159,26 @@ export interface JointHandle {
   readonly id: number;
   readonly generation: number;
   readonly kind: "joint";
+}
+
+export interface JointPose {
+  readonly position: Vec3;
+  readonly rotation: Quat;
+}
+
+export interface RevoluteJointConfig {
+  readonly lowerAngle: number;
+  readonly upperAngle: number;
+  readonly limitEnabled: boolean;
+  readonly driveVelocity: number;
+  readonly driveForceLimit: number;
+  readonly driveGearRatio: number;
+  readonly driveEnabled: boolean;
+}
+
+export interface RevoluteJointState {
+  readonly angle: number;
+  readonly velocity: number;
 }
 
 export interface OverlapResult {
@@ -205,6 +240,8 @@ export interface PhysicsSession {
   setVelocity(handle: BodyHandle, velocity: Vec3): Promise<void>;
   getBodies(): Promise<BodyState[]>;
   raycast(from: Vec3, to: Vec3): Promise<QueryHit | null>;
+  raycastBatch?(origins: readonly Vec3[], directions: readonly Vec3[], maxDistance: number): Promise<readonly QueryHit[]>;
+  sweepSphere?(origin: Vec3, direction: Vec3, maxDistance: number, radius: number): Promise<QueryHit | null>;
   getGpuTelemetry?(): GpuTelemetrySnapshot;
   createCheckpoint(): Promise<CheckpointHandle>;
   restoreCheckpoint(checkpoint: CheckpointHandle): Promise<void>;
@@ -241,6 +278,7 @@ export interface PhysicsSession {
    * backend exposes the corresponding C ABI. Missing methods fail closed. */
   addTriangleMesh?(desc: TriangleMeshDesc): Promise<BodyHandle>;
   addConvexMesh?(desc: ConvexMeshDesc): Promise<BodyHandle>;
+  addCompound?(desc: CompoundBodyDesc): Promise<BodyHandle>;
   createMaterial?(desc: PhysicsMaterialDesc): Promise<MaterialHandle>;
   destroyMaterial?(material: MaterialHandle): Promise<void>;
   setMaterial?(body: BodyHandle, material: MaterialHandle): Promise<void>;
@@ -248,6 +286,10 @@ export interface PhysicsSession {
   overlapSphere?(center: Vec3, radius: number): Promise<OverlapResult>;
   createFixedJoint?(first: BodyHandle, second: BodyHandle): Promise<JointHandle>;
   createRevoluteJoint?(first: BodyHandle, second: BodyHandle): Promise<JointHandle>;
+  setJointLocalPose?(joint: JointHandle, actorIndex: 0 | 1, pose: JointPose): Promise<void>;
+  getJointLocalPose?(joint: JointHandle, actorIndex: 0 | 1): Promise<JointPose>;
+  configureRevoluteJoint?(joint: JointHandle, config: RevoluteJointConfig): Promise<void>;
+  getRevoluteJointState?(joint: JointHandle): Promise<RevoluteJointState>;
   destroyJoint?(joint: JointHandle): Promise<void>;
 }
 

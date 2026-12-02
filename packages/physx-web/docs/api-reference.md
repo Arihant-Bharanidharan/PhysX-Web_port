@@ -24,7 +24,7 @@ lists the **canonical flat paths present in the published `dist/` build**
 
 | Namespace | Flat public routes |
 |---|---|
-| `simple` | `createWorld`, `addBox`, `addSphere`, `addGround`, `supported`, `setTransform`, `getTransform`, `setMass`, `getMass`, `setDamping`, `setGravityScale`, `getGravityScale`, `setMaxVelocity`, `addForce`, `addImpulse`, `addTorque`, `setAngularVelocity`, `getVelocity`, `setKinematicTarget`, `sleep`, `wake`, `isSleeping`, `setCCD`, `getCCD`, `getSceneCCD`, `setTrigger`, `step`, `getBodies`, `raycast`, `dispose`, `render`, `material`, `lighting`, `graphics` |
+| `simple` | `createWorld`, primitive/mesh/compound body creation, `createMaterial`, `setMaterial`, `setCollisionFilter`, `overlapSphere`, `raycast`, `raycastBatch`, `sweepSphere`, fixed/revolute joint creation, local joint frames, revolute limits/motor drive/state, all 21 rigid-body controls, `step`, `getBodies`, `dispose`, `render`, `material`, `lighting`, `graphics` |
 | `physics` | `create`, `discoverBackends`, `selectBackend`, `getCapabilities`, `requestBackend`, `createAdvancedScene`, `errors` |
 | `rigid` | `addBox`, `addSphere`, `addCapsule`, `addGround`, `remove`, `setVelocity`, `getBodies`, `step` |
 | `collision` | `raycast`, `broadphaseReference` |
@@ -46,9 +46,12 @@ functional gate. A single frozen facade means consumer code cannot swap a
 subsystem and invalidate the shared-device/ownership invariants.
 
 `PhysX.simple.supported(session)` lists body-control methods implemented by the
-selected backend. Scalar WASM controls use the upstream PhysX C ABI; a missing
-operation on another backend raises `CapabilityError`. No JS physics fallback
-is used. `PhysX.native.discover()` inspects packaged native files on Node and
+selected backend. Scalar WASM shapes, material/filter/query operations, joints
+and body controls use the upstream PhysX C ABI; a missing operation on another
+backend raises `CapabilityError`. No JS physics fallback is used.
+`npm run verify:simple-api` exercises the packaged scalar-WASM facade, including
+compound child queries, friction/filter response, and revolute motor limits.
+`PhysX.native.discover()` inspects packaged native files on Node and
 accepts device capabilities only from an injected host; file presence does not
 claim that a CUDA device is usable.
 

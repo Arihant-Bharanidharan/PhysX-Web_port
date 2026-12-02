@@ -182,7 +182,7 @@ always scope-qualified and never implies a full legacy regression:
 |---|---|---|
 | M31.A | PASS within qualified scope | The 12/12 APEX gate contract was re-executed (`PHYSX_M31_A_APEX_SDK_PASS`). No full legacy regression is implied. |
 | M31.B | PARTIAL | Medium/large constrained-network first-playable gains verified; frame-stall goal, locked pre-change comparison, licensed representative assets and MX450 qualification remain open. |
-| M31.C | PARTIAL | Packaged scalar Node WASM and 21 WASM SIMPLE body controls pass the clean-consumer gate. Native discovery reports artifacts but does not load or qualify CUDA. Atmospheric numerical controls, M23 WebGPU query telemetry, and M30 WebGPU device-buffer chemistry now have focused real-backend verification; renderer/denoiser/reconstruction/CUDA telemetry, native CUDA device-pointer ABI, full SIMPLE compound coverage, adaptive execution qualification, SIMD/threaded WASM, surface kinetics and Linux source-build qualification remain incomplete or unqualified. |
+| M31.C | PARTIAL | Packaged scalar Node WASM and 21 WASM SIMPLE body controls pass the clean-consumer gate. SIMPLE compounds and fixed/revolute local frames, angular limits and motor drives now have focused scalar-WASM gates; WebGPU/native SIMPLE parity is not claimed. Native discovery reports artifacts but does not load or qualify CUDA. Atmospheric numerical controls, M23 WebGPU query telemetry, and M30 WebGPU device-buffer chemistry have focused real-backend verification; renderer/denoiser/reconstruction/CUDA telemetry, native CUDA device-pointer ABI, adaptive execution qualification, SIMD/threaded WASM, surface kinetics and Linux source-build qualification remain incomplete or unqualified. |
 | M32 | PARTIAL | Lossless delivery, browser-delivery comparison and Linux package paths are recorded; WebGPU equivalence/correctness claims are not promoted here. |
 | M33 | Deferred to V1.1 | No M33 capability is advertised in this inventory. |
 | Full legacy regression | NOT RUN | No unqualified PASS is inferred from a public symbol resolving. |
@@ -193,9 +193,9 @@ never hardcoded. The last M31.B baseline was 142 entries (`VERIFIED CALLABLE`
 81, `EXPOSED BUT NOT FULLY QUALIFIED` 35, `RAW UPSTREAM ACCESS` 11,
 `EXPERIMENTAL` 11, `MISSING BINDING` 2, `BACKEND UNSUPPORTED` 2; verification
 kinds gate 70, selftest 46, none 26). At this M31.C audit the derived inventory
-contains 152 entries (`VERIFIED CALLABLE` 89, `EXPOSED BUT NOT FULLY QUALIFIED`
-37, `RAW UPSTREAM ACCESS` 11, `EXPERIMENTAL` 11, `MISSING BINDING` 2,
-`BACKEND UNSUPPORTED` 2; verification kinds gate 79, selftest 47, none 26).
+contains 162 entries (`VERIFIED CALLABLE` 96, `EXPOSED BUT NOT FULLY QUALIFIED`
+40, `RAW UPSTREAM ACCESS` 11, `EXPERIMENTAL` 11, `MISSING BINDING` 2,
+`BACKEND UNSUPPORTED` 2; verification kinds gate 89, selftest 47, none 26).
 These are dated audit observations; runtime counts continue to derive from entries.
 An earlier manual audit tally recorded 65/44/33; those figures were superseded
 by the derived counts and are not used by any runtime API.

@@ -6,6 +6,7 @@
 #include "extensions/PxRigidBodyExt.h"
 #include "extensions/PxRigidActorExt.h"
 #include "extensions/PxShapeExt.h"
+#include "extensions/PxRevoluteJoint.h"
 #include "geometry/PxGeometryQuery.h"
 #include "extensions/PxSimpleFactory.h"
 #include "cooking/PxCooking.h"
@@ -46,10 +47,29 @@ static_assert(sizeof(pxw_filter_reference_v1_t) == 20, "filter reference v1 ABI 
 static_assert(sizeof(pxw_penetration_reference_v1_t) == 36, "penetration reference v1 ABI must stay 36 bytes");
 static_assert(sizeof(pxw_contact_point_v1_t) == 68, "contact point v1 ABI must stay 68 bytes");
 static_assert(sizeof(pxw_contact_reference_v1_t) == 28, "contact reference v1 ABI must stay 28 bytes");
+static_assert(sizeof(pxw_compound_shape_desc_t) == 44, "compound descriptor ABI must stay 44 bytes");
+
+constexpr PxU32 kPxwGroupMaskFilterMarker = 0x50585747u;
 
 PxFilterFlags ccd_filter_shader(PxFilterObjectAttributes attributes0, PxFilterData filterData0,
                                  PxFilterObjectAttributes attributes1, PxFilterData filterData1,
                                  PxPairFlags& pairFlags, const void* constantBlock, PxU32 constantBlockSize) {
+    const bool custom0 = filterData0.word3 == kPxwGroupMaskFilterMarker;
+    const bool custom1 = filterData1.word3 == kPxwGroupMaskFilterMarker;
+    if (custom0 || custom1) {
+        if (PxFilterObjectIsTrigger(attributes0) || PxFilterObjectIsTrigger(attributes1)) {
+            pairFlags = PxPairFlag::eTRIGGER_DEFAULT;
+            return PxFilterFlags();
+        }
+        const PxU32 group0 = custom0 ? (1u << filterData0.word0) : 1u;
+        const PxU32 group1 = custom1 ? (1u << filterData1.word0) : 1u;
+        const PxU32 mask0 = custom0 ? filterData0.word1 : 0xffffffffu;
+        const PxU32 mask1 = custom1 ? filterData1.word1 : 0xffffffffu;
+        if (!PxGetGroupCollisionFlag(PxU16(filterData0.word0), PxU16(filterData1.word0)) ||
+            !(group0 & mask1) || !(group1 & mask0)) return PxFilterFlag::eSUPPRESS;
+        pairFlags = PxPairFlag::eCONTACT_DEFAULT | PxPairFlag::eDETECT_CCD_CONTACT;
+        return PxFilterFlag::eDEFAULT;
+    }
     PxFilterFlags result = PxDefaultSimulationFilterShader(attributes0, filterData0, attributes1, filterData1,
                                                             pairFlags, constantBlock, constantBlockSize);
     pairFlags |= PxPairFlag::eDETECT_CCD_CONTACT;
@@ -377,18 +397,28 @@ extern "C" int32_t pxwSetBodyMaterial(pxw_world_t handle, pxw_body_t body_handle
     set_error(PXW_OK); World* world = get_world(handle); if (!world) return 0;
     World::BodySlot* body = get_body(world, body_handle); if (!body) return 0;
     World::MaterialSlot* material = get_material(world, material_handle); if (!material) return 0;
-    PxShape* shape = nullptr;
-    if (body->actor->getNbShapes() != 1 || body->actor->getShapes(&shape, 1) != 1 || !shape) { set_error(PXW_INVALID_ARGUMENT); return 0; }
-    shape->setMaterials(&material->material, 1);
+    const PxU32 count = body->actor->getNbShapes();
+    if (count == 0) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    std::vector<PxShape*> shapes(count);
+    if (body->actor->getShapes(shapes.data(), count) != count) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    for (PxShape* shape : shapes) {
+        if (!shape) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+        shape->setMaterials(&material->material, 1);
+    }
     return 1;
 }
 
 extern "C" int32_t pxwSetBodyFilter(pxw_world_t handle, pxw_body_t body_handle, uint32_t group, uint32_t mask) {
     set_error(PXW_OK); World* world = get_world(handle); if (!world) return 0;
     if (group >= 32u) { set_error(PXW_INVALID_ARGUMENT); return 0; }
-    World::BodySlot* body = get_body(world, body_handle); if (!body || body->actor->getNbShapes() != 1) { if (body) set_error(PXW_INVALID_ARGUMENT); return 0; }
-    PxShape* shape = nullptr; if (body->actor->getShapes(&shape, 1) != 1 || !shape) { set_error(PXW_INVALID_ARGUMENT); return 0; }
-    shape->setSimulationFilterData(PxFilterData(group, mask, 0, 0)); return 1;
+    World::BodySlot* body = get_body(world, body_handle); if (!body || body->actor->getNbShapes() == 0) { if (body) set_error(PXW_INVALID_ARGUMENT); return 0; }
+    const PxU32 count = body->actor->getNbShapes(); std::vector<PxShape*> shapes(count);
+    if (body->actor->getShapes(shapes.data(), count) != count) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    for (PxShape* shape : shapes) {
+        if (!shape) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+        shape->setSimulationFilterData(PxFilterData(group, mask, 0, kPxwGroupMaskFilterMarker));
+    }
+    return 1;
 }
 
 extern "C" PXW_WASM_EXPORT int32_t pxwSetBodySimulationFilterDataRaw(pxw_world_t handle, pxw_body_t body_handle,
@@ -428,10 +458,14 @@ extern "C" PXW_WASM_EXPORT int32_t pxwSetDefaultFilterMaskPolicy(uint32_t op0, u
 
 extern "C" int32_t pxwSetBodyTrigger(pxw_world_t handle, pxw_body_t body_handle, int32_t enabled) {
     set_error(PXW_OK); World* world = get_world(handle); if (!world) return 0;
-    World::BodySlot* body = get_body(world, body_handle); if (!body || body->actor->getNbShapes() != 1) { if (body) set_error(PXW_INVALID_ARGUMENT); return 0; }
-    PxShape* shape = nullptr; if (body->actor->getShapes(&shape, 1) != 1 || !shape) { set_error(PXW_INVALID_ARGUMENT); return 0; }
-    if (enabled != 0) { shape->setFlag(PxShapeFlag::eSIMULATION_SHAPE, false); shape->setFlag(PxShapeFlag::eTRIGGER_SHAPE, true); }
-    else { shape->setFlag(PxShapeFlag::eTRIGGER_SHAPE, false); shape->setFlag(PxShapeFlag::eSIMULATION_SHAPE, true); }
+    World::BodySlot* body = get_body(world, body_handle); if (!body || body->actor->getNbShapes() == 0) { if (body) set_error(PXW_INVALID_ARGUMENT); return 0; }
+    const PxU32 count = body->actor->getNbShapes(); std::vector<PxShape*> shapes(count);
+    if (body->actor->getShapes(shapes.data(), count) != count) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    for (PxShape* shape : shapes) {
+        if (!shape) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+        if (enabled != 0) { shape->setFlag(PxShapeFlag::eSIMULATION_SHAPE, false); shape->setFlag(PxShapeFlag::eTRIGGER_SHAPE, true); }
+        else { shape->setFlag(PxShapeFlag::eTRIGGER_SHAPE, false); shape->setFlag(PxShapeFlag::eSIMULATION_SHAPE, true); }
+    }
     return 1;
 }
 
@@ -469,6 +503,64 @@ extern "C" pxw_joint_t pxwCreateRevoluteJoint(pxw_world_t handle, pxw_body_t fir
     PxRevoluteJoint* joint = PxRevoluteJointCreate(*world->physics, first->actor, PxTransform(PxIdentity), second->actor, PxTransform(PxIdentity));
     if (!joint) { set_error(PXW_ALLOCATION_FAILED); return 0; }
     return store_joint(world, joint);
+}
+
+extern "C" int32_t pxwSetJointLocalPose(pxw_world_t handle, pxw_joint_t joint_handle, int32_t actor_index,
+    const float* position, const float* rotation) {
+    set_error(PXW_OK); World* world = get_world(handle); if (!world) return 0;
+    World::JointSlot* slot = get_joint(world, joint_handle); if (!slot) return 0;
+    if (actor_index < 0 || actor_index > 1 || !position || !rotation) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    for (int i = 0; i < 3; ++i) if (!finite(position[i])) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    for (int i = 0; i < 4; ++i) if (!finite(rotation[i])) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    const PxQuat q(rotation[0], rotation[1], rotation[2], rotation[3]);
+    const PxReal norm2 = q.magnitudeSquared();
+    if (!finite(norm2) || norm2 <= 1.0e-12f) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    slot->joint->setLocalPose(PxJointActorIndex::Enum(actor_index), PxTransform(PxVec3(position[0], position[1], position[2]), q.getNormalized()));
+    return 1;
+}
+
+extern "C" int32_t pxwGetJointLocalPose(pxw_world_t handle, pxw_joint_t joint_handle, int32_t actor_index,
+    float* position, float* rotation) {
+    set_error(PXW_OK); World* world = get_world(handle); if (!world) return 0;
+    World::JointSlot* slot = get_joint(world, joint_handle); if (!slot) return 0;
+    if (actor_index < 0 || actor_index > 1 || !position || !rotation) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    const PxTransform pose = slot->joint->getLocalPose(PxJointActorIndex::Enum(actor_index));
+    position[0] = pose.p.x; position[1] = pose.p.y; position[2] = pose.p.z;
+    rotation[0] = pose.q.x; rotation[1] = pose.q.y; rotation[2] = pose.q.z; rotation[3] = pose.q.w;
+    return 1;
+}
+
+extern "C" int32_t pxwConfigureRevoluteJoint(pxw_world_t handle, pxw_joint_t joint_handle,
+    float lower_angle, float upper_angle, int32_t limit_enabled, float drive_velocity,
+    float drive_force_limit, float drive_gear_ratio, int32_t drive_enabled) {
+    set_error(PXW_OK); World* world = get_world(handle); if (!world) return 0;
+    World::JointSlot* slot = get_joint(world, joint_handle); if (!slot) return 0;
+    PxRevoluteJoint* revolute = slot->joint->is<PxRevoluteJoint>();
+    if (!revolute) { set_error(PXW_UNSUPPORTED_FEATURE); return 0; }
+    if (!finite(lower_angle) || !finite(upper_angle) || lower_angle < -2.0f * PxPi || upper_angle > 2.0f * PxPi || lower_angle > upper_angle ||
+        !finite(drive_velocity) || !finite(drive_force_limit) || drive_force_limit < 0 ||
+        !finite(drive_gear_ratio) || drive_gear_ratio < 0 ||
+        (limit_enabled != 0 && limit_enabled != 1) || (drive_enabled != 0 && drive_enabled != 1)) {
+        set_error(PXW_INVALID_ARGUMENT); return 0;
+    }
+    PxJointAngularLimitPair limit(lower_angle, upper_angle);
+    if (!limit.isValid()) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    revolute->setLimit(limit);
+    revolute->setRevoluteJointFlag(PxRevoluteJointFlag::eLIMIT_ENABLED, limit_enabled != 0);
+    revolute->setDriveVelocity(drive_velocity);
+    revolute->setDriveForceLimit(drive_force_limit);
+    revolute->setDriveGearRatio(drive_gear_ratio);
+    revolute->setRevoluteJointFlag(PxRevoluteJointFlag::eDRIVE_ENABLED, drive_enabled != 0);
+    return 1;
+}
+
+extern "C" int32_t pxwGetRevoluteJointState(pxw_world_t handle, pxw_joint_t joint_handle, float* angle_velocity) {
+    set_error(PXW_OK); World* world = get_world(handle); if (!world) return 0;
+    World::JointSlot* slot = get_joint(world, joint_handle); if (!slot) return 0;
+    PxRevoluteJoint* revolute = slot->joint->is<PxRevoluteJoint>();
+    if (!revolute || !angle_velocity) { set_error(revolute ? PXW_INVALID_ARGUMENT : PXW_UNSUPPORTED_FEATURE); return 0; }
+    angle_velocity[0] = revolute->getAngle(); angle_velocity[1] = revolute->getVelocity();
+    return 1;
 }
 
 extern "C" int32_t pxwDestroyJoint(pxw_world_t handle, pxw_joint_t joint_handle) {
@@ -1278,6 +1370,60 @@ extern "C" int32_t pxwDestroyWorld(pxw_world_t handle) {
     g_worlds[index].world.reset();
     advance_generation(&g_worlds[index].generation);
     return 1;
+}
+
+extern "C" PXW_WASM_EXPORT pxw_body_t pxwCreateCompound(pxw_world_t handle, int32_t requested_mode,
+    const float* position, const float* rotation, const pxw_compound_shape_desc_t* descriptors,
+    int32_t shape_count, float density) {
+    set_error(PXW_OK); World* world = get_world(handle);
+    if (!world || !position || !rotation || !descriptors || shape_count < 1 || shape_count > 256 ||
+        !valid_mode_and_pose(requested_mode, position[0], position[1], position[2], density)) {
+        if (world) set_error(PXW_INVALID_ARGUMENT); return 0;
+    }
+    for (int i = 0; i < 4; ++i) if (!finite(rotation[i])) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    const PxQuat actorRotation(rotation[0], rotation[1], rotation[2], rotation[3]);
+    const PxReal actorNorm2 = actorRotation.magnitudeSquared();
+    if (!finite(actorNorm2) || actorNorm2 <= 1.0e-12f) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    for (int32_t i = 0; i < shape_count; ++i) {
+        const pxw_compound_shape_desc_t& d = descriptors[i];
+        if (d.geometry < PXW_COMPOUND_BOX || d.geometry > PXW_COMPOUND_CAPSULE) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+        for (int j = 0; j < 3; ++j) if (!finite(d.dimensions[j]) || !finite(d.position[j])) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+        for (int j = 0; j < 4; ++j) if (!finite(d.rotation_xyzw[j])) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+        if ((d.geometry == PXW_COMPOUND_BOX && (d.dimensions[0] <= 0 || d.dimensions[1] <= 0 || d.dimensions[2] <= 0)) ||
+            (d.geometry == PXW_COMPOUND_SPHERE && d.dimensions[0] <= 0) ||
+            (d.geometry == PXW_COMPOUND_CAPSULE && (d.dimensions[0] <= 0 || d.dimensions[1] < 0))) {
+            set_error(PXW_INVALID_ARGUMENT); return 0;
+        }
+        const PxQuat localRotation(d.rotation_xyzw[0], d.rotation_xyzw[1], d.rotation_xyzw[2], d.rotation_xyzw[3]);
+        const PxReal localNorm2 = localRotation.magnitudeSquared();
+        if (!finite(localNorm2) || localNorm2 <= 1.0e-12f) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    }
+    PxTransform actorPose(PxVec3(position[0], position[1], position[2]), actorRotation.getNormalized());
+    PxRigidActor* actor = requested_mode == PXW_BODY_STATIC
+        ? static_cast<PxRigidActor*>(world->physics->createRigidStatic(actorPose))
+        : static_cast<PxRigidActor*>(world->physics->createRigidDynamic(actorPose));
+    if (!actor) { set_error(PXW_ALLOCATION_FAILED); return 0; }
+    for (int32_t i = 0; i < shape_count; ++i) {
+        const pxw_compound_shape_desc_t& d = descriptors[i];
+        const PxQuat q = PxQuat(d.rotation_xyzw[0], d.rotation_xyzw[1], d.rotation_xyzw[2], d.rotation_xyzw[3]).getNormalized();
+        const PxTransform local(PxVec3(d.position[0], d.position[1], d.position[2]), q);
+        PxGeometryHolder geometry;
+        if (d.geometry == PXW_COMPOUND_BOX) geometry.storeAny(PxBoxGeometry(d.dimensions[0], d.dimensions[1], d.dimensions[2]));
+        else if (d.geometry == PXW_COMPOUND_SPHERE) geometry.storeAny(PxSphereGeometry(d.dimensions[0]));
+        else geometry.storeAny(PxCapsuleGeometry(d.dimensions[0], d.dimensions[1]));
+        PxShape* shape = PxRigidActorExt::createExclusiveShape(*actor, geometry.any(), *world->material);
+        if (!shape) {
+            actor->release(); set_error(PXW_ALLOCATION_FAILED); return 0;
+        }
+        shape->setLocalPose(local);
+    }
+    if (requested_mode != PXW_BODY_STATIC) {
+        PxRigidDynamic* dynamic = actor->is<PxRigidDynamic>();
+        if (!dynamic || !PxRigidBodyExt::updateMassAndInertia(*dynamic, density)) { actor->release(); set_error(PXW_INVALID_ARGUMENT); return 0; }
+        if (requested_mode == PXW_BODY_KINEMATIC) dynamic->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true);
+    }
+    world->scene->addActor(*actor);
+    return store_body(world, actor, pxw_body_mode_t(requested_mode));
 }
 
 extern "C" pxw_controller_t pxwCreateCapsuleController(pxw_world_t handle, float x, float y, float z, float radius, float height) {

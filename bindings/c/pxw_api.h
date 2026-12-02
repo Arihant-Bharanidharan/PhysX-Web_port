@@ -36,6 +36,17 @@ typedef struct pxw_query_hit_t {
     float normal[3];
     float distance;
 } pxw_query_hit_t;
+
+/* Compound primitive descriptor (44-byte ABI). `dimensions` means half
+ * extents for BOX, radius in x for SPHERE, and radius/half-height in x/y for
+ * CAPSULE. Pose is local to the single rigid actor; quaternion is xyzw. */
+typedef struct pxw_compound_shape_desc_t {
+  int32_t geometry;
+  float dimensions[3];
+  float position[3];
+  float rotation_xyzw[4];
+} pxw_compound_shape_desc_t;
+enum { PXW_COMPOUND_BOX = 0, PXW_COMPOUND_SPHERE = 1, PXW_COMPOUND_CAPSULE = 2 };
 // World-space actor AABB snapshot for internal/diagnostic broadphase backends.
 // ABI layout is exactly 32 bytes: two uint32 values followed by six float32
 // values. IDs are generation-checked pxw_body_t handles, stable until the
@@ -207,6 +218,11 @@ int32_t pxwGetBodyCCD(pxw_world_t world, pxw_body_t body);
 int32_t pxwGetSceneCCD(pxw_world_t world);
 pxw_joint_t pxwCreateFixedJoint(pxw_world_t world, pxw_body_t first, pxw_body_t second);
 pxw_joint_t pxwCreateRevoluteJoint(pxw_world_t world, pxw_body_t first, pxw_body_t second);
+int32_t pxwSetJointLocalPose(pxw_world_t world, pxw_joint_t joint, int32_t actor_index, const float* position_xyz, const float* rotation_xyzw);
+int32_t pxwGetJointLocalPose(pxw_world_t world, pxw_joint_t joint, int32_t actor_index, float* position_xyz, float* rotation_xyzw);
+int32_t pxwConfigureRevoluteJoint(pxw_world_t world, pxw_joint_t joint, float lower_angle, float upper_angle,
+    int32_t limit_enabled, float drive_velocity, float drive_force_limit, float drive_gear_ratio, int32_t drive_enabled);
+int32_t pxwGetRevoluteJointState(pxw_world_t world, pxw_joint_t joint, float* angle_velocity);
 int32_t pxwDestroyJoint(pxw_world_t world, pxw_joint_t joint);
 int32_t pxwGetBodyStates(pxw_world_t world, pxw_body_state_t* out_states, int32_t capacity);
 int32_t pxwGetSerializedWorldSize(pxw_world_t world);
@@ -292,7 +308,9 @@ pxw_body_t pxwCreateTriangleMesh(pxw_world_t world, const float* vertices_xyz, i
                                  const uint32_t* indices, int32_t triangle_count);
   pxw_body_t pxwCreateConvexMesh(pxw_world_t world, const float* vertices_xyz, int32_t vertex_count);
   pxw_body_t pxwCreateDynamicConvexMesh(pxw_world_t world, const float* vertices_xyz, int32_t vertex_count, float density);
-  pxw_body_t pxwCreateDynamicConvexMesh(pxw_world_t world, const float* vertices_xyz, int32_t vertex_count, float density);
+pxw_body_t pxwCreateCompound(pxw_world_t world, int32_t mode, const float* position_xyz,
+                             const float* rotation_xyzw, const pxw_compound_shape_desc_t* shapes,
+                             int32_t shape_count, float density);
 int32_t pxwDestroyWorld(pxw_world_t world);
 int32_t pxwGetLastError(void);
 

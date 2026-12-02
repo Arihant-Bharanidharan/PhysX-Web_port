@@ -40,7 +40,27 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
   {
     id: "wasm.simple-extended-cabi", label: "SIMPLE mesh cooking, materials, filtering, overlap and joints",
     backend: "cpu-wasm", source: "bindings/c/pxw_api.h:195-230", gate: "PHYSX_SIMPLE_API_EXTENDED_PARTIAL_PASS",
-    limitation: "Functional scalar-WASM checks cover static/dynamic convex cooking, triangle cooking, real restitution response, collision-filter assignment, overlap hit mapping, and fixed/revolute joint lifecycle. Compound colliders, broader joint configuration and non-WASM implementations are not qualified.", verified: true,
+    limitation: "Functional scalar-WASM checks cover static/dynamic convex cooking, triangle cooking, measured restitution response, filters, overlap, fixed/revolute joint lifecycle, local frames, angular limits and motor drives. Other joint types and non-WASM parity are not qualified.", verified: true,
+  },
+  {
+    id: "wasm.simple-compound", label: "SIMPLE compound box, sphere and capsule colliders",
+    backend: "cpu-wasm", source: "bindings/c/pxw_api.h:43", gate: "PHYSX_SIMPLE_COMPOUND_PASS",
+    limitation: "Public scalar-WASM tests verify child ray/batch-ray/sweep/overlap queries, aggregate mass/inertia, whole-actor movement, material/filter/trigger operations and invalid-input rejection. Other backend parity is unqualified.", verified: true,
+  },
+  {
+    id: "wasm.simple-revolute-controls", label: "SIMPLE joint frames, revolute limits and motor drive",
+    backend: "cpu-wasm", source: "bindings/c/pxw_api.cpp:508", gate: "PHYSX_SIMPLE_JOINTS_PASS",
+    limitation: "Public scalar-WASM tests verify frame round-trips, driven motion, angular limit enforcement, wrong-kind rejection and fixed-joint frame handling. Other joint types and backend parity are not qualified.", verified: true,
+  },
+  {
+    id: "wasm.simple-material-filter-response", label: "SIMPLE material and collision-filter numerical response",
+    backend: "cpu-wasm", source: "bindings/c/pxw_api.cpp:52", gate: "PHYSX_SIMPLE_MATERIALS_FILTER_PASS",
+    limitation: "Public scalar-WASM tests compare friction-dependent sliding and filtered versus colliding contact trajectories.", verified: true,
+  },
+  {
+    id: "wasm.simple-api-complete", label: "SIMPLE API scalar-WASM qualification",
+    backend: "cpu-wasm", source: "bindings/c/pxw_api.h:195", gate: "PHYSX_SIMPLE_API_COMPLETE_PASS",
+    limitation: "The aggregate gate exercises packaged Node execution, mesh/material/filter/query behavior, compound bodies, joint frames/drives, and 21 body controls. It does not claim WebGPU/native parity.", verified: true,
   },
 
   // ---- WebGPU core ---------------------------------------------------------
@@ -542,6 +562,26 @@ export const FRESHLY_EXECUTED_GATES: readonly ExecutedVerification[] = Object.fr
     evidence: "scripts/verify-simple-extended.mjs#PHYSX_SIMPLE_API_EXTENDED_PARTIAL_PASS",
   },
   {
+    kind: "gate",
+    marker: "PHYSX_SIMPLE_COMPOUND_PASS",
+    evidence: "scripts/verify-simple-compound.mjs#PHYSX_SIMPLE_COMPOUND_PASS",
+  },
+  {
+    kind: "gate",
+    marker: "PHYSX_SIMPLE_JOINTS_PASS",
+    evidence: "scripts/verify-simple-joints.mjs#PHYSX_SIMPLE_JOINTS_PASS",
+  },
+  {
+    kind: "gate",
+    marker: "PHYSX_SIMPLE_MATERIALS_FILTER_PASS",
+    evidence: "scripts/verify-simple-materials-filter.mjs#PHYSX_SIMPLE_MATERIALS_FILTER_PASS",
+  },
+  {
+    kind: "gate",
+    marker: "PHYSX_SIMPLE_API_COMPLETE_PASS",
+    evidence: "scripts/verify-simple-api-complete.mjs#PHYSX_SIMPLE_API_COMPLETE_PASS",
+  },
+  {
     kind: "selftest",
     marker: null,
     evidence: "scripts/verify-node-wasm.mjs#public native discovery does not invent device availability",
@@ -561,7 +601,7 @@ export const KNOWN_LIMITATIONS: readonly string[] = Object.freeze([
   "JACOBIAN, reactors, PFR/CSTR and SENSITIVITY are advertised only by CANTERA_ORACLE (0x1fdf), which is Node-only by default.",
   "The proposed 0x2000 device-buffer-ABI bit is NOT defined in the C header and NOT implemented; this binding marshals host SoA buffers only.",
   "WebGPU SIMPLE sessions support addSphere/addGroundPlane only; addBox, addCapsule and setVelocity raise CapabilityError because the WebGPU createBody descriptor does not accept those shapes/velocity writes.",
-  "The complete SIMPLE API is not qualified: scalar-WASM now exposes verified convex/triangle cooking, physics materials, collision filters, sphere overlap, fixed/revolute joints and 21 body controls. Compound colliders, additional joint controls and parity on WebGPU/native remain incomplete; PHYSX_SIMPLE_API_COMPLETE_PASS is withheld.",
+  "SIMPLE qualification is backend-scoped: scalar-WASM has focused tests for 21 rigid-body controls, static/dynamic mesh cooking, compound colliders, materials, filters, overlap, fixed/revolute frames, angular limits and motor drives. Other PhysX joint types and WebGPU/native parity remain backend-specific and unqualified.",
   "WebGPU simulate() enforces a fixed timestep: an explicit dt other than the scene timestep is rejected rather than silently changed.",
   "Node WASM reads the packaged co-located binary with fs and automatically initializes the real upstream glue; wasmFactory and wasmBinary remain explicit overrides.",
   "Native CUDA artifact discovery reports on-disk files only. A real nativeHost remains required to initialize execution and is the authority for CUDA driver/device capabilities; discovery never launches a native binary.",
@@ -582,7 +622,7 @@ export const KNOWN_LIMITATIONS: readonly string[] = Object.freeze([
   "Full legacy regression: NOT RUN. No unqualified PASS is inferred from a public symbol resolving.",
 
   // ---- Full Limitations Audit: individually recorded unresolved routes ----
-  "The PhysX.joints advanced module does not yet expose the full typed joint surface. Scalar-WASM SIMPLE exposes only fixed and revolute creation/destruction; drives, frames and other joint types remain unavailable there.",
+  "The PhysX.joints advanced module does not yet expose the full typed joint surface. Scalar-WASM SIMPLE exposes fixed/revolute construction and disposal, local frames, revolute limits and a velocity motor; other joint types remain unavailable through SIMPLE.",
   "vehicles.status is MISSING BINDING on cpu-wasm: no typed vehicle controller binding is exposed in the browser package.",
   "destruction.status is BACKEND UNSUPPORTED on native-cuda: Blast is a native SDK with no verified browser gate.",
   "effects.hardwareRayTracing is BACKEND UNSUPPORTED on webgpu: no RTX/DXR backend is implemented or measured; symbol resolution alone is not evidence.",
@@ -630,6 +670,10 @@ export const GATE_MARKERS: readonly string[] = Object.freeze([
   "PHYSX_NODE_AUTOMATIC_WASM_PASS",
   "PHYSX_WASM_SIMPLE_CONTROLS_PASS",
   "PHYSX_SIMPLE_API_EXTENDED_PARTIAL_PASS",
+  "PHYSX_SIMPLE_COMPOUND_PASS",
+  "PHYSX_SIMPLE_JOINTS_PASS",
+  "PHYSX_SIMPLE_MATERIALS_FILTER_PASS",
+  "PHYSX_SIMPLE_API_COMPLETE_PASS",
   "PHYSX_M31_1_RENDERING_INTEGRATION_PASS",
   "PHYSX_M31_2_AUXILIARY_ENGINE_PASS",
   "PHYSX_M31_4_ULTRA_SHOWCASE_PASS",

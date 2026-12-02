@@ -13,6 +13,8 @@ import type { WasmGlueModule } from "./loader.js";
 import type {
   BackendReport,
   ConvexMeshDesc,
+  CompoundBodyDesc,
+  CompoundShapeDesc,
   TriangleMeshDesc,
   BodyDesc,
   BodyHandle,
@@ -24,6 +26,9 @@ import type {
   PhysicsSession,
   Quat,
   JointHandle,
+  JointPose,
+  RevoluteJointConfig,
+  RevoluteJointState,
   MaterialHandle,
   OverlapResult,
   PhysicsMaterialDesc,
@@ -42,6 +47,10 @@ type NativeFn = (...args: number[]) => number;
  *  or a float, all passed as WASM numbers. */
 function nums(count: number): string[] {
   return Array.from({ length: count }, () => "number");
+}
+
+function finiteTuple(values: readonly number[] | undefined, length: number): values is readonly number[] {
+  return values !== undefined && values.length === length && values.every(Number.isFinite);
 }
 
 function describe(error: unknown): string {
@@ -137,6 +146,8 @@ export class WasmSession implements PhysicsSession {
   private readonly getBodyStates: NativeFn;
   private readonly setBodyLinearVelocity: NativeFn;
   private readonly raycastWorld: NativeFn;
+  private readonly raycastBatchAbi: NativeFn;
+  private readonly sweepSphereAbi: NativeFn;
   private readonly serializedWorldSize: NativeFn;
   private readonly serializeWorld: NativeFn;
   private readonly deserializeWorld: NativeFn;
@@ -165,6 +176,7 @@ export class WasmSession implements PhysicsSession {
   private readonly setBodyTrigger: NativeFn;
   private readonly createConvexMesh: NativeFn;
   private readonly createDynamicConvexMesh: NativeFn;
+  private readonly createCompoundAbi: NativeFn;
   private readonly createMaterialAbi: NativeFn;
   private readonly destroyMaterialAbi: NativeFn;
   private readonly setBodyMaterialAbi: NativeFn;
@@ -172,6 +184,10 @@ export class WasmSession implements PhysicsSession {
   private readonly overlapSphereAbi: NativeFn;
   private readonly createFixedJointAbi: NativeFn;
   private readonly createRevoluteJointAbi: NativeFn;
+  private readonly setJointLocalPoseAbi: NativeFn;
+  private readonly getJointLocalPoseAbi: NativeFn;
+  private readonly configureRevoluteJointAbi: NativeFn;
+  private readonly getRevoluteJointStateAbi: NativeFn;
   private readonly destroyJointAbi: NativeFn;
 
   constructor(module: WasmModuleLike, detail: BackendReport, gravity: Vec3) {
@@ -189,6 +205,8 @@ export class WasmSession implements PhysicsSession {
     this.getBodyStates = bind(module, "pxwGetBodyStates", ["number", "number", "number"]);
     this.setBodyLinearVelocity = bind(module, "pxwSetBodyLinearVelocity", ["number", "number", "number", "number"]);
     this.raycastWorld = bind(module, "pxwRaycast", ["number", "number", "number", "number", "number"]);
+    this.raycastBatchAbi = bind(module, "pxwRaycastBatch", nums(6));
+    this.sweepSphereAbi = bind(module, "pxwSweepSphere", nums(6));
     this.serializedWorldSize = bind(module, "pxwGetSerializedWorldSize", ["number"]);
     this.serializeWorld = bind(module, "pxwSerializeWorld", ["number", "number", "number"]);
     this.deserializeWorld = bind(module, "pxwDeserializeWorld", ["number", "number", "number"]);
@@ -216,6 +234,7 @@ export class WasmSession implements PhysicsSession {
     this.setBodyTrigger = bind(module, "pxwSetBodyTrigger", nums(3));
     this.createConvexMesh = bind(module, "pxwCreateConvexMesh", nums(3));
     this.createDynamicConvexMesh = bind(module, "pxwCreateDynamicConvexMesh", nums(4));
+    this.createCompoundAbi = bind(module, "pxwCreateCompound", nums(7));
     this.createMaterialAbi = bind(module, "pxwCreateMaterial", nums(4));
     this.destroyMaterialAbi = bind(module, "pxwDestroyMaterial", nums(2));
     this.setBodyMaterialAbi = bind(module, "pxwSetBodyMaterial", nums(3));
@@ -223,6 +242,10 @@ export class WasmSession implements PhysicsSession {
     this.overlapSphereAbi = bind(module, "pxwOverlapSphere", nums(4));
     this.createFixedJointAbi = bind(module, "pxwCreateFixedJoint", nums(3));
     this.createRevoluteJointAbi = bind(module, "pxwCreateRevoluteJoint", nums(3));
+    this.setJointLocalPoseAbi = bind(module, "pxwSetJointLocalPose", nums(5));
+    this.getJointLocalPoseAbi = bind(module, "pxwGetJointLocalPose", nums(5));
+    this.configureRevoluteJointAbi = bind(module, "pxwConfigureRevoluteJoint", nums(9));
+    this.getRevoluteJointStateAbi = bind(module, "pxwGetRevoluteJointState", nums(3));
     this.destroyJointAbi = bind(module, "pxwDestroyJoint", nums(2));
     this.world = this.createWorld(gravity[0], gravity[1], gravity[2]);
     if (!this.world) throw new CapabilityError("wasm.world", "pxwCreateWorld returned a null world handle");
@@ -342,6 +365,63 @@ export class WasmSession implements PhysicsSession {
     );
     if (!body) throw new CapabilityError("wasm.addCapsule", "pxwCreateCapsule returned a null body handle");
     return this.handles.create(body, "capsule");
+  }
+
+  async addCompound(desc: CompoundBodyDesc): Promise<BodyHandle> {
+    this.assertAlive();
+    if (!desc.shapes || typeof desc.shapes.length !== "number" || desc.shapes.length < 1 || desc.shapes.length > 256) {
+      throw new CapabilityError("wasm.addCompound", "shapes must contain 1..256 primitive descriptors");
+    }
+    const finiteTuple = (v: readonly number[], n: number): boolean => v.length === n && v.every(Number.isFinite);
+    const basePosition = desc.position ?? [0, 0, 0];
+    const baseRotation = desc.rotation ?? [0, 0, 0, 1];
+    const baseRotationNorm2 = baseRotation.reduce((sum, value) => sum + value * value, 0);
+    const mode = desc.mode ?? "dynamic";
+    if (!finiteTuple(basePosition, 3) || !finiteTuple(baseRotation, 4) ||
+        !Number.isFinite(baseRotationNorm2) || baseRotationNorm2 <= 1e-12 ||
+        !Object.prototype.hasOwnProperty.call(MODE, mode)) {
+      throw new CapabilityError("wasm.addCompound", "body pose must be finite with a nonzero quaternion, and mode must be static, dynamic or kinematic");
+    }
+    const shapeList = desc.shapes as readonly CompoundShapeDesc[];
+    for (const shape of shapeList) {
+      if (!shape || typeof shape !== "object") throw new CapabilityError("wasm.addCompound", "every shape must be an object descriptor");
+      const position = shape.position ?? [0, 0, 0];
+      const rotation = shape.rotation ?? [0, 0, 0, 1];
+      const rotationNorm2 = rotation.reduce((sum, value) => sum + value * value, 0);
+      if (!finiteTuple(position, 3) || !finiteTuple(rotation, 4) ||
+          !Number.isFinite(rotationNorm2) || rotationNorm2 <= 1e-12) {
+        throw new CapabilityError("wasm.addCompound", "local poses must contain finite xyz and nonzero xyzw values");
+      }
+      if (shape.type === "box") {
+        if (!finiteTuple(shape.halfExtents, 3) || shape.halfExtents.some((x) => !(x > 0))) throw new CapabilityError("wasm.addCompound", "box half-extents must be finite and positive");
+      } else if (shape.type === "sphere") {
+        if (!(shape.radius > 0) || !Number.isFinite(shape.radius)) throw new CapabilityError("wasm.addCompound", "sphere radius must be finite and positive");
+      } else if (shape.type === "capsule") {
+        if (!(shape.radius > 0) || !(shape.halfHeight >= 0) || !Number.isFinite(shape.radius) || !Number.isFinite(shape.halfHeight)) throw new CapabilityError("wasm.addCompound", "capsule radius must be positive and half-height nonnegative");
+      } else throw new CapabilityError("wasm.addCompound", "shape type must be box, sphere or capsule");
+    }
+    const density = desc.density ?? 1;
+    if (!(density > 0) || !Number.isFinite(density)) throw new CapabilityError("wasm.addCompound", "density must be finite and positive");
+    const pointer = this.scratch(28 + desc.shapes.length * 44);
+    try {
+      const floats = this.heapF32(); const words = this.heapU32();
+      const position = basePosition; const rotation = baseRotation;
+      for (let i = 0; i < 3; i += 1) floats[pointer / 4 + i] = position[i];
+      for (let i = 0; i < 4; i += 1) floats[pointer / 4 + 3 + i] = rotation[i];
+      const shapesPointer = pointer + 28;
+      shapeList.forEach((shape, index) => {
+        const base = shapesPointer / 4 + index * 11;
+        words[base] = shape.type === "box" ? 0 : shape.type === "sphere" ? 1 : 2;
+        const dimensions = shape.type === "box" ? shape.halfExtents : shape.type === "sphere" ? [shape.radius, 0, 0] : [shape.radius, shape.halfHeight, 0];
+        const localPosition = shape.position ?? [0, 0, 0]; const localRotation = shape.rotation ?? [0, 0, 0, 1];
+        for (let i = 0; i < 3; i += 1) { floats[base + 1 + i] = dimensions[i]; floats[base + 4 + i] = localPosition[i]; }
+        for (let i = 0; i < 4; i += 1) floats[base + 7 + i] = localRotation[i];
+      });
+      const raw = this.createCompoundAbi(this.world, MODE[mode], pointer, pointer + 12,
+        shapesPointer, shapeList.length, density);
+      if (!raw) throw new CapabilityError("wasm.addCompound", "PhysX compound creation failed");
+      return this.handles.create(raw, "compound");
+    } finally { this.releaseScratch(pointer); }
   }
 
   async addGroundPlane(desc: Partial<BodyDesc> = {}): Promise<BodyHandle> {
@@ -497,6 +577,59 @@ export class WasmSession implements PhysicsSession {
 
   async createRevoluteJoint(first: BodyHandle, second: BodyHandle): Promise<JointHandle> {
     this.assertAlive(); return this.createJoint(this.createRevoluteJointAbi, first, second, "createRevoluteJoint");
+  }
+
+  async setJointLocalPose(joint: JointHandle, actorIndex: 0 | 1, pose: JointPose): Promise<void> {
+    this.assertAlive();
+    if ((actorIndex !== 0 && actorIndex !== 1) || !finiteTuple(pose?.position, 3) || !finiteTuple(pose?.rotation, 4) ||
+        pose.rotation.reduce((sum, value) => sum + value * value, 0) <= 1e-12) {
+      throw new CapabilityError("wasm.setJointLocalPose", "actor index must be 0 or 1 and pose must contain finite xyz/xyzw with a nonzero quaternion");
+    }
+    const pointer = this.scratch(28);
+    try {
+      this.writeVec3(pointer, pose.position, "wasm.setJointLocalPose");
+      this.writeQuat(pointer + 12, pose.rotation, "wasm.setJointLocalPose");
+      this.assertResult("wasm.setJointLocalPose", this.setJointLocalPoseAbi(
+        this.world, this.jointHandles.get(joint), actorIndex, pointer, pointer + 12));
+    } finally { this.releaseScratch(pointer); }
+  }
+
+  async getJointLocalPose(joint: JointHandle, actorIndex: 0 | 1): Promise<JointPose> {
+    this.assertAlive();
+    if (actorIndex !== 0 && actorIndex !== 1) throw new CapabilityError("wasm.getJointLocalPose", "actor index must be 0 or 1");
+    const pointer = this.scratch(28);
+    try {
+      this.assertResult("wasm.getJointLocalPose", this.getJointLocalPoseAbi(
+        this.world, this.jointHandles.get(joint), actorIndex, pointer, pointer + 12));
+      const floats = this.heapF32(); const base = pointer / 4;
+      return Object.freeze({
+        position: Object.freeze([floats[base] ?? 0, floats[base + 1] ?? 0, floats[base + 2] ?? 0]) as unknown as Vec3,
+        rotation: Object.freeze([floats[base + 3] ?? 0, floats[base + 4] ?? 0, floats[base + 5] ?? 0, floats[base + 6] ?? 1]) as unknown as Quat,
+      });
+    } finally { this.releaseScratch(pointer); }
+  }
+
+  async configureRevoluteJoint(joint: JointHandle, config: RevoluteJointConfig): Promise<void> {
+    this.assertAlive();
+    if (!config || !Number.isFinite(config.lowerAngle) || !Number.isFinite(config.upperAngle) || config.lowerAngle > config.upperAngle ||
+        !Number.isFinite(config.driveVelocity) || !Number.isFinite(config.driveForceLimit) || config.driveForceLimit < 0 ||
+        !Number.isFinite(config.driveGearRatio) || config.driveGearRatio < 0 ||
+        typeof config.limitEnabled !== "boolean" || typeof config.driveEnabled !== "boolean") {
+      throw new CapabilityError("wasm.configureRevoluteJoint", "invalid angular limit or drive configuration");
+    }
+    this.assertResult("wasm.configureRevoluteJoint", this.configureRevoluteJointAbi(
+      this.world, this.jointHandles.get(joint), config.lowerAngle, config.upperAngle, config.limitEnabled ? 1 : 0,
+      config.driveVelocity, config.driveForceLimit, config.driveGearRatio, config.driveEnabled ? 1 : 0));
+  }
+
+  async getRevoluteJointState(joint: JointHandle): Promise<RevoluteJointState> {
+    this.assertAlive();
+    const pointer = this.scratch(8);
+    try {
+      this.assertResult("wasm.getRevoluteJointState", this.getRevoluteJointStateAbi(this.world, this.jointHandles.get(joint), pointer));
+      const floats = this.heapF32(); const base = pointer / 4;
+      return Object.freeze({ angle: floats[base] ?? 0, velocity: floats[base + 1] ?? 0 });
+    } finally { this.releaseScratch(pointer); }
   }
 
   async destroyJoint(joint: JointHandle): Promise<void> {
@@ -716,6 +849,21 @@ export class WasmSession implements PhysicsSession {
     }
   }
 
+  private readQueryHit(pointer: number): QueryHit {
+    const floats = this.heapF32();
+    const words = this.heapU32();
+    const base = pointer / 4;
+    const cValue = words[base + 1] ?? 0;
+    const handle = this.cValueToHandle().get(cValue);
+    return {
+      hit: (words[base] ?? 0) !== 0,
+      body: handle?.id ?? cValue,
+      position: [floats[base + 2] ?? 0, floats[base + 3] ?? 0, floats[base + 4] ?? 0],
+      normal: [floats[base + 5] ?? 0, floats[base + 6] ?? 0, floats[base + 7] ?? 0],
+      distance: floats[base + 8] ?? 0,
+    };
+  }
+
   async raycast(from: Vec3, to: Vec3): Promise<QueryHit | null> {
     this.assertAlive();
     const delta: Vec3 = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
@@ -727,7 +875,6 @@ export class WasmSession implements PhysicsSession {
     const hitPtr = directionPtr + 12;
     try {
       const floats = this.heapF32();
-      const words = this.heapU32();
       floats[originPtr / 4 + 0] = from[0];
       floats[originPtr / 4 + 1] = from[1];
       floats[originPtr / 4 + 2] = from[2];
@@ -736,19 +883,58 @@ export class WasmSession implements PhysicsSession {
       floats[directionPtr / 4 + 2] = delta[2] / distance;
       const didHit = this.raycastWorld(this.world, originPtr, directionPtr, distance, hitPtr);
       if (!didHit) return null;
-      const base = hitPtr / 4;
-      const cValue = words[base + 1] ?? 0;
-      const handle = this.cValueToHandle().get(cValue);
-      return {
-        hit: (words[base] ?? 0) !== 0,
-        body: handle?.id ?? cValue,
-        position: [floats[base + 2] ?? 0, floats[base + 3] ?? 0, floats[base + 4] ?? 0],
-        normal: [floats[base + 5] ?? 0, floats[base + 6] ?? 0, floats[base + 7] ?? 0],
-        distance: floats[base + 8] ?? 0,
-      };
+      return this.readQueryHit(hitPtr);
     } finally {
       this.releaseScratch(originPtr);
     }
+  }
+
+  async raycastBatch(origins: readonly Vec3[], directions: readonly Vec3[], maxDistance: number): Promise<readonly QueryHit[]> {
+    this.assertAlive();
+    if (!Array.isArray(origins) || !Array.isArray(directions) || origins.length !== directions.length ||
+        !Number.isFinite(maxDistance) || maxDistance <= 0) {
+      throw new CapabilityError("wasm.raycastBatch", "origin and direction arrays must have the same length and maxDistance must be finite and positive");
+    }
+    const count = origins.length;
+    if (count === 0) return Object.freeze([]);
+    const vectorsBytes = count * 12;
+    const hitBytes = count * HIT_WORDS * 4;
+    const pointer = this.scratch(vectorsBytes * 2 + hitBytes);
+    const originsPtr = pointer;
+    const directionsPtr = pointer + vectorsBytes;
+    const hitsPtr = directionsPtr + vectorsBytes;
+    try {
+      for (let index = 0; index < count; index += 1) {
+        const origin = origins[index]; const direction = directions[index];
+        if (!origin || !direction || !origin.every(Number.isFinite) || !direction.every(Number.isFinite) ||
+            direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2] <= 1e-12) {
+          throw new CapabilityError("wasm.raycastBatch", `ray ${index} must contain finite xyz values and a nonzero direction`);
+        }
+        this.writeVec3(originsPtr + index * 12, origin, "wasm.raycastBatch");
+        this.writeVec3(directionsPtr + index * 12, direction, "wasm.raycastBatch");
+      }
+      this.assertResult("wasm.raycastBatch", this.raycastBatchAbi(this.world, originsPtr, directionsPtr, maxDistance, count, hitsPtr));
+      const result = Array.from({ length: count }, (_, index) => this.readQueryHit(hitsPtr + index * HIT_WORDS * 4));
+      return Object.freeze(result);
+    } finally { this.releaseScratch(pointer); }
+  }
+
+  async sweepSphere(origin: Vec3, direction: Vec3, maxDistance: number, radius: number): Promise<QueryHit | null> {
+    this.assertAlive();
+    if (!finiteTuple(origin, 3) || !finiteTuple(direction, 3) ||
+        direction.reduce((sum, value) => sum + value * value, 0) <= 1e-12 ||
+        !Number.isFinite(maxDistance) || maxDistance <= 0 || !Number.isFinite(radius) || radius <= 0) {
+      throw new CapabilityError("wasm.sweepSphere", "origin/direction must be finite with a nonzero direction; distance and radius must be finite and positive");
+    }
+    const pointer = this.scratch(24 + HIT_WORDS * 4);
+    const directionPtr = pointer + 12;
+    const hitPtr = directionPtr + 12;
+    try {
+      this.writeVec3(pointer, origin, "wasm.sweepSphere");
+      this.writeVec3(directionPtr, direction, "wasm.sweepSphere");
+      this.assertResult("wasm.sweepSphere", this.sweepSphereAbi(this.world, radius, pointer, directionPtr, maxDistance, hitPtr));
+      return this.readQueryHit(hitPtr);
+    } finally { this.releaseScratch(pointer); }
   }
 
   private snapshotBytes(): Uint8Array {

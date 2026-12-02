@@ -66,7 +66,7 @@ import * as project from "./project.js";
 import * as chemistry from "./chemistry.js";
 
 import type {
-  ConvexMeshDesc, JointHandle, MaterialHandle, NativeAuthoringHost, PhysicsMaterialDesc,
+  CompoundBodyDesc, ConvexMeshDesc, JointHandle, JointPose, RevoluteJointConfig, MaterialHandle, NativeAuthoringHost, PhysicsMaterialDesc,
   PhysicsOptions, PhysicsSession, TriangleMeshDesc, Vec3,
 } from "./types.js";
 
@@ -226,6 +226,7 @@ const simpleRoutes = Object.freeze({
   addCapsule: (session: PhysicsSession, desc: AnyRecord) => session.addCapsule(desc as any),
   addTriangleMesh: (session: PhysicsSession, desc: TriangleMeshDesc) => simpleFeature(session, "addTriangleMesh", desc),
   addConvexMesh: (session: PhysicsSession, desc: ConvexMeshDesc) => simpleFeature(session, "addConvexMesh", desc),
+  addCompound: (session: PhysicsSession, desc: CompoundBodyDesc) => simpleFeature(session, "addCompound", desc),
   addGround: (session: PhysicsSession, desc: AnyRecord = {}) => session.addGroundPlane(desc as any),
   /** Backend-scoped controls call the real backend route when available and
    *  otherwise fail with a capability error; no JS physics fallback exists. */
@@ -263,10 +264,16 @@ const simpleRoutes = Object.freeze({
   overlapSphere: (session: PhysicsSession, center: Vec3, radius: number) => simpleFeature(session, "overlapSphere", center, radius),
   createFixedJoint: (session: PhysicsSession, first: AnyRecord, second: AnyRecord) => simpleFeature(session, "createFixedJoint", first, second),
   createRevoluteJoint: (session: PhysicsSession, first: AnyRecord, second: AnyRecord) => simpleFeature(session, "createRevoluteJoint", first, second),
+  setJointLocalPose: (session: PhysicsSession, joint: JointHandle, actorIndex: 0 | 1, pose: JointPose) => simpleFeature(session, "setJointLocalPose", joint, actorIndex, pose),
+  getJointLocalPose: (session: PhysicsSession, joint: JointHandle, actorIndex: 0 | 1) => simpleFeature(session, "getJointLocalPose", joint, actorIndex),
+  configureRevoluteJoint: (session: PhysicsSession, joint: JointHandle, config: RevoluteJointConfig) => simpleFeature(session, "configureRevoluteJoint", joint, config),
+  getRevoluteJointState: (session: PhysicsSession, joint: JointHandle) => simpleFeature(session, "getRevoluteJointState", joint),
   destroyJoint: (session: PhysicsSession, joint: JointHandle) => simpleFeature(session, "destroyJoint", joint),
   step: (session: PhysicsSession, dt?: number) => session.step(dt),
   getBodies: (session: PhysicsSession) => session.getBodies(),
   raycast: (session: PhysicsSession, from: Vec3, to: Vec3) => session.raycast(from, to),
+  raycastBatch: (session: PhysicsSession, origins: readonly Vec3[], directions: readonly Vec3[], maxDistance: number) => simpleFeature(session, "raycastBatch", origins, directions, maxDistance),
+  sweepSphere: (session: PhysicsSession, origin: Vec3, direction: Vec3, maxDistance: number, radius: number) => simpleFeature(session, "sweepSphere", origin, direction, maxDistance, radius),
   gpuTelemetry: (session: PhysicsSession) => session.getGpuTelemetry?.() ?? {
     backend: session.backend, operation: null, gpuTimingSupported: false,
     gpuExecutionMs: null, gpuCompletionLatencyMs: null, gpuOwnedBufferBytes: null,
@@ -317,17 +324,29 @@ const rigidRoutes = Object.freeze({
   addBox: (session: PhysicsSession, desc: AnyRecord) => session.addBox(desc as any),
   addSphere: (session: PhysicsSession, desc: AnyRecord) => session.addSphere(desc as any),
   addCapsule: (session: PhysicsSession, desc: AnyRecord) => session.addCapsule(desc as any),
+  addTriangleMesh: (session: PhysicsSession, desc: TriangleMeshDesc) => simpleFeature(session, "addTriangleMesh", desc),
+  addConvexMesh: (session: PhysicsSession, desc: ConvexMeshDesc) => simpleFeature(session, "addConvexMesh", desc),
+  addCompound: (session: PhysicsSession, desc: CompoundBodyDesc) => simpleFeature(session, "addCompound", desc),
   addGround: (session: PhysicsSession, desc: AnyRecord = {}) => session.addGroundPlane(desc as any),
   remove: (session: PhysicsSession, handle: Parameters<PhysicsSession["removeBody"]>[0]) =>
     session.removeBody(handle),
   setVelocity: (session: PhysicsSession, handle: Parameters<PhysicsSession["setVelocity"]>[0], v: Vec3) =>
     session.setVelocity(handle, v),
+  createFixedJoint: (session: PhysicsSession, first: AnyRecord, second: AnyRecord) => simpleFeature(session, "createFixedJoint", first, second),
+  createRevoluteJoint: (session: PhysicsSession, first: AnyRecord, second: AnyRecord) => simpleFeature(session, "createRevoluteJoint", first, second),
+  setJointLocalPose: (session: PhysicsSession, joint: JointHandle, actorIndex: 0 | 1, pose: JointPose) => simpleFeature(session, "setJointLocalPose", joint, actorIndex, pose),
+  getJointLocalPose: (session: PhysicsSession, joint: JointHandle, actorIndex: 0 | 1) => simpleFeature(session, "getJointLocalPose", joint, actorIndex),
+  configureRevoluteJoint: (session: PhysicsSession, joint: JointHandle, config: RevoluteJointConfig) => simpleFeature(session, "configureRevoluteJoint", joint, config),
+  getRevoluteJointState: (session: PhysicsSession, joint: JointHandle) => simpleFeature(session, "getRevoluteJointState", joint),
+  destroyJoint: (session: PhysicsSession, joint: JointHandle) => simpleFeature(session, "destroyJoint", joint),
   getBodies: (session: PhysicsSession) => session.getBodies(),
   step: (session: PhysicsSession, dt?: number) => session.step(dt),
 });
 
 const collisionRoutes = Object.freeze({
   raycast: (session: PhysicsSession, from: Vec3, to: Vec3) => session.raycast(from, to),
+  raycastBatch: (session: PhysicsSession, origins: readonly Vec3[], directions: readonly Vec3[], maxDistance: number) => simpleFeature(session, "raycastBatch", origins, directions, maxDistance),
+  sweepSphere: (session: PhysicsSession, origin: Vec3, direction: Vec3, maxDistance: number, radius: number) => simpleFeature(session, "sweepSphere", origin, direction, maxDistance, radius),
   broadphaseReference: (): Promise<AnyRecord> => rawModules.broadphaseReference(),
 });
 
