@@ -6,9 +6,12 @@ const output = document.getElementById("out");
 const status = document.getElementById("status");
 const telemetry = document.getElementById("tele");
 const CHEM_HEADLESS = new URLSearchParams(location.search).has("chem_headless");
-const PASS = CHEM_HEADLESS ? "PHYSX_M30_GPU_CHEMISTRY_PASS" : "M30_NAVIER_STOKES_FLUIDS_PASS";
-const FAIL = CHEM_HEADLESS ? "PHYSX_M30_GPU_CHEMISTRY_FAIL" : "M30_NAVIER_STOKES_FLUIDS_FAIL";
-const HEADLESS = CHEM_HEADLESS || new URLSearchParams(location.search).has("m30_headless");
+const CHEM_DEVICE_BUFFER_ONLY = new URLSearchParams(location.search).has("chemabi_headless");
+const PASS = CHEM_DEVICE_BUFFER_ONLY ? "PHYSX_CHEM_DEVICE_BUFFER_ABI_PASS" :
+  CHEM_HEADLESS ? "PHYSX_M30_GPU_CHEMISTRY_PASS" : "M30_NAVIER_STOKES_FLUIDS_PASS";
+const FAIL = CHEM_DEVICE_BUFFER_ONLY ? "PHYSX_CHEM_DEVICE_BUFFER_ABI_FAIL" :
+  CHEM_HEADLESS ? "PHYSX_M30_GPU_CHEMISTRY_FAIL" : "M30_NAVIER_STOKES_FLUIDS_FAIL";
+const HEADLESS = CHEM_HEADLESS || CHEM_DEVICE_BUFFER_ONLY || new URLSearchParams(location.search).has("m30_headless");
 let count = 0, passed = 0;
 const failures = [], notes = [];
 function log(m) { if (output) output.textContent += `${m}\n`; }
@@ -44,7 +47,7 @@ async function runChemHeadless() {
   if (output) output.textContent = "";
   try {
     backend = await requestWebGPUBackend({ powerPreference: "high-performance" });
-    await runChemistryGate(backend, { test, note });
+    await runChemistryGate(backend, { test, note, deviceBufferOnly: CHEM_DEVICE_BUFFER_ONLY });
     await backend.destroy(); backend = null;
     output.textContent = [
       failures.length ? FAIL : PASS,
@@ -86,4 +89,4 @@ async function runInteractive() {
   try { await fluid.step(1/60); render(fluid.getDiagnostics()); }
   catch (e) { status.textContent = `Init failed: ${e}`; }
 }
-if (CHEM_HEADLESS) runChemHeadless(); else if (HEADLESS) runHeadless(); else runInteractive();
+if (CHEM_HEADLESS || CHEM_DEVICE_BUFFER_ONLY) runChemHeadless(); else if (HEADLESS) runHeadless(); else runInteractive();

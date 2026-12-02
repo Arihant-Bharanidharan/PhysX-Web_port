@@ -15,7 +15,7 @@ and full API reunification are not complete.
 | C3 Native CPU and CUDA | **PARTIAL** | Node discovery now reports `nvidia-smi` inventory without treating it as PhysX availability: MX450, driver 617.14, 2 GiB. The existing CUDA Driver API gate ran a vector-add kernel on MX450 and verified results. No native PhysX artifact or SDK-owned native world is installed; native CPU initialization, library loading/compatibility, and SDK native-host lifecycle remain unimplemented. `nvcc`/`cl` are absent and Debian WSL2 still returns `Wsl/E_ACCESSDENIED`; no driver changes were made. |
 | C4 GPU telemetry | **PARTIAL — compute and M27 render pass** | M23 query telemetry reports WebGPU compute timestamps, completion, buffer bytes/count and transfers. The M27 gate now passes 22/22 on Intel Gen12LP and measures render-pass GPU time through `PhysX.raw.renderInterop`: direct sample 0.0365 ms GPU / 6.7 ms completion; SDK-route sample 0.0523 ms GPU / 4.6 ms completion. The SDK-route renderer owned 48 B in that sample. Three.js rendering, denoising, reconstruction and SDK CUDA-event telemetry remain unqualified. |
 | C5 Surface chemistry | **NOT COMPLETE** | Surface phases/species, site density, coverage evolution, adsorption/desorption, heterogeneous rates and gas-surface coupling are absent. No Cantera/TChem surface-rate, elemental-conservation or site-conservation reference gate exists; the capability stays withheld. |
-| C6 Device-buffer chemistry ABI | **PARTIAL — WebGPU V1** | Caller-owned WebGPU buffers advance in place and match host-marshalled state in the existing 12/12 real-browser gate. Device-buffer execution measured 0 B state staging and 0 B device-to-host transfer, plus 196 B of control uploads; caller initialization (288 B) is excluded. A follow-up comparison of host-marshalled transfer totals did not complete, and native CUDA device-pointer execution/ownership remains absent. |
+| C6 Device-buffer chemistry ABI | **PARTIAL — WebGPU V1** | Caller-owned WebGPU buffers advance in place and matched host-marshalled state bit-for-bit in a focused real-browser gate (5/5). One equivalent host-marshalled `readState()` transferred 73,728 B; the V1 execution transferred 0 B device-to-host, staged 0 B state and uploaded 196 B of controls (caller initialization of 288 B excluded). Native CUDA device-pointer execution/ownership remains absent. |
 | C7 Atmospheric controls | **PASS — exposed upstream surface** | `PHYSX_ATMOSPHERE_NUMERICAL_CONTROL_PASS` was qualified with nine real framebuffer readbacks. Coefficient updates changed the frame by 125,946 summed channel values; halving LUT dimensions changed it by 103,050; restored settings converged exactly (delta 0, tolerance 256). Cross-context/disk LUT caching and broader spectral validation are not claimed. |
 | C8 Windows and Linux | **PARTIAL** | Windows Node WASM, package use and WebGPU on Intel Gen12LP are verified. No committed-source Debian WSL2 native build or Linux browser test ran because WSL access is denied. Bare-metal Linux and Linux GPU configurations remain unqualified. |
 | C9 Unified SDK | **PARTIAL** | C1/C2 controls, native discovery diagnostics, M23 compute telemetry, M27 RAW render telemetry, atmosphere controls and WebGPU chemistry buffers are registered through the existing `PhysX` facade. Inventory now has 164 entries (91 gate, 47 selftest, 26 none) and registry consistency passes. Native execution, chemistry feature controls, and broader backend-specific declarations/capability alignment remain open. |
@@ -28,6 +28,7 @@ and full API reunification are not complete.
 - C2 variants: `node scripts/verify-wasm-variants.mjs` passed exact trajectory parity and emitted `PHYSX_WASM_SIMD128_PASS` and `PHYSX_WASM_THREADED_PASS`.
 - C3 device inventory: `node scripts/verify-native-device-detection.mjs` passed with MX450/driver details; this does not initialize a PhysX native backend.
 - C4 rendering: `node scripts/m27_headless.mjs examples/webgpu-m27-render-interop 240` passed 22/22 and emitted `M27_RENDER_INTEROP_PASS` on Intel Gen12LP.
+- C6 device buffers: `node scripts/verify_chem_device_buffer_abi.mjs examples/webgpu-m30-fluids 60` passed 5/5 on Intel Gen12LP and emitted `PHYSX_CHEM_DEVICE_BUFFER_ABI_PASS`. It compared exact numerical state and measured 0 B device-buffer D2H versus 73,728 B for host-marshalled readback.
 - API registry: `node scripts/verify-registry-consistency.mjs` passed 9/9.
 - Local commits: C1 `a644ba0`; C2 `dba2419`; C3 device-probe increment `39844bb`; C4 render telemetry `d271b42`. Protected PhysX files remain dirty and unstaged. No push or release was made.
 
@@ -36,8 +37,7 @@ and full API reunification are not complete.
 `PHYSX_M31_C_ABSOLUTE_PASS` remains withheld. The blocking requirements are a
 working SDK-owned native PhysX CPU/CUDA host with lifecycle and compatibility
 checks; surface kinetics validated against upstream reference rates; CUDA
-device-buffer chemistry; denoising/reconstruction and CUDA telemetry; Linux
-build/browser qualification; the missing WebGPU chemistry transfer comparison;
-and remaining C9 declaration/capability integration. The environment lacks
+CUDA device-buffer chemistry; denoising/reconstruction and CUDA telemetry;
+Linux build/browser qualification; and remaining C9 declaration/capability integration. The environment lacks
 `cl`/`nvcc`, and WSL2 access is denied. M33 remains deferred; no V0.1 release,
 push, or publication was attempted.

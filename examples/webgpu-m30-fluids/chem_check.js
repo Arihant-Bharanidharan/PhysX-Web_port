@@ -150,7 +150,7 @@ function newBackend(device, fluid, profile) {
   });
 }
 
-export async function runChemistryGate(backend, { test, note }) {
+export async function runChemistryGate(backend, { test, note, deviceBufferOnly = false }) {
   const device = backend.gpuDevice;
   assert(device && typeof device.createBuffer === "function", "real GPUDevice required");
   note(`GPU adapter: ${backend.device?.vendor ?? "?"}/${backend.device?.architecture ?? "?"} ${backend.device?.description ?? ""}`);
@@ -289,6 +289,13 @@ export async function runChemistryGate(backend, { test, note }) {
       handle.destroy();
     }
   });
+
+  // The focused C6 gate ends here so its independently measured transfer and
+  // numerical-parity result does not wait for the much longer ignition suite.
+  if (deviceBufferOnly) {
+    gpu.destroy();
+    return;
+  }
 
   await test("invalid mechanism is rejected (no silent fallback)", () => {
     const bad = JSON.parse(JSON.stringify(mech)); bad.unsupported = ["reaction 999"];
