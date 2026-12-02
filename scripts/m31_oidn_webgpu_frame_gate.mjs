@@ -11,6 +11,9 @@
 // surface. Both run on ONE shared WebGPU device in a real headless Chrome; all
 // assertions below are Node-side checks of genuine browser telemetry.
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { runBrowserGate } from './m31_browser_gate.mjs';
 
 // Resource-conscious: keep the driver below normal priority for the one
@@ -28,13 +31,51 @@ try {
 const PASS = 'PHYSX_OIDN_WEBGPU_FRAME_PASS';
 const FAIL = 'PHYSX_OIDN_WEBGPU_FRAME_FAIL';
 
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const packageRoot = path.join(repoRoot, 'packages', 'physx-web');
+let exampleRelPath = 'examples/m31-oidn-webgpu-frame';
+let generatedExample = null;
+if (process.env.PHYSX_PACKAGE_DIST) {
+  const buildRoot = path.resolve(packageRoot, 'build');
+  const packageDist = path.resolve(packageRoot, process.env.PHYSX_PACKAGE_DIST);
+  const relToBuild = path.relative(buildRoot, packageDist);
+  if (relToBuild.startsWith('..') || path.isAbsolute(relToBuild)) {
+    throw new Error('PHYSX_PACKAGE_DIST must resolve inside packages/physx-web/build');
+  }
+  const route = `/packages/physx-web/${path.relative(packageRoot, packageDist).split(path.sep).join('/')}/`;
+  generatedExample = path.join(buildRoot, 'm31-oidn-gpu-telemetry-example');
+  const resolvedGeneratedExample = path.resolve(generatedExample);
+  if (!resolvedGeneratedExample.startsWith(buildRoot + path.sep)) {
+    throw new Error('refusing to replace an OIDN example outside package build directory');
+  }
+  const sourceExample = path.join(repoRoot, exampleRelPath);
+  fs.rmSync(resolvedGeneratedExample, { recursive: true, force: true });
+  fs.cpSync(sourceExample, resolvedGeneratedExample, { recursive: true });
+  const indexPath = path.join(resolvedGeneratedExample, 'index.html');
+  const originalIndex = fs.readFileSync(indexPath, 'utf8');
+  if (!originalIndex.includes('/packages/physx-web/dist/')) {
+    throw new Error('OIDN example import map has no package dist mappings to redirect');
+  }
+  fs.writeFileSync(indexPath,
+    originalIndex.replaceAll('/packages/physx-web/dist/', route));
+  exampleRelPath = path.relative(repoRoot, resolvedGeneratedExample).split(path.sep).join('/');
+}
+
 const gate = await runBrowserGate({
   tag: 'm31-oidn-frame-gate',
-  exampleRelPath: 'examples/m31-oidn-webgpu-frame',
+  exampleRelPath,
   passMarker: PASS,
   failMarker: FAIL,
   timeoutMs: 240000,
 });
+if (generatedExample) {
+  const buildRoot = path.resolve(packageRoot, 'build');
+  const resolvedExample = path.resolve(generatedExample);
+  if (!resolvedExample.startsWith(buildRoot + path.sep)) {
+    throw new Error('refusing to remove OIDN example outside package build directory');
+  }
+  fs.rmSync(resolvedExample, { recursive: true, force: true });
+}
 
 console.log('=== M31 OIDN WEBGPU FRAME BROWSER GATE ===');
 console.log(JSON.stringify({
@@ -107,6 +148,13 @@ if (payload) {
   check(Number.isFinite(tel.lastDenoiseMs) && tel.lastDenoiseMs > 0 &&
     Number.isFinite(tel.lastCompleteMs) && tel.lastCompleteMs > 0,
     'denoise and completion times were measured from real calls');
+  check(Number.isFinite(tel.lastOperationToQueueCompletionMs) &&
+    tel.lastOperationToQueueCompletionMs >= tel.lastDenoiseMs &&
+    Number.isFinite(tel.lastQueueDrainMs) && tel.lastQueueDrainMs >= 0 &&
+    tel.queueCompletionUnavailableReason === null,
+    'opt-in GPU queue completion was measured after the real OIDN pass');
+  check(tel.gpuExecutionMs === null && /command encoder/.test(tel.gpuExecutionUnavailableReason),
+    'unsupported OIDN GPU execution timing remains null with its encoder limitation');
   check(tel.colorOnlyFallbacks === 1 && tel.auxInputsUsed === 0,
     'color-only fallback counted; no auxiliary guides were fabricated');
   check(Number.isFinite(oidn.noiseBefore) && oidn.noiseBefore > 0.05 &&

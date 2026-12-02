@@ -243,7 +243,10 @@ async function run() {
     blockers: caps.blockers,
   };
 
-  const denoiser = await PhysX.oidn.createDenoiser({ useAuxiliaryBuffers: false });
+  const denoiser = await PhysX.oidn.createDenoiser({
+    useAuxiliaryBuffers: false,
+    gpuCompletionTelemetry: true,
+  });
   assert(denoiser && typeof denoiser.init === 'function' &&
     typeof denoiser.denoise === 'function',
     'real upstream OIDNDenoiser wrapper constructed (not a stub)');
@@ -291,6 +294,14 @@ async function run() {
     'last genuine progress reached 1.0: ' + oidnTelemetry.lastProgress);
   assert(Number.isFinite(oidnTelemetry.lastDenoiseMs) && oidnTelemetry.lastDenoiseMs > 0,
     'denoise wall time measured from a real call: ' + oidnTelemetry.lastDenoiseMs.toFixed(3) + ' ms');
+  assert(Number.isFinite(oidnTelemetry.lastOperationToQueueCompletionMs) &&
+    oidnTelemetry.lastOperationToQueueCompletionMs >= oidnTelemetry.lastDenoiseMs &&
+    Number.isFinite(oidnTelemetry.lastQueueDrainMs) && oidnTelemetry.lastQueueDrainMs >= 0 &&
+    oidnTelemetry.queueCompletionUnavailableReason === null,
+    'opt-in WebGPU queue completion measured after genuine OIDN work');
+  assert(oidnTelemetry.gpuExecutionMs === null &&
+    /command encoder/.test(oidnTelemetry.gpuExecutionUnavailableReason),
+    'GPU execution time stays null with the upstream encoder limitation stated');
   assert(Number.isFinite(oidnTelemetry.lastCompleteMs) && oidnTelemetry.lastCompleteMs > 0,
     'completion time measured from genuine progress: ' + oidnTelemetry.lastCompleteMs.toFixed(3) + ' ms');
   assert(oidnTelemetry.colorOnlyFallbacks === 1 && oidnTelemetry.auxInputsUsed === 0,
@@ -315,6 +326,8 @@ async function run() {
   note('OIDN_FRAME|mode=' + oidnStatus.mode + '|model=' + oidnStatus.model +
     '|progressEvents=' + oidnTelemetry.progressEvents +
     '|lastDenoiseMs=' + oidnTelemetry.lastDenoiseMs.toFixed(3) +
+    '|operationToQueueCompletionMs=' + oidnTelemetry.lastOperationToQueueCompletionMs.toFixed(3) +
+    '|queueDrainMs=' + oidnTelemetry.lastQueueDrainMs.toFixed(3) +
     '|lastCompleteMs=' + oidnTelemetry.lastCompleteMs.toFixed(3) +
     '|noiseBefore=' + noiseBefore.toFixed(4) + '|noiseAfter=' + noiseAfter.toFixed(4) +
     '|denoisedMean=' + denoisedMean.toFixed(4));

@@ -201,6 +201,15 @@ export interface OidnTelemetry {
   lastDenoiseMs: number | null;
   /** Measured time from denoise() start until genuine progress reached 1.0. */
   lastCompleteMs: number | null;
+  /** Opt-in wall interval from denoise() start through completion of the shared
+   * WebGPU queue. This includes other work already queued on that device. */
+  lastOperationToQueueCompletionMs: number | null;
+  /** Time spent awaiting queue.onSubmittedWorkDone() after upstream denoise(). */
+  lastQueueDrainMs: number | null;
+  queueCompletionUnavailableReason: string | null;
+  /** OIDN owns its command encoder, so no timestamp-query interval is exposed. */
+  gpuExecutionMs: null;
+  gpuExecutionUnavailableReason: string;
   lastProgress: number;
   lastError: string | null;
   /** Number of denoise() calls that carried genuine albedo + normal guides. */
@@ -246,6 +255,9 @@ export interface OidnOptions {
   maxTileSize?: number | null;
   dynamicTile?: boolean | Record<string, unknown> | null;
   weightsBaseUrl?: string;
+  /** Add an explicit WebGPU queue-completion wait to denoise() telemetry.
+   * Disabled by default because it can synchronize other renderer work. */
+  gpuCompletionTelemetry?: boolean;
 }
 
 /** Construct the real upstream denoiser wrapper. Returns `null` (never a fake)
@@ -273,12 +285,18 @@ export async function createOidnDenoiser(
   const colorWeightsUrl = caps.weightUrls.colorHdr;
 
   let instance: any = null;
+  let rendererRef: any = null;
   let disposed = false;
   let failed = false;
   const telemetry: OidnTelemetry = {
     initCalls: 0, denoiseCalls: 0, updateCalls: 0, resetCalls: 0, disposeCalls: 0,
     progressEvents: 0, errorEvents: 0,
-    lastDenoiseMs: null, lastCompleteMs: null, lastProgress: 0, lastError: null,
+    lastDenoiseMs: null, lastCompleteMs: null,
+    lastOperationToQueueCompletionMs: null, lastQueueDrainMs: null,
+    queueCompletionUnavailableReason: options.gpuCompletionTelemetry === true ? null : "disabled by caller",
+    gpuExecutionMs: null,
+    gpuExecutionUnavailableReason: "upstream OIDNDenoiser does not expose its command encoder for timestamp-query placement",
+    lastProgress: 0, lastError: null,
     auxInputsUsed: 0, colorOnlyFallbacks: 0,
   };
   let passStartedAt: number | null = null;
@@ -317,6 +335,7 @@ export async function createOidnDenoiser(
     async init(renderer: unknown): Promise<boolean> {
       if (disposed) throw new OidnInitError("OIDN denoiser has been disposed");
       telemetry.initCalls += 1;
+      rendererRef = renderer;
       instance = new OIDNDenoiser({
         initUNetFromURL,
         auxWeightsUrl,
@@ -343,10 +362,32 @@ export async function createOidnDenoiser(
       else telemetry.colorOnlyFallbacks += 1;
       telemetry.denoiseCalls += 1;
       passStartedAt = now();
+      telemetry.lastOperationToQueueCompletionMs = null;
+      telemetry.lastQueueDrainMs = null;
+      telemetry.queueCompletionUnavailableReason = options.gpuCompletionTelemetry === true
+        ? null : "disabled by caller";
       try {
         // Upstream selects the guided model only when both guides are objects.
         const result = await obj.denoise(color, guided ? albedo : null, guided ? normal : null);
         telemetry.lastDenoiseMs = now() - (passStartedAt as number);
+        telemetry.lastOperationToQueueCompletionMs = null;
+        telemetry.lastQueueDrainMs = null;
+        if (options.gpuCompletionTelemetry === true) {
+          const queue = rendererRef?.backend?.device?.queue ?? rendererRef?.device?.queue;
+          if (typeof queue?.onSubmittedWorkDone === "function") {
+            const drainStartedAt = now();
+            try {
+              await queue.onSubmittedWorkDone();
+              telemetry.lastQueueDrainMs = now() - drainStartedAt;
+              telemetry.lastOperationToQueueCompletionMs = now() - (passStartedAt as number);
+              telemetry.queueCompletionUnavailableReason = null;
+            } catch (error) {
+              telemetry.queueCompletionUnavailableReason = `queue completion wait failed: ${describeError(error)}`;
+            }
+          } else {
+            telemetry.queueCompletionUnavailableReason = "renderer does not expose a WebGPU queue with onSubmittedWorkDone()";
+          }
+        }
         return result;
       } catch (error) {
         failed = true;
@@ -362,6 +403,8 @@ export async function createOidnDenoiser(
       passStartedAt = null;
       telemetry.lastProgress = 0;
       telemetry.lastCompleteMs = null;
+      telemetry.lastOperationToQueueCompletionMs = null;
+      telemetry.lastQueueDrainMs = null;
       failed = false;
       telemetry.lastError = null;
     },

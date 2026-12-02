@@ -131,8 +131,8 @@ Milestone status is scope-qualified: `M31.A` PASS within qualified scope,
 PARTIAL (Node WASM and scalar-WASM mesh/material/filter/overlap, compound body,
 fixed/revolute frames, limits, motor drive and 21 body-control routes verified;
 Cantera Pt gas-surface kinetics verified through the separate Node ReactorSurface route;
-M23 WebGPU query timestamps/transfer telemetry are exposed through the public
-SIMPLE facade; backend parity and remaining workstreams open), `M32` PARTIAL,
+M23 WebGPU query timestamps, M27 render timestamps and opt-in OIDN queue-completion
+telemetry are verified; backend parity and remaining workstreams open), `M32` PARTIAL,
 `M33` Deferred to V1.1, full legacy regression NOT RUN.
 All counts in `stats` are derived from the inventory entries themselves (166
 entries: `VERIFIED CALLABLE` 98, `EXPOSED BUT NOT FULLY QUALIFIED` 40,

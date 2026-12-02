@@ -77,7 +77,12 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
   {
     id: "webgpu.scene-query-telemetry", label: "M23 WebGPU compute timing and transfer telemetry",
     backend: "webgpu", source: "platform/web/webgpu_backend.js:13604-13833", gate: "M23_WEBGPU_SCENE_QUERIES_PASS",
-    limitation: "Timestamp-query GPU execution, queue completion latency, scene-owned query buffers, and per-operation upload/readback bytes are exposed through PhysX.simple.gpuTelemetry after a public WebGPU raycast. This does not qualify renderer, denoiser, reconstruction, or CUDA telemetry.", verified: true,
+    limitation: "Timestamp-query GPU execution, queue completion latency, scene-owned query buffers, and per-operation upload/readback bytes are exposed through PhysX.simple.gpuTelemetry after a public WebGPU raycast. OIDN separately provides opt-in shared-queue completion telemetry; it cannot attribute queue work or expose its GPU execution timestamps.", verified: true,
+  },
+  {
+    id: "webgpu.oidn-queue-completion", label: "Opt-in OIDN WebGPU queue-completion telemetry",
+    backend: "webgpu", source: "src/oidn-denoiser.ts#createOidnDenoiser; examples/m31-oidn-webgpu-frame/main.js", gate: "PHYSX_OIDN_WEBGPU_FRAME_PASS",
+    limitation: "Measures OIDN invocation-to-queue completion and the post-call queue drain only when opted in. The shared queue may contain other work; upstream does not expose its command encoder, so per-pass GPU execution time remains null with a reason.", verified: true,
   },
   {
     id: "webgpu.checkpoint-rollback", label: "WebGPU checkpoint / rollback / fork",
@@ -528,7 +533,7 @@ export const CHEMISTRY_WITHHELD_NATIVE_GPU: readonly string[] = Object.freeze([
 export const CAPABILITY_MILESTONES: CapabilityMilestones = Object.freeze({
   m31A: "PASS within qualified scope",
   m31B: "PARTIAL: constrained-network startup improved; streaming frame-stall target remains open",
-  m31C: "PARTIAL: scalar/SIMD/threaded WASM variants pass exact Node trajectory parity, with SIMD128 faster on the bounded fixture and pthread variants opt-in due measured overhead; scalar-WASM SIMPLE controls, M23 query telemetry and opt-in M27 render timestamp telemetry are verified; M30 WebGPU device-buffer chemistry passes exact host-parity and zero-state-staging checks; separate Cantera-only Pt surface kinetics passes its gas-coupling and conservation gate; native PhysX CUDA execution/ABI, TChem surface chemistry, denoising/reconstruction telemetry and Linux qualification remain open; atmospheric numerical controls pass their real-WebGPU regeneration and convergence gate",
+  m31C: "PARTIAL: scalar/SIMD/threaded WASM variants pass exact Node trajectory parity, with SIMD128 faster on the bounded fixture and pthread variants opt-in due measured overhead; scalar-WASM SIMPLE controls, M23 query telemetry, opt-in M27 render timestamps and opt-in OIDN queue-completion telemetry are verified; OIDN per-pass GPU execution time, reconstruction/CUDA telemetry, native PhysX CUDA execution/ABI, TChem surface chemistry and Linux qualification remain open; M30 WebGPU device-buffer chemistry passes exact host-parity and zero-state-staging checks; Cantera-only Pt surface kinetics passes gas-coupling and conservation; atmospheric numerical controls pass their real-WebGPU regeneration and convergence gate",
   m32: "PARTIAL",
   m33: "Deferred to V1.1",
   fullLegacyRegression: "NOT RUN",
