@@ -56,7 +56,7 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
   },
   {
     id: "webgpu.scene-query-telemetry", label: "M23 WebGPU compute timing and transfer telemetry",
-    backend: "webgpu", source: "platform/web/webgpu_backend.js:m23RunQueriesLocked", gate: "M23_WEBGPU_SCENE_QUERIES_PASS",
+    backend: "webgpu", source: "platform/web/webgpu_backend.js:13604-13833", gate: "M23_WEBGPU_SCENE_QUERIES_PASS",
     limitation: "Timestamp-query GPU execution, queue completion latency, scene-owned query buffers, and per-operation upload/readback bytes are exposed through PhysX.simple.gpuTelemetry after a public WebGPU raycast. This does not qualify renderer, denoiser, reconstruction, or CUDA telemetry.", verified: true,
   },
   {
