@@ -1,7 +1,13 @@
 # M31 — Unified `physx-web` SDK: local completion report
 
-**Status:** `PHYSX_M31_UNIFIED_SDK_PASS` — all mandatory gates passed; all local
-verification executed and recorded below. No push, no npm publish, no M32/M33.
+**Historical status:** The gate table below records the earlier unified SDK
+milestone only. It is not an aggregate M31.C closure result for the current
+checkout.
+
+**Current M31.C status:** `PARTIAL`. Native WSL2 results and exact remaining
+blockers are recorded in [M31C_NATIVE_BACKEND_CLOSURE.md](M31C_NATIVE_BACKEND_CLOSURE.md).
+The historical 14/14 gate count does not close the native CUDA chemistry ABI,
+CUDA-event telemetry, TChem surface chemistry, or Linux Emscripten requirements.
 
 Package: `physx-web@0.31.0` (ESM only, `"type": "module"`).
 Canonical artifact: `build/npm/physx-web-0.31.0.tgz`
