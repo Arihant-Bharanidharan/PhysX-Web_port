@@ -73,6 +73,11 @@ caller-provided initial state upload (288 bytes) is explicitly excluded from
 those per-call counts. This is not a claim of zero transfer across the whole
 application or a zero-copy CUDA path.
 
+Run the focused real-WebGPU check with
+`node scripts/verify_chem_device_buffer_abi.mjs examples/webgpu-m30-fluids 60`.
+It exits after the V1 buffer parity case instead of running the longer ignition
+trajectory suite.
+
 The native CUDA C device-pointer ABI remains unimplemented and unqualified. The
 proposed `0x2000` capability bit stays withheld on every native backend; the
 WebGPU-specific V1 methods do not imply CUDA support.

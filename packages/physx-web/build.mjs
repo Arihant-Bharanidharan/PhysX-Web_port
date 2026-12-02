@@ -13,7 +13,7 @@
  */
 
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 
@@ -31,13 +31,19 @@ if (versionMatch[1] !== pkg.version) {
 const tsc = join(root, "node_modules", "typescript", "bin", "tsc");
 if (!existsSync(tsc)) fail("typescript is not installed (npm ci first)");
 
-const dist = join(root, "dist");
+const dist = resolve(root, process.env.PHYSX_BUILD_DIST ?? "dist");
+const defaultDist = resolve(root, "dist");
+const buildPrefix = `${resolve(root, "build")}${sep}`.toLowerCase();
+if (dist.toLowerCase() !== defaultDist.toLowerCase() &&
+    !dist.toLowerCase().startsWith(buildPrefix)) {
+  fail("PHYSX_BUILD_DIST must be dist/ or a child of build/ so cleanup cannot target source or dependency files");
+}
 rmSync(dist, { recursive: true, force: true });
 mkdirSync(dist, { recursive: true });
 
 // tsc emits JS + .d.ts for every src/*.ts. Vendor .d.ts shims are consumed at
 // type-check time and copied verbatim below (tsc never re-emits .d.ts inputs).
-execFileSync(process.execPath, [tsc, "-p", join(root, "tsconfig.json")], {
+execFileSync(process.execPath, [tsc, "-p", join(root, "tsconfig.json"), "--outDir", dist], {
   cwd: root,
   stdio: "inherit",
 });
@@ -69,7 +75,11 @@ for (const value of Object.values(pkg.exports)) {
   }
 }
 for (const target of targets) {
-  if (!existsSync(join(root, target))) fail(`declared export target is missing: ${target}`);
+  const normalized = target.replace(/^\.\//, "");
+  const output = normalized.startsWith("dist/")
+    ? join(dist, normalized.slice("dist/".length))
+    : join(root, normalized);
+  if (!existsSync(output)) fail(`declared export target is missing: ${target}`);
 }
 
 // Assert the co-located WASM pair and the five public entries.
@@ -129,7 +139,7 @@ const required = [
   "dist/vendor/tools/chemistry/chem_advanced.py",
 ];
 for (const file of required) {
-  if (!existsSync(join(root, file))) fail(`required artifact is missing: ${file}`);
+  if (!existsSync(join(dist, file.slice("dist/".length)))) fail(`required artifact is missing: ${file}`);
 }
 
 console.log(`build: physx-web@${pkg.version} emitted ${targets.size} export targets and verbatim vendor tree.`);

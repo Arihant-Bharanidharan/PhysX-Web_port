@@ -23,13 +23,13 @@ and full API reunification are not complete.
 
 ## Verification
 
-- Strict TypeScript and package build: `node build.mjs` passed; 61 export targets emitted.
+- Strict TypeScript: `node_modules/typescript/bin/tsc --noEmit -p tsconfig.json` passed. An isolated package build with `PHYSX_BUILD_DIST=build/m31c-c9-package-6850ed9` emitted and verified all 61 export targets. The existing `dist/` tree was left untouched after its ACL-locked files caused the default in-place rebuild to fail with `EPERM`/`ENOTEMPTY`.
 - C1 packaged public API: `node scripts/verify-simple-api-complete.mjs` passed and emitted `PHYSX_SIMPLE_API_COMPLETE_PASS`.
 - C2 variants: `node scripts/verify-wasm-variants.mjs` passed exact trajectory parity and emitted `PHYSX_WASM_SIMD128_PASS` and `PHYSX_WASM_THREADED_PASS`.
 - C3 device inventory: `node scripts/verify-native-device-detection.mjs` passed with MX450/driver details; this does not initialize a PhysX native backend.
 - C4 rendering: `node scripts/m27_headless.mjs examples/webgpu-m27-render-interop 240` passed 22/22 and emitted `M27_RENDER_INTEROP_PASS` on Intel Gen12LP.
 - C6 device buffers: `node scripts/verify_chem_device_buffer_abi.mjs examples/webgpu-m30-fluids 60` passed 5/5 on Intel Gen12LP and emitted `PHYSX_CHEM_DEVICE_BUFFER_ABI_PASS`. It compared exact numerical state and measured 0 B device-buffer D2H versus 73,728 B for host-marshalled readback.
-- API registry: `node scripts/verify-registry-consistency.mjs` passed 9/9.
+- API registry: with `PHYSX_PACKAGE_DIST=build/m31c-c9-package-6850ed9`, `node scripts/verify-registry-consistency.mjs` passed 9/9 against the isolated build; the C6 entries now cite the focused ABI gate.
 - Local commits: C1 `a644ba0`; C2 `dba2419`; C3 device-probe increment `39844bb`; C4 render telemetry `d271b42`. Protected PhysX files remain dirty and unstaged. No push or release was made.
 
 ## Remaining closure blockers
@@ -37,7 +37,7 @@ and full API reunification are not complete.
 `PHYSX_M31_C_ABSOLUTE_PASS` remains withheld. The blocking requirements are a
 working SDK-owned native PhysX CPU/CUDA host with lifecycle and compatibility
 checks; surface kinetics validated against upstream reference rates; CUDA
-CUDA device-buffer chemistry; denoising/reconstruction and CUDA telemetry;
-Linux build/browser qualification; and remaining C9 declaration/capability integration. The environment lacks
-`cl`/`nvcc`, and WSL2 access is denied. M33 remains deferred; no V0.1 release,
+device-buffer chemistry; denoising/reconstruction and CUDA telemetry; Linux
+build/browser qualification; and remaining C9 declaration/capability integration.
+The environment lacks `cl`/`nvcc`, and WSL2 access is denied. M33 remains deferred; no V0.1 release,
 push, or publication was attempted.

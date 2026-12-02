@@ -207,7 +207,7 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
   },
   {
     id: "chem.webgpu-device-buffer-v1", label: "Versioned M30 WebGPU caller-buffer chemistry execution",
-    backend: "webgpu", source: "platform/web/m30_chemistry.js:610-746", gate: "PHYSX_M30_GPU_CHEMISTRY_PASS",
+    backend: "webgpu", source: "platform/web/m30_chemistry.js:610-746; scripts/verify_chem_device_buffer_abi.mjs", gate: "PHYSX_CHEM_DEVICE_BUFFER_ABI_PASS",
     limitation: "WebGPU STORAGE buffers are validated on-device, advanced in place, and synchronized before completion. Caller initialization bytes are excluded from per-call transfer counts. Native CUDA device-pointer execution is not implemented; the 0x2000 native device-buffer capability remains withheld.", verified: true, chemistry: true,
   },
   {
@@ -652,6 +652,7 @@ export const GATE_MARKERS: readonly string[] = Object.freeze([
   "M29_DISTRIBUTED_WORLD_PASS",
   "MIXED_WORLD_DETERMINISM_PASS",
   "PHYSX_GATE_ISOLATION_PASS",
+  "PHYSX_CHEM_DEVICE_BUFFER_ABI_PASS",
   "PHYSX_M30_GPU_CHEMISTRY_PASS",
   "PHYSX_WEBGPU_CHEMISTRY_PASS",
   "PHYSX_CHEMISTRY_JACOBIAN_PASS",

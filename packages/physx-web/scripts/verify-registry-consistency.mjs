@@ -17,6 +17,9 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// Allow an isolated generated tree when the checked-in or shared dist directory
+// is locked by another process. Default remains the package's normal dist/.
+const distRoot = resolve(root, process.env.PHYSX_PACKAGE_DIST ?? "dist");
 const results = [];
 function check(name, fn) {
   try {
@@ -28,11 +31,11 @@ function check(name, fn) {
 }
 function assert(condition, message) { if (!condition) throw new Error(message); }
 
-const load = p => import(pathToFileURL(join(root, p)).href);
+const load = p => import(pathToFileURL(join(distRoot, p)).href);
 const [{ getCapabilities, GATE_MARKERS }, { getApiInventory, API_STATUSES }] =
   await Promise.all([
-    load("dist/capabilities.js"),
-    load("dist/api-inventory.js"),
+    load("capabilities.js"),
+    load("api-inventory.js"),
   ]);
 
 const caps = getCapabilities();
