@@ -267,6 +267,12 @@ const simpleRoutes = Object.freeze({
   step: (session: PhysicsSession, dt?: number) => session.step(dt),
   getBodies: (session: PhysicsSession) => session.getBodies(),
   raycast: (session: PhysicsSession, from: Vec3, to: Vec3) => session.raycast(from, to),
+  gpuTelemetry: (session: PhysicsSession) => session.getGpuTelemetry?.() ?? {
+    backend: session.backend, operation: null, gpuTimingSupported: false,
+    gpuExecutionMs: null, gpuCompletionLatencyMs: null, gpuOwnedBufferBytes: null,
+    gpuBufferCount: null, gpuUploadBytes: null, gpuReadbackBytes: null,
+    reason: "this session does not expose GPU telemetry",
+  },
   dispose: (session: PhysicsSession) => session.dispose(),
   /** Resolve the one shared device and create a Three.js WebGPURenderer. */
   async render(canvas: HTMLCanvasElement, device?: unknown) {

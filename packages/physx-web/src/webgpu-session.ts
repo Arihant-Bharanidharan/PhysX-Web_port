@@ -16,6 +16,7 @@ import type {
   BodyHandle,
   BodyState,
   CheckpointHandle,
+  GpuTelemetrySnapshot,
   PhysicsOptions,
   PhysicsSession,
   QueryHit,
@@ -65,6 +66,12 @@ export class WebGPUSession implements PhysicsSession {
   private readonly handles = new HandleTable<WebGPUBody>();
   private readonly removing = new Set<number>();
   private readonly checkpoints = new CheckpointTable();
+  private lastGpuTelemetry: GpuTelemetrySnapshot = {
+    backend: "webgpu", operation: null, gpuTimingSupported: false,
+    gpuExecutionMs: null, gpuCompletionLatencyMs: null,
+    gpuOwnedBufferBytes: null, gpuBufferCount: null, gpuUploadBytes: null,
+    gpuReadbackBytes: null, reason: "no supported WebGPU scene-query operation has completed",
+  };
 
   constructor(scene: WebGPUSceneLike, detail: BackendReport) {
     this.scene = scene;
@@ -73,6 +80,10 @@ export class WebGPUSession implements PhysicsSession {
 
   get generation(): number {
     return this.scene.sceneGeneration;
+  }
+
+  getGpuTelemetry(): GpuTelemetrySnapshot {
+    return { ...this.lastGpuTelemetry };
   }
 
   async step(dt?: number): Promise<void> {
@@ -213,6 +224,24 @@ export class WebGPUSession implements PhysicsSession {
         direction: [...direction],
         maxDistance: distance,
       });
+      const measured = result.telemetry;
+      this.lastGpuTelemetry = measured ? {
+        backend: "webgpu",
+        operation: measured.operation,
+        gpuTimingSupported: measured.gpuTimingSupported,
+        gpuExecutionMs: measured.gpuExecutionMs,
+        gpuCompletionLatencyMs: measured.gpuCompletionLatencyMs,
+        gpuOwnedBufferBytes: measured.gpuOwnedBufferBytes,
+        gpuBufferCount: measured.gpuBufferCount,
+        gpuUploadBytes: measured.gpuUploadBytes,
+        gpuReadbackBytes: measured.gpuReadbackBytes,
+        reason: measured.gpuTimingReason,
+      } : {
+        backend: "webgpu", operation: "webgpu.scene-query", gpuTimingSupported: false,
+        gpuExecutionMs: null, gpuCompletionLatencyMs: null,
+        gpuOwnedBufferBytes: null, gpuBufferCount: null, gpuUploadBytes: null,
+        gpuReadbackBytes: null, reason: "the active WebGPU query route did not provide GPU telemetry",
+      };
       const hit = result.hits[0];
       if (!hit) return null;
       return {

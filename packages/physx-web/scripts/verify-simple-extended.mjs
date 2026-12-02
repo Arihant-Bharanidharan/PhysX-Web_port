@@ -9,6 +9,10 @@ const check = (name, condition, detail = "") => {
 
 const world = await PhysX.simple.createWorld({ backend: "wasm", gravity: [0, 0, 0] });
 try {
+  const gpuTelemetry = PhysX.simple.gpuTelemetry(world);
+  check("unified SIMPLE GPU telemetry reports CPU WASM as unsupported with a reason",
+    gpuTelemetry.backend === "cpu-wasm" && gpuTelemetry.gpuExecutionMs === null &&
+      gpuTelemetry.gpuTimingSupported === false && typeof gpuTelemetry.reason === "string");
   const base = await PhysX.simple.addBox(world, { position: [0, 0, 0], mode: "static" });
   const body = await PhysX.simple.addBox(world, { position: [1, 0, 0], mode: "dynamic" });
   const material = await PhysX.simple.createMaterial(world, {

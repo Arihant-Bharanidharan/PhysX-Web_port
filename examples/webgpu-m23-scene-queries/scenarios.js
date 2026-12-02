@@ -779,13 +779,31 @@ async function scalability(backend, note) {
         `scalability ${count}: hit count ${result.hits.length}/${result.stats.rawHitCount}`);
       assert(result.chunks === expectedChunks && result.dispatches === expectedChunks * 5,
         `scalability ${count}: dispatch/chunk mismatch`);
+      const gpuTelemetry = result.telemetry;
+      assert(gpuTelemetry?.operation === "webgpu.m23-scene-query", "M23 GPU telemetry operation missing");
+      assert(Number.isFinite(gpuTelemetry.gpuCompletionLatencyMs) && gpuTelemetry.gpuCompletionLatencyMs >= 0,
+        "M23 GPU completion latency is invalid");
+      assert(Number.isInteger(gpuTelemetry.gpuOwnedBufferBytes) && gpuTelemetry.gpuOwnedBufferBytes > 0 &&
+        Number.isInteger(gpuTelemetry.gpuBufferCount) && gpuTelemetry.gpuBufferCount > 0,
+      "M23 owned GPU buffer telemetry is invalid");
+      assert(Number.isInteger(gpuTelemetry.gpuUploadBytes) && gpuTelemetry.gpuUploadBytes > 0 &&
+        Number.isInteger(gpuTelemetry.gpuReadbackBytes) && gpuTelemetry.gpuReadbackBytes > 0,
+      "M23 transfer telemetry is invalid");
+      if (backend.gpuDevice.features?.has("timestamp-query")) {
+        assert(gpuTelemetry.gpuTimingSupported === true && Number.isFinite(gpuTelemetry.gpuExecutionMs) &&
+          gpuTelemetry.gpuExecutionMs >= 0, "timestamp-capable device did not return GPU execution timing");
+        assert(gpuTelemetry.gpuTimingReason === null, "supported GPU timing reported an unavailable reason");
+      } else {
+        assert(gpuTelemetry.gpuTimingSupported === false && gpuTelemetry.gpuExecutionMs === null &&
+          typeof gpuTelemetry.gpuTimingReason === "string", "unsupported GPU timing must be null with a reason");
+      }
       for (let i = 0; i < result.hits.length; i++) {
         const hit = result.hits[i];
         assert(hit.queryId === i && hit.actorId === 1000 + (i % 4) * 4,
           `scalability ${count}: incorrect closest hit at query ${i}`);
       }
       const memoryBytes = sceneMemoryBytes(scene);
-      note(`Scalability raycasts Q=${count}: candidates=${result.candidates}, rawHits=${result.stats.rawHitCount}, returnedHits=${result.hits.length}, chunks=${result.chunks}, dispatches=${result.dispatches}, memory=${memoryBytes} B (${(memoryBytes / 1048576).toFixed(3)} MiB), upload=${result.timings.uploadMs.toFixed(3)} ms, GPU+queue=${result.timings.gpuMs.toFixed(3)} ms, readback=${result.timings.readbackMs.toFixed(3)} ms, total=${result.timings.totalMs.toFixed(3)} ms, sceneUpdate=${updateMs.toFixed(3)} ms`);
+      note(`Scalability raycasts Q=${count}: candidates=${result.candidates}, rawHits=${result.stats.rawHitCount}, returnedHits=${result.hits.length}, chunks=${result.chunks}, dispatches=${result.dispatches}, sceneMemory=${memoryBytes} B (${(memoryBytes / 1048576).toFixed(3)} MiB), ownedGpuBuffers=${gpuTelemetry.gpuOwnedBufferBytes} B/${gpuTelemetry.gpuBufferCount}, transfers=${gpuTelemetry.gpuUploadBytes} B up/${gpuTelemetry.gpuReadbackBytes} B down, upload=${result.timings.uploadMs.toFixed(3)} ms, GPU execution=${gpuTelemetry.gpuExecutionMs === null ? `unavailable (${gpuTelemetry.gpuTimingReason})` : `${gpuTelemetry.gpuExecutionMs.toFixed(6)} ms`}, queue completion=${gpuTelemetry.gpuCompletionLatencyMs.toFixed(3)} ms, readback=${result.timings.readbackMs.toFixed(3)} ms, total=${result.timings.totalMs.toFixed(3)} ms, sceneUpdate=${updateMs.toFixed(3)} ms`);
     }
   } finally {
     backend.destroyM23Scene(scene);

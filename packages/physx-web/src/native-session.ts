@@ -19,6 +19,7 @@ import type {
   BodyHandle,
   BodyState,
   CheckpointHandle,
+  GpuTelemetrySnapshot,
   NativeAuthoringHost,
   NativePhysicsHost,
   PhysicsOptions,
@@ -90,6 +91,13 @@ export class NativeSession implements PhysicsSession {
   readonly backend = "native-cuda" as const;
   readonly backendDetail: BackendReport;
   readonly generation = 1;
+
+  getGpuTelemetry(): GpuTelemetrySnapshot {
+    return { backend: "native-cuda", operation: null, gpuTimingSupported: false,
+      gpuExecutionMs: null, gpuCompletionLatencyMs: null, gpuOwnedBufferBytes: null,
+      gpuBufferCount: null, gpuUploadBytes: null, gpuReadbackBytes: null,
+      reason: "the configured native host does not expose verified CUDA telemetry" };
+  }
 
   private readonly host: NativeAuthoringHost;
   private readonly world: number;

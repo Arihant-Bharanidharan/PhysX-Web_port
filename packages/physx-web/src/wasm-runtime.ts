@@ -19,6 +19,7 @@ import type {
   BodyMode,
   BodyState,
   CheckpointHandle,
+  GpuTelemetrySnapshot,
   PhysicsOptions,
   PhysicsSession,
   Quat,
@@ -104,6 +105,13 @@ export class WasmSession implements PhysicsSession {
   readonly backend = "cpu-wasm" as const;
   readonly backendDetail: BackendReport;
   readonly generation = 1;
+
+  getGpuTelemetry(): GpuTelemetrySnapshot {
+    return { backend: "cpu-wasm", operation: null, gpuTimingSupported: false,
+      gpuExecutionMs: null, gpuCompletionLatencyMs: null, gpuOwnedBufferBytes: null,
+      gpuBufferCount: null, gpuUploadBytes: null, gpuReadbackBytes: null,
+      reason: "the CPU WASM backend has no GPU execution or transfer path" };
+  }
 
   private readonly module: WasmModuleLike;
   private readonly handles = new HandleTable<number>();

@@ -124,6 +124,17 @@ export interface WebGPUQueryLike {
     hitType?: number;
     [key: string]: unknown;
   }>;
+  telemetry?: {
+    operation: string;
+    gpuExecutionMs: number | null;
+    gpuTimingSupported: boolean;
+    gpuTimingReason: string | null;
+    gpuCompletionLatencyMs: number;
+    gpuOwnedBufferBytes: number;
+    gpuBufferCount: number;
+    gpuUploadBytes: number;
+    gpuReadbackBytes: number;
+  };
   [key: string]: unknown;
 }
 

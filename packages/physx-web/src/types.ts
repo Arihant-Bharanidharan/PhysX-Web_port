@@ -19,6 +19,21 @@ export interface QueryHit {
   distance: number;
 }
 
+/** Backend-scoped GPU telemetry. Null metrics mean the backend cannot measure
+ *  them for the last operation; `reason` identifies the unsupported scope. */
+export interface GpuTelemetrySnapshot {
+  backend: BackendKind;
+  operation: string | null;
+  gpuTimingSupported: boolean;
+  gpuExecutionMs: number | null;
+  gpuCompletionLatencyMs: number | null;
+  gpuOwnedBufferBytes: number | null;
+  gpuBufferCount: number | null;
+  gpuUploadBytes: number | null;
+  gpuReadbackBytes: number | null;
+  reason: string | null;
+}
+
 /** Minimal structural view of a real Emscripten/WASM module (no JS fallback). */
 export interface WasmModuleLike {
   cwrap(name: string, result: string | null, args: string[]): (...values: number[]) => number;
@@ -190,6 +205,7 @@ export interface PhysicsSession {
   setVelocity(handle: BodyHandle, velocity: Vec3): Promise<void>;
   getBodies(): Promise<BodyState[]>;
   raycast(from: Vec3, to: Vec3): Promise<QueryHit | null>;
+  getGpuTelemetry?(): GpuTelemetrySnapshot;
   createCheckpoint(): Promise<CheckpointHandle>;
   restoreCheckpoint(checkpoint: CheckpointHandle): Promise<void>;
   serialize(): Promise<Uint8Array>;

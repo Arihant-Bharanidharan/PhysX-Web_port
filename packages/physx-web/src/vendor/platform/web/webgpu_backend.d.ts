@@ -50,6 +50,17 @@ export interface WebGPUQueryResult {
   dispatches: number;
   stats: Readonly<Record<string, number>>;
   timings: Readonly<Record<string, number>>;
+  telemetry?: Readonly<{
+    operation: string;
+    gpuExecutionMs: number | null;
+    gpuTimingSupported: boolean;
+    gpuTimingReason: string | null;
+    gpuCompletionLatencyMs: number;
+    gpuOwnedBufferBytes: number;
+    gpuBufferCount: number;
+    gpuUploadBytes: number;
+    gpuReadbackBytes: number;
+  }>;
 }
 export interface WebGPUSceneLike {
   readonly __m24Scene: true;

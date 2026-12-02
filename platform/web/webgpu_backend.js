@@ -13546,6 +13546,43 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       return { pipelines, bindGroups: pipelines.map((p, i) => build(p, `physx-web-m23-${names[i]}`, bindingSets[i])) };
     },
 
+    /** Reuse timestamp-query resources for exact M23 compute-pass timings. */
+    m23EnsureTimestampCapacity(scene, chunks) {
+      if (!timestampQueries) return false;
+      const needed = Math.max(1, chunks) * 2;
+      if (scene.timestampQuerySet && scene.timestampQueryCount >= needed) return true;
+      scene.timestampQuerySet?.destroy();
+      scene.timestampResolveBuffer?.destroy();
+      scene.timestampReadbackBuffer?.destroy();
+      scene.timestampQuerySet = null;
+      scene.timestampResolveBuffer = null;
+      scene.timestampReadbackBuffer = null;
+      scene.timestampQueryCount = 0;
+      try {
+        scene.timestampQuerySet = device.createQuerySet({ type: "timestamp", count: needed });
+        scene.timestampResolveBuffer = device.createBuffer({
+          label: "physx-web-m23-timestamp-resolve", size: needed * 8,
+          usage: globalThis.GPUBufferUsage.QUERY_RESOLVE | globalThis.GPUBufferUsage.COPY_SRC,
+        });
+        scene.timestampReadbackBuffer = device.createBuffer({
+          label: "physx-web-m23-timestamp-readback", size: needed * 8,
+          usage: globalThis.GPUBufferUsage.MAP_READ | globalThis.GPUBufferUsage.COPY_DST,
+        });
+        scene.timestampQueryCount = needed;
+        return true;
+      } catch (error) {
+        scene.timestampQuerySet?.destroy();
+        scene.timestampResolveBuffer?.destroy();
+        scene.timestampReadbackBuffer?.destroy();
+        scene.timestampQuerySet = null;
+        scene.timestampResolveBuffer = null;
+        scene.timestampReadbackBuffer = null;
+        scene.timestampQueryCount = 0;
+        scene.timestampUnavailableReason = `timestamp-query resources unavailable: ${error?.message ?? String(error)}`;
+        return false;
+      }
+    },
+
     /** Run a packed batch. `requests` = [{ kind, descriptor }]. Always resolves
      *  to the full result object; throws on invalid input, invalid handle or
      *  device loss (before or during GPU work). Concurrent calls on one scene
@@ -13616,12 +13653,14 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       const perChunk = Math.min(M23_SCAN_CAP, Math.max(1, Math.floor(scene.pairCapacity / Math.max(1, shapeCount))));
       const chunks = Math.ceil(queryCount / perChunk);
       const pairGroups = Math.ceil(scene.pairCapacity / 64);
+      const gpuTimingSupported = this.m23EnsureTimestampCapacity(scene, chunks);
 
       // ---- 4./5. Pipelines, bind groups, then encode every chunk ----------
       const gpuStart = performance.now();
       const { pipelines, bindGroups } = await this.m23BindGroups(scene);
       const params = new Uint32Array(8);
       let dispatches = 0;
+      let chunkIndex = 0;
       for (let start = 0; start < queryCount; start += perChunk) {
         const chunkQueryCount = Math.min(perChunk, queryCount - start);
         params[0] = shapeCount; params[1] = start; params[2] = chunkQueryCount;
@@ -13629,7 +13668,14 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         device.queue.writeBuffer(scene.paramsBuffer, 0, params);
         const queryGroups = Math.ceil(chunkQueryCount / 64);
         const encoder = device.createCommandEncoder({ label: "physx-web-m23-chunk" });
-        const pass = encoder.beginComputePass({ label: "physx-web-m23-chunk" });
+        const pass = encoder.beginComputePass(gpuTimingSupported ? {
+          label: "physx-web-m23-chunk",
+          timestampWrites: {
+            querySet: scene.timestampQuerySet,
+            beginningOfPassWriteIndex: chunkIndex * 2,
+            endOfPassWriteIndex: chunkIndex * 2 + 1,
+          },
+        } : { label: "physx-web-m23-chunk" });
         pass.setPipeline(pipelines[0]); pass.setBindGroup(0, bindGroups[0]); pass.dispatchWorkgroups(queryGroups);
         pass.setPipeline(pipelines[1]); pass.setBindGroup(0, bindGroups[1]); pass.dispatchWorkgroups(pairGroups);
         pass.setPipeline(pipelines[2]); pass.setBindGroup(0, bindGroups[2]); pass.dispatchWorkgroups(queryGroups);
@@ -13638,14 +13684,39 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         pass.end();
         device.queue.submit([encoder.finish()]);
         dispatches += 5;
+        chunkIndex += 1;
       }
-      // GPU timing ends when the queue has drained (submission + execution).
+      const completionStart = performance.now();
+      if (gpuTimingSupported) {
+        const timingEncoder = device.createCommandEncoder({ label: "physx-web-m23-timestamp-resolve" });
+        timingEncoder.resolveQuerySet(scene.timestampQuerySet, 0, chunks * 2, scene.timestampResolveBuffer, 0);
+        timingEncoder.copyBufferToBuffer(scene.timestampResolveBuffer, 0,
+          scene.timestampReadbackBuffer, 0, chunks * 16);
+        device.queue.submit([timingEncoder.finish()]);
+      }
+      // Completion is the queue's host-visible completion latency. Compute
+      // execution is separately measured with GPU timestamp queries.
       try {
         await device.queue.onSubmittedWorkDone();
       } catch (err) {
         throw new Error(`M23 GPU execution failed (${err && err.message ? err.message : String(err)})`);
       }
+      const gpuCompletionLatencyMs = performance.now() - completionStart;
       const gpuMs = performance.now() - gpuStart;
+      let gpuExecutionMs = null;
+      if (gpuTimingSupported) {
+        await scene.timestampReadbackBuffer.mapAsync(mapMode.READ);
+        const timestamps = new BigUint64Array(scene.timestampReadbackBuffer.getMappedRange().slice(0, chunks * 16));
+        let elapsedNanoseconds = 0n;
+        for (let index = 0; index < chunks; index += 1) {
+          const start = timestamps[index * 2];
+          const end = timestamps[index * 2 + 1];
+          if (end < start) throw new Error(`M23 GPU timestamps are non-monotonic for chunk ${index}`);
+          elapsedNanoseconds += end - start;
+        }
+        gpuExecutionMs = Number(elapsedNanoseconds) / 1e6;
+        scene.timestampReadbackBuffer.unmap();
+      }
 
       // ---- 6. Two-phase readback: counters first, then written hits -------
       const readbackStart = performance.now();
@@ -13696,6 +13767,14 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         scene.hitReadback.unmap();
       }
       const readbackMs = performance.now() - readbackStart;
+      const gpuBufferKeys = ["shapesBuffer", "queryBuffer", "pairsBuffer", "stateBuffer",
+        "stateReadback", "qcountBuffer", "qoffsetBuffer", "qcursorBuffer", "hitsBaseBuffer",
+        "pairCountBuffer", "paramsBuffer", "hitsBuffer", "hitReadback",
+        "timestampResolveBuffer", "timestampReadbackBuffer"];
+      const gpuBuffers = gpuBufferKeys.map((key) => scene[key]).filter((buffer) => buffer && typeof buffer.size === "number");
+      const gpuOwnedBufferBytes = gpuBuffers.reduce((sum, buffer) => sum + buffer.size, 0);
+      const gpuUploadBytes = queryWords.byteLength + 40 + M23_SCAN_CAP * 12 + chunks * params.byteLength;
+      const gpuReadbackBytes = 32 + writtenHitCount * M23_HIT_WORDS * 4 + (gpuTimingSupported ? chunks * 16 : 0);
 
       // ---- 7. Host post-process: stable sort -> truncate -> mask -> classify
       const byQuery = new Map();
@@ -13743,7 +13822,15 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
           queryCount, hitQueries, missQueries: queryCount - hitQueries,
           rawHitCount: raw.length, returnedHitCount, candidates, requiredHitCount,
         },
-        timings: { uploadMs, gpuMs, readbackMs, totalMs: performance.now() - totalStart },
+        timings: { uploadMs, gpuMs, readbackMs, totalMs: performance.now() - totalStart,
+          gpuExecutionMs, gpuCompletionLatencyMs },
+        telemetry: {
+          operation: "webgpu.m23-scene-query", gpuExecutionMs, gpuTimingSupported,
+          gpuTimingReason: gpuTimingSupported ? null : (scene.timestampUnavailableReason ??
+            "timestamp-query feature is not available from this adapter/device"),
+          gpuCompletionLatencyMs, gpuOwnedBufferBytes, gpuBufferCount: gpuBuffers.length,
+          gpuUploadBytes, gpuReadbackBytes,
+        },
       };
     },
 
@@ -13774,6 +13861,11 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         shapesBuffer: mk(Math.max(M23_SHAPE_WORDS * 4, rows.length * M23_SHAPE_WORDS * 4), usage.STORAGE | usage.COPY_DST, "shapes"),
         queryBuffer: null,
         queryCapacity: 0,
+        timestampQuerySet: null,
+        timestampQueryCount: 0,
+        timestampResolveBuffer: null,
+        timestampReadbackBuffer: null,
+        timestampUnavailableReason: timestampQueries ? null : "timestamp-query feature is not available from this adapter/device",
         pairsBuffer: mk(pairCapacity * 8, usage.STORAGE, "pairs"),
         stateBuffer: mk(32, usage.STORAGE | usage.COPY_SRC | usage.COPY_DST, "state"),
         stateReadback: mk(32, usage.MAP_READ | usage.COPY_DST, "state-readback"),
@@ -13835,7 +13927,7 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
       }
       const keys = ["shapesBuffer", "queryBuffer", "pairsBuffer", "stateBuffer", "stateReadback",
         "qcountBuffer", "qoffsetBuffer", "qcursorBuffer", "hitsBaseBuffer", "pairCountBuffer",
-        "paramsBuffer", "hitsBuffer", "hitReadback"];
+        "paramsBuffer", "hitsBuffer", "hitReadback", "timestampResolveBuffer", "timestampReadbackBuffer"];
       for (const key of keys) {
         const buffer = scene[key];
         if (buffer && typeof buffer.destroy === "function") {
@@ -13843,6 +13935,8 @@ export async function requestWebGPUBackend({ powerPreference = "high-performance
         }
         scene[key] = null;
       }
+      try { scene.timestampQuerySet?.destroy(); } catch { /* already destroyed */ }
+      scene.timestampQuerySet = null;
       scene.alive = false;
       m23Scenes.delete(scene);
       return { destroyed: true, id: scene.id };
