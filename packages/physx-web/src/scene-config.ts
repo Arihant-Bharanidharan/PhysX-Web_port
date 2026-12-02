@@ -59,6 +59,9 @@ export interface DeclarativeScene {
   readonly device?: object;
   readonly nativeHost?: PhysicsOptions["nativeHost"];
   readonly wasmFactory?: PhysicsOptions["wasmFactory"];
+  readonly wasmVariant?: PhysicsOptions["wasmVariant"];
+  readonly wasmWorkerCount?: PhysicsOptions["wasmWorkerCount"];
+  readonly wasmBinary?: PhysicsOptions["wasmBinary"];
   readonly entities: readonly SceneEntity[];
 }
 
@@ -152,6 +155,9 @@ export async function buildScene(scene: DeclarativeScene): Promise<BuiltScene> {
   if (scene.device !== undefined) options.device = scene.device;
   if (scene.nativeHost !== undefined) options.nativeHost = scene.nativeHost;
   if (scene.wasmFactory !== undefined) options.wasmFactory = scene.wasmFactory;
+  if (scene.wasmVariant !== undefined) options.wasmVariant = scene.wasmVariant;
+  if (scene.wasmWorkerCount !== undefined) options.wasmWorkerCount = scene.wasmWorkerCount;
+  if (scene.wasmBinary !== undefined) options.wasmBinary = scene.wasmBinary;
 
   const session = await createPhysics(options);
   const handles: Record<string, BodyHandle> = {};

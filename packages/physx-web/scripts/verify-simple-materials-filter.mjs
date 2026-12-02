@@ -8,7 +8,7 @@ const check = (name, condition, detail = "") => {
 };
 
 async function slidingSpeed(friction) {
-  const world = await PhysX.simple.createWorld({ backend: "wasm", gravity: [0, -9.81, 0] });
+  const world = await PhysX.simple.createWorld({ backend: "wasm", wasmVariant: "scalar", gravity: [0, -9.81, 0] });
   try {
     const ground = await PhysX.simple.addGround(world);
     const ball = await PhysX.simple.addSphere(world, { position: [0, 0.5, 0], radius: 0.5, mass: 1 });
@@ -30,7 +30,7 @@ check("friction coefficients change measured rigid-body sliding response",
   `mu=0 vx=${noFrictionSpeed.toFixed(3)} m/s; mu=1 vx=${highFrictionSpeed.toFixed(3)} m/s`);
 
 async function filteredFall(mask) {
-  const world = await PhysX.simple.createWorld({ backend: "wasm", gravity: [0, -9.81, 0] });
+  const world = await PhysX.simple.createWorld({ backend: "wasm", wasmVariant: "scalar", gravity: [0, -9.81, 0] });
   try {
     await PhysX.simple.addGround(world);
     const body = await PhysX.simple.addSphere(world, { position: [0, 2, 0], radius: 0.25, mass: 1 });

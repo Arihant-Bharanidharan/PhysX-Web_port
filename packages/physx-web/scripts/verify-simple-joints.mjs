@@ -7,7 +7,7 @@ const check = (name, condition, detail = "") => {
   console.log(`PASS ${name}${detail ? ` — ${detail}` : ""}`);
 };
 
-const world = await PhysX.simple.createWorld({ backend: "wasm", gravity: [0, 0, 0] });
+const world = await PhysX.simple.createWorld({ backend: "wasm", wasmVariant: "scalar", gravity: [0, 0, 0] });
 try {
   const anchor = await PhysX.simple.addBox(world, { mode: "static", position: [0, 0, 0] });
   const arm = await PhysX.simple.addBox(world, { mode: "dynamic", position: [0, 0, 1] });

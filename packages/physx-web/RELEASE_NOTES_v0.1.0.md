@@ -18,7 +18,7 @@ The release build was checked with strict TypeScript, a fresh package build, pac
 ## Explicit limitations
 
 - **M31.C remains PARTIAL.** The full SIMPLE API is incomplete: unified compound and mesh shape coverage, material friction/restitution, collision filtering, overlap queries and supported joints are not complete and qualified across backends.
-- **WASM is scalar only in the qualified package.** SIMD128 and threaded variants plus differential numerical qualification are not included.
+- **WASM variants are qualified within a bounded Node fixture.** Scalar, SIMD128, pthread, and combined modules pass exact trajectory comparison. SIMD128 measured faster on the checked workload; pthread variants were slower and remain opt-in. Browser pthread execution still requires cross-origin isolation.
 - **Native CUDA is not a packaged execution backend.** The public interface accepts an injected host; automatic native artifact loading and CUDA runtime/device qualification are not complete. No native artifact is bundled.
 - **GPU telemetry is incomplete.** Reliable WebGPU timestamp-query and native CUDA timing/usage coverage is not provided for every subsystem.
 - **Surface kinetics, a stable device-resident chemistry ABI, and supported atmospheric numerical controls are not implemented/qualified.** Gas-phase chemistry capability masks remain narrow and backend-specific.

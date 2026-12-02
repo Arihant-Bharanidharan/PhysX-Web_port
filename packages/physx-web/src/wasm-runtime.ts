@@ -34,6 +34,7 @@ import type {
   PhysicsMaterialDesc,
   QueryHit,
   Vec3,
+  WasmVariant,
   WasmModuleLike,
 } from "./types.js";
 
@@ -66,9 +67,76 @@ function bind(module: WasmModuleLike, name: string, signature: string[]): Native
   throw new CapabilityError("wasm.abi", `C ABI export pxw${name} is missing from the WASM module`);
 }
 
+function bindWorkerWorld(module: WasmModuleLike): NativeFn | undefined {
+  const direct = module._pxwCreateWorldWithWorkers;
+  if (typeof direct === "function") return direct as NativeFn;
+  if (typeof module.cwrap !== "function") return undefined;
+  try {
+    return module.cwrap("pxwCreateWorldWithWorkers", "number", ["number", "number", "number", "number"]) as NativeFn;
+  } catch {
+    return undefined;
+  }
+}
+
+function bindWorkerCapacity(module: WasmModuleLike): NativeFn | undefined {
+  const direct = module._pxwGetWasmWorkerCapacity;
+  if (typeof direct === "function") return direct as NativeFn;
+  return undefined;
+}
+
 function isNodeRuntime(): boolean {
   const scope = globalThis as { process?: { versions?: { node?: string } } };
   return typeof scope.process?.versions?.node === "string";
+}
+
+function supportsWasmSimd128(): boolean {
+  if (typeof WebAssembly === "undefined") return false;
+  const probe = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x03, 0x02, 0x01, 0x00,
+    0x0a, 0x17, 0x01, 0x15, 0x00, 0xfd, 0x0c,
+    ...new Array<number>(16).fill(0), 0x1a, 0x0b,
+  ]);
+  return WebAssembly.validate(probe);
+}
+
+function supportsWasmThreads(): boolean {
+  if (typeof SharedArrayBuffer === "undefined" || typeof WebAssembly === "undefined") return false;
+  if (!isNodeRuntime() && (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated !== true) return false;
+  try {
+    new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function selectWasmVariant(requested: WasmVariant | undefined, workerCount: number): Exclude<WasmVariant, "auto"> {
+  if (!Number.isInteger(workerCount) || workerCount < 0 || workerCount > 16) {
+    throw new CapabilityError("wasm.workers", "wasmWorkerCount must be an integer from 0 through 16");
+  }
+  const variant = requested ?? "auto";
+  const simd = supportsWasmSimd128();
+  const threads = supportsWasmThreads();
+  if (variant === "auto") {
+    // Prefer SIMD only after it passed exact parity and showed lower median
+    // and p95 step times in the locked local comparison. Threads remain an
+    // explicit resource request because their tiny-scene overhead is higher.
+    if (workerCount === 0) return simd ? "simd128" : "scalar";
+    if (!threads) throw new CapabilityError("wasm.threads", "WASM threads need SharedArrayBuffer and, in browsers, cross-origin isolation");
+    return simd ? "simd128-threaded" : "threaded";
+  }
+  if ((variant === "simd128" || variant === "simd128-threaded") && !simd) {
+    throw new CapabilityError("wasm.simd128", "the current runtime does not support WebAssembly SIMD128");
+  }
+  if ((variant === "threaded" || variant === "simd128-threaded") && !threads) {
+    throw new CapabilityError("wasm.threads", "WASM threads need SharedArrayBuffer and, in browsers, cross-origin isolation");
+  }
+  if (workerCount > 0 && variant !== "threaded" && variant !== "simd128-threaded") {
+    throw new CapabilityError("wasm.threads", "wasmWorkerCount requires a threaded WASM variant");
+  }
+  return variant;
 }
 
 /** Instantiate the real WASM module.
@@ -79,10 +147,11 @@ function isNodeRuntime(): boolean {
  *  - Browser: the glue resolves the binary via import.meta.url as before. */
 export async function instantiateWasm(options: PhysicsOptions): Promise<WasmModuleLike> {
   if (options.wasmFactory) return options.wasmFactory();
+  const variant = selectWasmVariant(options.wasmVariant, options.wasmWorkerCount ?? 0);
   if (isNodeRuntime()) {
     try {
       const { createNodeWasmFactory } = await import("./node-wasm.js");
-      return await createNodeWasmFactory(options.wasmBinary)();
+      return await createNodeWasmFactory(options.wasmBinary, variant)();
     } catch (error) {
       throw new BackendUnavailableError(
         "wasm",
@@ -92,8 +161,8 @@ export async function instantiateWasm(options: PhysicsOptions): Promise<WasmModu
     }
   }
   try {
-    const glue = await loadModule<WasmGlueModule>(VENDOR.wasmGlue);
-    return await glue.default({});
+    const glue = await loadModule<WasmGlueModule>(VENDOR.wasmVariants[variant]);
+    return await glue.default({ wasmBinary: options.wasmBinary });
   } catch (error) {
     throw new BackendUnavailableError(
       "wasm",
@@ -107,7 +176,7 @@ export async function createWasmSession(
   options: PhysicsOptions,
 ): Promise<PhysicsSession> {
   const module = await instantiateWasm(options);
-  return new WasmSession(module, detail, options.gravity ?? [0, -9.81, 0]);
+  return new WasmSession(module, detail, options.gravity ?? [0, -9.81, 0], options.wasmWorkerCount ?? 0);
 }
 
 export class WasmSession implements PhysicsSession {
@@ -135,6 +204,8 @@ export class WasmSession implements PhysicsSession {
   private scratchBytes = 0;
 
   private readonly createWorld: NativeFn;
+  private readonly createWorldWithWorkers: NativeFn | undefined;
+  private readonly getWorkerCapacity: NativeFn | undefined;
   private readonly createBox: NativeFn;
   private readonly createSphere: NativeFn;
   private readonly createCapsule: NativeFn;
@@ -190,10 +261,12 @@ export class WasmSession implements PhysicsSession {
   private readonly getRevoluteJointStateAbi: NativeFn;
   private readonly destroyJointAbi: NativeFn;
 
-  constructor(module: WasmModuleLike, detail: BackendReport, gravity: Vec3) {
+  constructor(module: WasmModuleLike, detail: BackendReport, gravity: Vec3, workerCount = 0) {
     this.module = module;
     this.backendDetail = detail;
     this.createWorld = bind(module, "pxwCreateWorld", ["number", "number", "number"]);
+    this.createWorldWithWorkers = bindWorkerWorld(module);
+    this.getWorkerCapacity = bindWorkerCapacity(module);
     this.createBox = bind(module, "pxwCreateBox", ["number", "number", "number", "number", "number", "number", "number", "number", "number"]);
     this.createSphere = bind(module, "pxwCreateSphere", ["number", "number", "number", "number", "number", "number", "number"]);
     this.createCapsule = bind(module, "pxwCreateCapsule", ["number", "number", "number", "number", "number", "number", "number", "number"]);
@@ -247,7 +320,25 @@ export class WasmSession implements PhysicsSession {
     this.configureRevoluteJointAbi = bind(module, "pxwConfigureRevoluteJoint", nums(9));
     this.getRevoluteJointStateAbi = bind(module, "pxwGetRevoluteJointState", nums(3));
     this.destroyJointAbi = bind(module, "pxwDestroyJoint", nums(2));
-    this.world = this.createWorld(gravity[0], gravity[1], gravity[2]);
+    if (!Number.isInteger(workerCount) || workerCount < 0 || workerCount > 16) {
+      throw new CapabilityError("wasm.workers", "wasmWorkerCount must be an integer from 0 through 16");
+    }
+    if (workerCount > 0 && !this.createWorldWithWorkers) {
+      throw new CapabilityError("wasm.workers", "selected WASM module does not expose pxwCreateWorldWithWorkers");
+    }
+    if (workerCount > 0 && !this.getWorkerCapacity) {
+      throw new CapabilityError("wasm.workers", "selected WASM module does not report its compiled dispatcher capacity");
+    }
+    const workerCapacity = this.getWorkerCapacity?.() ?? 0;
+    if (workerCount > workerCapacity) {
+      throw new CapabilityError("wasm.workers", `requested ${workerCount} workers, but the selected module was built for ${workerCapacity}`);
+    }
+    this.world = workerCount > 0
+      ? this.createWorldWithWorkers!(gravity[0], gravity[1], gravity[2], workerCount)
+      : this.createWorld(gravity[0], gravity[1], gravity[2]);
+    if (!this.world && workerCount > 0) {
+      throw new CapabilityError("wasm.workers", "the selected WASM build rejected the requested dispatcher workers; choose a pthread-enabled build and configure its worker pool");
+    }
     if (!this.world) throw new CapabilityError("wasm.world", "pxwCreateWorld returned a null world handle");
   }
 

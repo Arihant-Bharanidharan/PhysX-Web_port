@@ -10,6 +10,7 @@ export type Quat = readonly [number, number, number, number];
 export type BodyMode = "static" | "dynamic" | "kinematic";
 export type BackendKind = "cpu-wasm" | "native-cuda" | "webgpu";
 export type BackendSelection = "auto" | "webgpu" | "wasm" | "native";
+export type WasmVariant = "auto" | "scalar" | "simd128" | "threaded" | "simd128-threaded";
 
 export interface QueryHit {
   hit: boolean;
@@ -97,10 +98,17 @@ export interface PhysicsOptions {
   /** Advanced override: injected real WASM module factory. Takes precedence
    *  over automatic browser/Node discovery when present. */
   wasmFactory?: () => Promise<WasmModuleLike>;
-  /** Advanced override: explicit real WASM binary bytes. On Node the packaged
-   *  binary is read automatically when this is omitted (PHYSX_WASM_PATH can
-   *  redirect that read); browsers keep using the glue's import.meta.url. */
+  /** Advanced override: explicit real WASM binary bytes. Node reads the
+   *  selected packaged variant when this is omitted (PHYSX_WASM_PATH can
+   *  redirect that read); browsers default to the selected glue's URL. */
   wasmBinary?: Uint8Array;
+  /** Select a prebuilt WASM module. `auto` defaults to the qualified scalar
+   *  module; use `simd128` or a threaded variant only when their artifacts are
+   *  installed and the runtime reports support. */
+  wasmVariant?: WasmVariant;
+  /** PhysX dispatcher workers for a pthread-enabled WASM module. Defaults to
+   *  0 (serial). Browser workers require cross-origin isolation (COOP/COEP). */
+  wasmWorkerCount?: number;
 }
 
 export interface BackendReport {

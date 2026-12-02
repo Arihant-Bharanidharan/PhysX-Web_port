@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { loadModule, VENDOR } from "./loader.js";
 import type { WasmGlueModule } from "./loader.js";
 import type { WasmModuleLike } from "./types.js";
+import type { WasmVariant } from "./types.js";
 
 /** The binary shipped verbatim next to the built glue in `dist/vendor/wasm/`.
  *  Resolved relative to this built file (`dist/node-wasm.js`), never via an
@@ -31,14 +32,21 @@ function envBinaryPath(): string | undefined {
 
 /** Read the real vendored WASM binary. The packaged binary is the default;
  *  `PHYSX_WASM_PATH` overrides it for hosts that ship the file elsewhere. */
-export async function readNodeWasmBinary(): Promise<Uint8Array> {
+function binaryUrl(variant: WasmVariant): URL {
+  if (variant === "scalar" || variant === "auto") return NODE_WASM_BINARY_URL;
+  const directory = variant === "simd128" ? "simd128" : variant;
+  return new URL(`./vendor/wasm/variants/${directory}/physx-web.wasm`, import.meta.url);
+}
+
+export async function readNodeWasmBinary(variant: WasmVariant = "scalar"): Promise<Uint8Array> {
   const override = envBinaryPath();
-  const target: string | URL = override ?? NODE_WASM_BINARY_URL;
+  const packagedUrl = binaryUrl(variant);
+  const target: string | URL = override ?? packagedUrl;
   try {
     return await readFile(target);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    const where = override ?? fileURLToPath(NODE_WASM_BINARY_URL);
+    const where = override ?? fileURLToPath(packagedUrl);
     throw new Error(
       `could not read the PhysX WASM binary at ${where}: ${detail}. ` +
       `Keep dist/vendor/wasm/physx-web.wasm intact, set PHYSX_WASM_PATH, ` +
@@ -49,10 +57,13 @@ export async function readNodeWasmBinary(): Promise<Uint8Array> {
 
 /** Build the factory consumed by `instantiateWasm()`. Explicit bytes (the
  *  advanced `wasmBinary` option) take precedence over fs/environment lookup. */
-export function createNodeWasmFactory(wasmBinary?: Uint8Array): () => Promise<WasmModuleLike> {
+export function createNodeWasmFactory(
+  wasmBinary?: Uint8Array,
+  variant: WasmVariant = "scalar",
+): () => Promise<WasmModuleLike> {
   return async () => {
-    const binary = wasmBinary ?? await readNodeWasmBinary();
-    const glue = await loadModule<WasmGlueModule>(VENDOR.wasmGlue);
+    const binary = wasmBinary ?? await readNodeWasmBinary(variant);
+    const glue = await loadModule<WasmGlueModule>(VENDOR.wasmVariants[variant === "auto" ? "scalar" : variant]);
     return await glue.default({ wasmBinary: binary });
   };
 }

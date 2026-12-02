@@ -18,7 +18,7 @@ PhysX-Web is a unified ESM SDK over NVIDIA PhysX and related real-time simulatio
 
 ```text
 PhysX (SIMPLE | ADVANCED | RAW facade)
-  ├─ physics sessions: WebGPU | scalar WASM | injected native host
+  ├─ physics sessions: WebGPU | scalar/SIMD/pthread WASM | injected native host
   ├─ multiphysics: fluids | chemistry | custom WGSL
   ├─ graphics: WebGPU renderer integrations and optional effects
   ├─ content: lossless delivery | verified cache | region providers
@@ -58,12 +58,18 @@ This uses the packaged upstream PhysX WASM binary; it does not require `wasmFact
 |---|---|
 | Node 22 on Windows, scalar PhysX WASM | Clean packed-consumer physics gate passed |
 | Chrome WebGPU on Intel gen-12lp integrated graphics | Selected browser demos and feature gates passed; not broad device qualification |
-| WASM SIMD128 or threaded WASM | Not included in the qualified package |
+| WASM scalar / SIMD128 / pthread variants | Packaged; auto selects SIMD128 where supported, scalar remains the fallback |
 | Native CPU / CUDA artifacts | No distributable native artifact in this package; injected host interface only |
 | Debian WSL2 / bare-metal Linux | Not qualified for this release; current execution environment denied WSL startup |
 | Intel Iris Xe / NVIDIA MX450 GPU performance | Not generally qualified; M31.B remains partial and the MX450 gate is unavailable |
 
 The API inventory and [`docs/limitations.md`](docs/limitations.md) distinguish verified routes from exposed, experimental, raw, unsupported, and deferred routes. A symbol being present does not imply that its backend or hardware has been qualified.
+
+### Selecting WASM variants
+
+`wasmVariant: "auto"` selects SIMD128 when supported and otherwise selects scalar. To choose a specific module, use `"scalar"`, `"simd128"`, `"threaded"`, or `"simd128-threaded"`. Set `wasmWorkerCount` to request a bounded PhysX dispatcher pool; auto mode chooses the combined module when SIMD and threads are available, or threaded scalar otherwise. `wasmFactory` remains the highest-priority override. Explicit variants fail closed if unsupported or missing. Browser threads require `SharedArrayBuffer` and cross-origin isolation (COOP/COEP); without it, select a zero-worker variant. The SDK never silently ignores an explicit worker request.
+
+All four modules preserve exact state for the 48-body, 240-step Node trajectory (SHA-256 `3867fae7c3ce62f47a0aa90398ecc80d820e3f7d70cc4edeed598a2e209f9744`). Eleven counterbalanced rounds measured median step times of 0.346 ms scalar, 0.242 ms SIMD128, 0.662 ms with two workers, and 0.552 ms combined. SIMD128 was about 30% faster in this fixture; threading added overhead here. Hardware and scene-specific benchmarking is still required before opting in to threads.
 
 ## Documentation and examples
 

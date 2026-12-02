@@ -34,6 +34,12 @@ export const VENDOR = {
   webgpuBackend: "./vendor/platform/web/webgpu_backend.js",
   renderInterop: "./vendor/platform/web/m27_render_interop.js",
   wasmGlue: "./vendor/wasm/physx-web.js",
+  wasmVariants: {
+    scalar: "./vendor/wasm/physx-web.js",
+    simd128: "./vendor/wasm/variants/simd128/physx-web.js",
+    threaded: "./vendor/wasm/variants/threaded/physx-web.js",
+    "simd128-threaded": "./vendor/wasm/variants/simd128-threaded/physx-web.js",
+  },
   chemistry: "./vendor/platform/web/pxw_chemistry.js",
   recorder: "./vendor/platform/web/m26_recorder.js",
   kernelEngine: "./vendor/platform/web/m28_kernel_engine.js",

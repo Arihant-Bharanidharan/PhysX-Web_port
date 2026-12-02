@@ -68,7 +68,7 @@ export const API_INVENTORY_ENTRIES: readonly ApiInventoryEntry[] = Object.freeze
   { id: "simple.createWorld", path: "PhysX.simple.createWorld", namespace: "simple",
     status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
     verification: gate("M20_WEBGPU_CONSTRAINT_SOLVER_PASS", "src/session.ts#createPhysics"),
-    limitation: "auto prefers WebGPU then scalar WASM; native requires an injected nativeHost." },
+    limitation: "auto prefers WebGPU then the best supported packaged WASM variant (SIMD128 when available, scalar fallback); native requires an injected nativeHost." },
   { id: "simple.addBox", path: "PhysX.simple.addBox", namespace: "simple",
     status: "VERIFIED CALLABLE", exposure: "PUBLIC FACADE",
     verification: gate("M19_WASM_SHAPE_SNAPSHOT_PASS", "src/session.ts#createPhysics"),

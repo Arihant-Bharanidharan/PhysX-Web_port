@@ -39,4 +39,4 @@ try {
 
 if (failed) process.exit(1);
 console.log("\nPHYSX_SIMPLE_API_COMPLETE_PASS");
-console.log("Scope: packaged scalar WASM; WebGPU/native parity is not claimed.");
+console.log("Scope: packaged scalar C1 fixtures plus auto-selected Node WASM; WebGPU/native parity is not claimed.");

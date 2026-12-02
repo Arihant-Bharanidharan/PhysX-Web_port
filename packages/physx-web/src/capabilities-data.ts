@@ -523,7 +523,7 @@ export const CHEMISTRY_WITHHELD_NATIVE_GPU: readonly string[] = Object.freeze([
 export const CAPABILITY_MILESTONES: CapabilityMilestones = Object.freeze({
   m31A: "PASS within qualified scope",
   m31B: "PARTIAL: constrained-network startup improved; streaming frame-stall target remains open",
-  m31C: "PARTIAL: scalar-WASM SIMPLE controls and M23 WebGPU query telemetry are verified; M30 WebGPU device-buffer chemistry now passes exact host-parity and zero-state-staging checks; compound colliders, SIMD/threaded WASM, native CUDA execution/ABI, full GPU telemetry, surface kinetics and Linux qualification remain open; atmospheric numerical controls pass their real-WebGPU regeneration and convergence gate",
+  m31C: "PARTIAL: scalar/SIMD/threaded WASM variants pass exact Node trajectory parity, with SIMD128 faster on the bounded fixture and pthread variants opt-in due measured overhead; scalar-WASM SIMPLE controls and M23 WebGPU query telemetry are verified; M30 WebGPU device-buffer chemistry passes exact host-parity and zero-state-staging checks; native CUDA execution/ABI, full GPU telemetry, surface kinetics and Linux qualification remain open; atmospheric numerical controls pass their real-WebGPU regeneration and convergence gate",
   m32: "PARTIAL",
   m33: "Deferred to V1.1",
   fullLegacyRegression: "NOT RUN",
@@ -606,7 +606,7 @@ export const KNOWN_LIMITATIONS: readonly string[] = Object.freeze([
   "Node WASM reads the packaged co-located binary with fs and automatically initializes the real upstream glue; wasmFactory and wasmBinary remain explicit overrides.",
   "Native CUDA artifact discovery reports on-disk files only. A real nativeHost remains required to initialize execution and is the authority for CUDA driver/device capabilities; discovery never launches a native binary.",
   "M27 hardware timing rejects fallback/software adapters; zero-copy interop requires a registered device and fails closed for foreign devices.",
-  "SIMD WASM remains opt-in and is not part of the validated release; only the scalar build is shipped.",
+  "Packaged SIMD128 WASM is auto-selected when supported after exact Node parity and bounded-fixture speedup; threaded variants remain explicit opt-ins because dispatcher overhead increased timings in that fixture.",
   "Forward-only WebGPU rewind without a checkpoint throws CapabilityError; no implicit state reconstruction is performed.",
 
   // ---- Full Limitations Audit: milestone scope ----------------------------

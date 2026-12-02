@@ -3,6 +3,8 @@ cmake_minimum_required(VERSION 3.21)
 project(PhysXWebM0 LANGUAGES C CXX)
 
 option(PX_WEB_WASM_SIMD "Enable WebAssembly SIMD128 for the web target" OFF)
+option(PX_WEB_WASM_THREADS "Enable WebAssembly pthread workers for the web target" OFF)
+set(PX_WEB_WASM_MAX_WORKERS 4 CACHE STRING "Maximum prewarmed WebAssembly pthread workers")
 option(PXW_ENABLE_BLAST_NATIVE "Build the optional native Blast C ABI" OFF)
 option(PXW_M19_PCM_TRACE "Enable test-only trace output for the exact M19 capsule/box regression fixture" OFF)
 set(PXW_BLAST_LIB_DIR "" CACHE PATH "Directory containing the native Blast SDK libraries")
@@ -117,6 +119,9 @@ if(EMSCRIPTEN)
       if(PX_WEB_WASM_SIMD)
         target_compile_options(${_px_target} PRIVATE -msimd128 -msse2)
       endif()
+      if(PX_WEB_WASM_THREADS)
+        target_compile_options(${_px_target} PRIVATE -pthread)
+      endif()
     endif()
   endforeach()
 endif()
@@ -136,12 +141,28 @@ if(EMSCRIPTEN)
   if(PX_WEB_WASM_SIMD)
     target_compile_options(physx_web_wasm PRIVATE -msimd128 -msse2)
   endif()
+  if(PX_WEB_WASM_THREADS)
+    if(PX_WEB_WASM_MAX_WORKERS LESS 1 OR PX_WEB_WASM_MAX_WORKERS GREATER 16)
+      message(FATAL_ERROR "PX_WEB_WASM_MAX_WORKERS must be between 1 and 16")
+    endif()
+    target_compile_options(physx_web_wasm PRIVATE -pthread)
+    target_compile_definitions(physx_web_wasm PRIVATE PXW_WASM_WORKER_LIMIT=${PX_WEB_WASM_MAX_WORKERS})
+    target_link_options(physx_web_wasm PRIVATE
+      "SHELL:-pthread"
+      "SHELL:-s PTHREAD_POOL_SIZE=${PX_WEB_WASM_MAX_WORKERS}"
+      "SHELL:-s PTHREAD_POOL_SIZE_STRICT=2"
+      "SHELL:-s ENVIRONMENT=web,worker,node")
+  endif()
   set_target_properties(physx_web_wasm PROPERTIES OUTPUT_NAME physx-web SUFFIX .js)
   target_link_options(physx_web_wasm PRIVATE
     "SHELL:-s MODULARIZE=1" "SHELL:-s EXPORT_ES6=1" "SHELL:-s EXPORT_NAME=PhysXWebModule"
-    "SHELL:-s ENVIRONMENT=web" "SHELL:-s FILESYSTEM=0" "SHELL:-s ALLOW_MEMORY_GROWTH=1"
+    "SHELL:-s FILESYSTEM=0" "SHELL:-s ALLOW_MEMORY_GROWTH=1")
+  if(NOT PX_WEB_WASM_THREADS AND NOT PX_WEB_WASM_SIMD)
+    target_link_options(physx_web_wasm PRIVATE "SHELL:-s ENVIRONMENT=web,worker,node")
+  endif()
+  target_link_options(physx_web_wasm PRIVATE
     "SHELL:-s EXPORTED_RUNTIME_METHODS=['cwrap']"
-    "SHELL:-s EXPORTED_FUNCTIONS=['_malloc','_free','_pxwGetBackendCapabilities','_pxwGetFlowCapabilities','_pxwCreateWorld','_pxwCreateMaterial','_pxwDestroyMaterial','_pxwSetBodyMaterial','_pxwSetBodyFilter','_pxwSetBodyTrigger','_pxwSetBodyCCD','_pxwGetBodyCCD','_pxwGetSceneCCD','_pxwCreateFixedJoint','_pxwCreateRevoluteJoint','_pxwSetJointLocalPose','_pxwGetJointLocalPose','_pxwConfigureRevoluteJoint','_pxwGetRevoluteJointState','_pxwDestroyJoint','_pxwGetBodyStates','_pxwGetSerializedWorldSize','_pxwSerializeWorld','_pxwDeserializeWorld','_pxwCreateGroundPlane','_pxwCreatePlane','_pxwCreateBox','_pxwCreateSphere','_pxwCreateCapsule','_pxwCreateCompound','_pxwCreateDynamicBox','_pxwCreateCapsuleController','_pxwMoveController','_pxwGetControllerPosition','_pxwDestroyController','_pxwCreateTwoLinkArticulation','_pxwGetArticulationLinkPose','_pxwSetArticulationDriveVelocity','_pxwDestroyArticulation','_pxwCreateVehicle','_pxwSetVehicleThrottle','_pxwGetVehiclePose','_pxwDestroyVehicle','_pxwCreateTriangleMesh','_pxwCreateConvexMesh','_pxwCreateDynamicConvexMesh','_pxwDestroyBody','_pxwStep','_pxwGetDebugFrame','_pxwGetDebugBodyCount','_pxwGetBroadphaseBoundsCount','_pxwGetBroadphaseBounds','_pxwGetShapeSnapshotVersion','_pxwGetShapeSnapshotCount','_pxwGetShapeSnapshot','_pxwComputeSpherePenetrationReference','_pxwGetBodyMode','_pxwSetBodyTransform','_pxwGetBodyTransform','_pxwSetBodyLinearVelocity','_pxwSetBodyAngularVelocity','_pxwGetBodyVelocity','_pxwGetBodyMass','_pxwSetBodyMass','_pxwSetBodyDamping','_pxwSetBodyGravityScale','_pxwGetBodyGravityScale','_pxwSetBodyMaxVelocity','_pxwAddBodyForce','_pxwAddBodyImpulse','_pxwAddBodyTorque','_pxwSetKinematicTarget','_pxwSleepBody','_pxwWakeBody','_pxwIsBodySleeping','_pxwRaycast','_pxwRaycastBatch','_pxwSweepSphere','_pxwOverlapSphere','_pxwDestroyWorld','_pxwGetLastError']")
+    "SHELL:-s EXPORTED_FUNCTIONS=['_malloc','_free','_pxwGetBackendCapabilities','_pxwGetFlowCapabilities','_pxwGetWasmWorkerCapacity','_pxwCreateWorld','_pxwCreateWorldWithWorkers','_pxwCreateMaterial','_pxwDestroyMaterial','_pxwSetBodyMaterial','_pxwSetBodyFilter','_pxwSetBodyTrigger','_pxwSetBodyCCD','_pxwGetBodyCCD','_pxwGetSceneCCD','_pxwCreateFixedJoint','_pxwCreateRevoluteJoint','_pxwSetJointLocalPose','_pxwGetJointLocalPose','_pxwConfigureRevoluteJoint','_pxwGetRevoluteJointState','_pxwDestroyJoint','_pxwGetBodyStates','_pxwGetSerializedWorldSize','_pxwSerializeWorld','_pxwDeserializeWorld','_pxwCreateGroundPlane','_pxwCreatePlane','_pxwCreateBox','_pxwCreateSphere','_pxwCreateCapsule','_pxwCreateCompound','_pxwCreateDynamicBox','_pxwCreateCapsuleController','_pxwMoveController','_pxwGetControllerPosition','_pxwDestroyController','_pxwCreateTwoLinkArticulation','_pxwGetArticulationLinkPose','_pxwSetArticulationDriveVelocity','_pxwDestroyArticulation','_pxwCreateVehicle','_pxwSetVehicleThrottle','_pxwGetVehiclePose','_pxwDestroyVehicle','_pxwCreateTriangleMesh','_pxwCreateConvexMesh','_pxwCreateDynamicConvexMesh','_pxwDestroyBody','_pxwStep','_pxwGetDebugFrame','_pxwGetDebugBodyCount','_pxwGetBroadphaseBoundsCount','_pxwGetBroadphaseBounds','_pxwGetShapeSnapshotVersion','_pxwGetShapeSnapshotCount','_pxwGetShapeSnapshot','_pxwComputeSpherePenetrationReference','_pxwGetBodyMode','_pxwSetBodyTransform','_pxwGetBodyTransform','_pxwSetBodyLinearVelocity','_pxwSetBodyAngularVelocity','_pxwGetBodyVelocity','_pxwGetBodyMass','_pxwSetBodyMass','_pxwSetBodyDamping','_pxwSetBodyGravityScale','_pxwGetBodyGravityScale','_pxwSetBodyMaxVelocity','_pxwAddBodyForce','_pxwAddBodyImpulse','_pxwAddBodyTorque','_pxwSetKinematicTarget','_pxwSleepBody','_pxwWakeBody','_pxwIsBodySleeping','_pxwRaycast','_pxwRaycastBatch','_pxwSweepSphere','_pxwOverlapSphere','_pxwDestroyWorld','_pxwGetLastError']")
 endif()
 
 if(PXW_ENABLE_BLAST_NATIVE AND NOT EMSCRIPTEN)

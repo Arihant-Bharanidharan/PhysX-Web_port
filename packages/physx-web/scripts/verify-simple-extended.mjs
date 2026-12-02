@@ -7,7 +7,7 @@ const check = (name, condition, detail = "") => {
   console.log(`PASS ${name}${detail ? ` — ${detail}` : ""}`);
 };
 
-const world = await PhysX.simple.createWorld({ backend: "wasm", gravity: [0, 0, 0] });
+const world = await PhysX.simple.createWorld({ backend: "wasm", wasmVariant: "scalar", gravity: [0, 0, 0] });
 try {
   const gpuTelemetry = PhysX.simple.gpuTelemetry(world);
   check("unified SIMPLE GPU telemetry reports CPU WASM as unsupported with a reason",
@@ -56,7 +56,7 @@ try {
   check("destroyed material handles are rejected", staleRejected);
 
   async function peakBounceSpeed(restitution) {
-    const bounceWorld = await PhysX.simple.createWorld({ backend: "wasm", gravity: [0, -9.81, 0] });
+    const bounceWorld = await PhysX.simple.createWorld({ backend: "wasm", wasmVariant: "scalar", gravity: [0, -9.81, 0] });
     try {
       await PhysX.simple.addGround(bounceWorld);
       const ball = await PhysX.simple.addSphere(bounceWorld, { position: [0, 1, 0], radius: 0.25, mass: 1 });

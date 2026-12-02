@@ -201,6 +201,8 @@ enum pxw_body_mode_t {
 };
 
 pxw_world_t pxwCreateWorld(float gravity_x, float gravity_y, float gravity_z);
+pxw_world_t pxwCreateWorldWithWorkers(float gravity_x, float gravity_y, float gravity_z, uint32_t worker_count);
+uint32_t pxwGetWasmWorkerCapacity(void);
 uint32_t pxwGetBackendCapabilities(void);
 uint32_t pxwGetFlowCapabilities(void);
 pxw_material_t pxwCreateMaterial(pxw_world_t world, float static_friction, float dynamic_friction, float restitution);

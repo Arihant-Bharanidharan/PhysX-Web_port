@@ -349,9 +349,22 @@ extern "C" uint32_t pxwGetFlowCapabilities(void) {
     return PXW_FLOW_NONE;
 }
 
-extern "C" pxw_world_t pxwCreateWorld(float gravity_x, float gravity_y, float gravity_z) {
+extern "C" uint32_t pxwGetWasmWorkerCapacity(void) {
+#if defined(__EMSCRIPTEN_PTHREADS__) && defined(PXW_WASM_WORKER_LIMIT)
+    return PXW_WASM_WORKER_LIMIT;
+#else
+    return 0;
+#endif
+}
+
+extern "C" pxw_world_t pxwCreateWorldWithWorkers(float gravity_x, float gravity_y, float gravity_z, uint32_t worker_count) {
     set_error(PXW_OK);
-    if (!finite(gravity_x) || !finite(gravity_y) || !finite(gravity_z)) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+    if (!finite(gravity_x) || !finite(gravity_y) || !finite(gravity_z) || worker_count > 16) { set_error(PXW_INVALID_ARGUMENT); return 0; }
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+    if (worker_count != 0) { set_error(PXW_UNSUPPORTED_FEATURE); return 0; }
+#elif defined(__EMSCRIPTEN_PTHREADS__) && defined(PXW_WASM_WORKER_LIMIT)
+    if (worker_count > PXW_WASM_WORKER_LIMIT) { set_error(PXW_UNSUPPORTED_FEATURE); return 0; }
+#endif
     std::unique_ptr<World> world(new World());
     world->foundation = PxCreateFoundation(PX_PHYSICS_VERSION, world->allocator, world->error_callback);
     if (!world->foundation) { set_error(PXW_INITIALIZATION_FAILED); return 0; }
@@ -359,9 +372,9 @@ extern "C" pxw_world_t pxwCreateWorld(float gravity_x, float gravity_y, float gr
     world->physics = PxCreatePhysics(PX_PHYSICS_VERSION, *world->foundation, scale, false, nullptr);
     if (!world->physics) { set_error(PXW_INITIALIZATION_FAILED); return 0; }
     world->cooking_params.reset(new PxCookingParams(scale));
-    // Zero workers makes PhysX's default dispatcher execute submitted tasks directly.
-    // This preserves a valid PxSceneDesc while avoiding Emscripten pthreads in M0.
-    world->dispatcher = PxDefaultCpuDispatcherCreate(0);
+    // Zero workers keeps the scalar/browser default synchronous. The threaded
+    // WASM variant accepts an explicit bounded pool size through this ABI.
+    world->dispatcher = PxDefaultCpuDispatcherCreate(worker_count);
     PxSceneDesc scene_desc(scale);
     scene_desc.gravity = PxVec3(gravity_x, gravity_y, gravity_z);
     scene_desc.flags |= PxSceneFlag::eENABLE_CCD;
@@ -375,6 +388,10 @@ extern "C" pxw_world_t pxwCreateWorld(float gravity_x, float gravity_y, float gr
     world->controller_manager = PxCreateControllerManager(*world->scene, false);
     if (!world->controller_manager) { set_error(PXW_INITIALIZATION_FAILED); return 0; }
     return store_world(std::move(world));
+}
+
+extern "C" pxw_world_t pxwCreateWorld(float gravity_x, float gravity_y, float gravity_z) {
+    return pxwCreateWorldWithWorkers(gravity_x, gravity_y, gravity_z, 0);
 }
 
 extern "C" pxw_material_t pxwCreateMaterial(pxw_world_t handle, float static_friction, float dynamic_friction, float restitution) {

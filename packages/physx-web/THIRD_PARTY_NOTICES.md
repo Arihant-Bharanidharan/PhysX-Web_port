@@ -47,4 +47,4 @@ Cantera 3.2.0 (`BSD-3-Clause`), TChem 2.2.1, and Tines (BSD-2-Clause) were used 
 
 - `npm pack --dry-run` is used to inspect the exact tarball contents; `node_modules`, temporary benchmark output, native build trees, credentials, and local configuration are excluded by the package file allow-list.
 - Native CUDA artifacts are absent from the npm package. The SDK supports an injected native-host interface; it does not bundle or launch native binaries.
-- SIMD/threaded WASM, surface kinetics and device-buffer ABI are not present as qualified release features.
+- SIMD128 and pthread WASM modules are generated from the included PhysX sources and pass exact Node trajectory checks; device-specific speedups are not guaranteed. Surface kinetics and the public device-buffer ABI remain unqualified.
