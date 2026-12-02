@@ -184,7 +184,7 @@ export const API_INVENTORY_ENTRIES: readonly ApiInventoryEntry[] = Object.freeze
   { id: "native.discover", path: "PhysX.native.discover", namespace: "native",
     status: "EXPOSED BUT NOT FULLY QUALIFIED", exposure: "PUBLIC FACADE",
     verification: selftest("scripts/verify-node-wasm.mjs#public native discovery does not invent device availability"),
-    limitation: "Reports packaged native files and real host-reported capabilities; no CUDA device is initialized or inferred from a file." },
+    limitation: "Reports packaged native files, nvidia-smi driver-visible devices, and real host-reported capabilities. Driver inventory does not prove CUDA execution; a nativeHost is still required for native physics initialization." },
 
   // --------------------------------------------------------------- PHYSICS --
   { id: "physics.create", path: "PhysX.physics.create", namespace: "physics",

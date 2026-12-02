@@ -604,7 +604,7 @@ export const KNOWN_LIMITATIONS: readonly string[] = Object.freeze([
   "SIMPLE qualification is backend-scoped: scalar-WASM has focused tests for 21 rigid-body controls, static/dynamic mesh cooking, compound colliders, materials, filters, overlap, fixed/revolute frames, angular limits and motor drives. Other PhysX joint types and WebGPU/native parity remain backend-specific and unqualified.",
   "WebGPU simulate() enforces a fixed timestep: an explicit dt other than the scene timestep is rejected rather than silently changed.",
   "Node WASM reads the packaged co-located binary with fs and automatically initializes the real upstream glue; wasmFactory and wasmBinary remain explicit overrides.",
-  "Native CUDA artifact discovery reports on-disk files only. A real nativeHost remains required to initialize execution and is the authority for CUDA driver/device capabilities; discovery never launches a native binary.",
+  "Native discovery reports on-disk files and Node nvidia-smi driver-visible devices. Device inventory does not prove CUDA execution; a real nativeHost remains required for native physics initialization and execution.",
   "M27 hardware timing rejects fallback/software adapters; zero-copy interop requires a registered device and fails closed for foreign devices.",
   "Packaged SIMD128 WASM is auto-selected when supported after exact Node parity and bounded-fixture speedup; threaded variants remain explicit opt-ins because dispatcher overhead increased timings in that fixture.",
   "Forward-only WebGPU rewind without a checkpoint throws CapabilityError; no implicit state reconstruction is performed.",

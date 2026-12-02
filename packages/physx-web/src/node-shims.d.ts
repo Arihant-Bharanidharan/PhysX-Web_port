@@ -12,3 +12,12 @@ declare module "node:fs/promises" {
 declare module "node:url" {
   export function fileURLToPath(url: string | URL): string;
 }
+
+declare module "node:child_process" {
+  export function execFile(
+    file: string,
+    args: readonly string[],
+    options: { timeout?: number; maxBuffer?: number; windowsHide?: boolean },
+    callback: (error: Error | null, stdout: string, stderr: string) => void,
+  ): unknown;
+}

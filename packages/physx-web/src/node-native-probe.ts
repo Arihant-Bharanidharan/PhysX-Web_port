@@ -1,7 +1,7 @@
-/** Node-ONLY native backend artifact probe (OPERATION ABSOLUTE).
+/** Node-ONLY native backend probe (OPERATION ABSOLUTE).
  *
- * The package never launches a process, binds a driver or downloads a binary.
- * This helper only STATS real files that already exist on disk. An injected
+ * This helper stats real packaged files and invokes nvidia-smi for driver-visible
+ * inventory. It never binds a driver or downloads a binary. An injected
  * `NativePhysicsHost` remains the sole authority for device availability: a
  * file on disk proves an integration is SHIPPED, never that a CUDA device is
  * present. All Node builtins are confined to this file; `native-discovery.ts`
@@ -10,6 +10,7 @@
  */
 
 import { stat } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 export interface NativeArtifact {
@@ -23,6 +24,46 @@ export interface NativeProbeResult {
   readonly artifacts: readonly NativeArtifact[];
   readonly probedPaths: readonly string[];
   readonly reasons: readonly string[];
+  /** NVIDIA Management Library inventory from the driver's nvidia-smi tool.
+   *  This detects a driver-visible device; it does not prove CUDA execution. */
+  readonly nvidiaSmi: NvidiaSmiProbe;
+}
+
+export interface NvidiaSmiProbe {
+  readonly available: boolean;
+  readonly driverVersion: string | null;
+  readonly devices: readonly { ordinal: number; name: string; memoryBytes: number | null }[];
+  readonly reason: string | null;
+}
+
+function probeNvidiaSmi(): Promise<NvidiaSmiProbe> {
+  return new Promise((resolve) => {
+    execFile("nvidia-smi", ["--query-gpu=name,driver_version,memory.total", "--format=csv,noheader,nounits"],
+      { timeout: 2500, maxBuffer: 32 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+        if (error) {
+          const detail = stderr.trim() || error.message;
+          resolve({ available: false, driverVersion: null, devices: [], reason: `nvidia-smi unavailable: ${detail}` });
+          return;
+        }
+        const rows = stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+        const parsed = rows.map((row, ordinal) => {
+          const [name, version, memory] = row.split(",").map((field) => field.trim());
+          const memoryMiB = Number(memory);
+          return {
+            ordinal,
+            name: name ?? "",
+            driverVersion: version ?? "",
+            memoryBytes: Number.isFinite(memoryMiB) && memoryMiB > 0 ? Math.round(memoryMiB * 1024 * 1024) : null,
+          };
+        }).filter((device) => device.name.length > 0);
+        resolve({
+          available: parsed.length > 0,
+          driverVersion: parsed[0]?.driverVersion || null,
+          devices: parsed.map(({ ordinal, name, memoryBytes }) => ({ ordinal, name, memoryBytes })),
+          reason: parsed.length > 0 ? null : "nvidia-smi returned no GPU rows",
+        });
+      });
+  });
 }
 
 /** Optional host override: PHYSX_NATIVE_LIBRARY_PATH=/abs/or/rel/native-library.
@@ -85,5 +126,9 @@ export async function probeNativeArtifacts(): Promise<NativeProbeResult> {
   if (!override) {
     reasons.push("PHYSX_NATIVE_LIBRARY_PATH is not set; default package locations were probed");
   }
-  return { runtime: "node", artifacts, probedPaths, reasons };
+  const nvidiaSmi = await probeNvidiaSmi();
+  reasons.push(nvidiaSmi.available
+    ? `nvidia-smi reports ${nvidiaSmi.devices.length} NVIDIA device(s), driver ${nvidiaSmi.driverVersion}; this does not prove CUDA execution`
+    : (nvidiaSmi.reason ?? "NVIDIA device probe unavailable"));
+  return { runtime: "node", artifacts, probedPaths, reasons, nvidiaSmi };
 }

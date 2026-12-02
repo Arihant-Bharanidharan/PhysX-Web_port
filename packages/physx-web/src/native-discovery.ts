@@ -3,17 +3,19 @@
  * This qualifies DISCOVERY LOGIC, not the presence of a CUDA device on the
  * host. The only authoritative signal for device-backed availability is a real
  * caller-injected `NativePhysicsHost`: its `getCapabilities()` result is
- * reported verbatim. On Node, real on-disk artifacts are stat'ed by a
- * dynamically imported Node-only helper; their presence proves an integration
- * is SHIPPED, NEVER that a device exists. Device identity, memory and timing
- * fields are `null` unless an injected host actually reported them. There is
- * no process launch, no driver binding and no automatic download.
+ * reported verbatim. On Node, real on-disk artifacts are stat'ed and
+ * nvidia-smi reports driver-visible inventory. That inventory is not proof of
+ * CUDA execution. Host identity, memory and timing fields are `null` unless an
+ * injected host actually reported them. No driver binding or automatic
+ * download is performed.
  */
 
 import type { BackendCapabilitiesLike, NativePhysicsHost } from "./types.js";
 import type { NativeArtifact } from "./node-native-probe.js";
+import type { NvidiaSmiProbe } from "./node-native-probe.js";
 
 export type { NativeArtifact } from "./node-native-probe.js";
+export type { NvidiaSmiProbe } from "./node-native-probe.js";
 
 export interface NativeDiscoveryOptions {
   /** A real caller-supplied native host. Omitting it keeps availability false. */
@@ -30,9 +32,11 @@ export interface NativeDiscoveryReport {
   /** True when real on-disk artifacts were found (Node only). */
   readonly integrationPresent: boolean;
   readonly artifacts: readonly NativeArtifact[];
+  /** Driver-visible NVIDIA inventory; it is not a CUDA execution result. */
+  readonly nvidiaSmi: NvidiaSmiProbe | null;
   /** Verbatim host capabilities, or null when no host was injected. */
   readonly capabilities: BackendCapabilitiesLike | null;
-  /** The fields below stay null unless an injected host actually reported them. */
+  /** Native-host telemetry stays null unless an injected host reports it. */
   readonly device: string | null;
   readonly memoryBytes: number | null;
   readonly frameTimeMs: number | null;
@@ -69,6 +73,7 @@ export async function discoverNativePhysics(
   const runtime = runtimeKind();
 
   let artifacts: NativeArtifact[] = [];
+  let nvidiaSmi: NvidiaSmiProbe | null = null;
   let reasons: string[] = [];
 
   if (runtime === "node") {
@@ -79,6 +84,7 @@ export async function discoverNativePhysics(
       const result = await probe.probeNativeArtifacts();
       artifacts = [...result.artifacts];
       reasons = [...result.reasons];
+      nvidiaSmi = result.nvidiaSmi;
     } catch (error) {
       reasons.push(`native artifact probe failed: ${describe(error)}`);
     }
@@ -122,6 +128,7 @@ export async function discoverNativePhysics(
     hostInjected,
     integrationPresent: artifacts.length > 0,
     artifacts,
+    nvidiaSmi,
     capabilities,
     device,
     memoryBytes,

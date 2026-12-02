@@ -17,7 +17,7 @@ export { createPhysics } from "./session.js";
 export { PhysX } from "./sdk.js";
 export type { PhysXSDK } from "./sdk.js";
 export { discoverNativePhysics, describeNativeDiscovery } from "./native-discovery.js";
-export type { NativeDiscoveryOptions, NativeDiscoveryReport, NativeArtifact } from "./native-discovery.js";
+export type { NativeDiscoveryOptions, NativeDiscoveryReport, NativeArtifact, NvidiaSmiProbe } from "./native-discovery.js";
 export type * from "./types.js";
 export type {
   DeliveryAsset, DeliveryRegion, DeliveryManifest, DeliveryOptions,
