@@ -571,6 +571,15 @@ test("reconstruction: unified factory stays EXPERIMENTAL with honest telemetry",
   const tel = r.getTelemetry();
   assert.equal(tel.resetCalls, 1);
   assert.equal(tel.resetsByReason["camera-cut"], 1);
+  assert.equal(tel.latestCompletedUpscaleGpuMs, null,
+    "empty provider timings must stay null instead of becoming fabricated zero GPU time");
+  r.upscalerPass.upscaler.gpuTimings.set("spatial-upscale", 1.25);
+  r.upscalerPass.upscaler.gpuTimings.set("resolve", 0.75);
+  const timed = r.getTelemetry();
+  assert.equal(timed.latestCompletedUpscaleGpuMs, 2);
+  assert.deepEqual(timed.latestCompletedUpscaleGpuPasses, {
+    "spatial-upscale": 1.25, resolve: 0.75,
+  });
   r.recordCopy(128);
   r.recordReadback(64);
   const tel2 = r.getTelemetry();

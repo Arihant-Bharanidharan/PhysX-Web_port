@@ -110,6 +110,11 @@ export interface ReconstructionTelemetry {
   lastUpscaleMs: number;
   totalDenoiseMs: number;
   totalUpscaleMs: number;
+  /** Latest completed timestamp-query sample from @pmndrs/upscaler. This is
+   * actual GPU execution time, not the CPU-side dispatch duration above. Null
+   * means the provider has not produced a completed timing sample. */
+  latestCompletedUpscaleGpuMs: number | null;
+  latestCompletedUpscaleGpuPasses: Readonly<Record<string, number>> | null;
   /** Always empty until a real browser gate proves a direct-GPU-buffer path. */
   zeroCopyPaths: readonly string[];
 }
@@ -655,6 +660,15 @@ export class UpscalerPass {
     for (const v of this.upscaler?.gpuTimings?.values() ?? []) ms += Number(v) || 0;
     return ms;
   }
+  get completedGpuTimings(): Readonly<Record<string, number>> | null {
+    const timings = this.upscaler?.gpuTimings;
+    if (!timings || typeof timings.entries !== "function") return null;
+    const samples = Array.from(timings.entries() as Iterable<[unknown, unknown]>)
+      .filter(([name, milliseconds]) => typeof name === "string" &&
+        typeof milliseconds === "number" && Number.isFinite(milliseconds) && milliseconds >= 0);
+    if (samples.length === 0) return null;
+    return Object.freeze(Object.fromEntries(samples as Array<[string, number]>));
+  }
   get output(): any { return this.upscaler?.outputTexture; }
   get isReady(): boolean { return this.upscaler?.isReady === true; }
   get unjitteredProjectionMatrix(): any { return this.upscaler?.unjitteredProjectionMatrix; }
@@ -790,6 +804,7 @@ export async function createReconstruction(
     denoiseCalls: 0, upscaleCalls: 0, temporalCalls: 0, resetCalls: 0,
     resetsByReason, gpuBytesEstimated: 0, gpuCopies: 0, gpuReadbacks: 0,
     lastDenoiseMs: 0, lastUpscaleMs: 0, totalDenoiseMs: 0, totalUpscaleMs: 0,
+    latestCompletedUpscaleGpuMs: null, latestCompletedUpscaleGpuPasses: null,
     zeroCopyPaths: Object.freeze([] as string[]),
   };
   const onAllocation = (bytes: number) => { telemetry.gpuBytesEstimated += bytes; };
@@ -890,7 +905,13 @@ export async function createReconstruction(
       lastReset = reason;
     },
     getTelemetry(): Readonly<ReconstructionTelemetry> {
+      const gpuPasses = upscalerPass.completedGpuTimings;
+      const latestCompletedUpscaleGpuMs = gpuPasses
+        ? Object.values(gpuPasses).reduce((sum, milliseconds) => sum + milliseconds, 0)
+        : null;
       return { ...telemetry,
+        latestCompletedUpscaleGpuMs,
+        latestCompletedUpscaleGpuPasses: gpuPasses,
         resetsByReason: { ...telemetry.resetsByReason },
         zeroCopyPaths: telemetry.zeroCopyPaths,
       };
