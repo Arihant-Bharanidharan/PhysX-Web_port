@@ -32,7 +32,7 @@ for trial in 1 2 3; do
   for variant in baseline optimized; do
     nice -n 10 "$out/$variant" "$mech/chem.inp" "$mech/therm.dat" "$cpu_root/validate/states.bin" "$out/$variant-$trial.bin" > "$out/$variant-$trial.log"
     grep -q 'PROFILE_BATCH_RESIZE_PASS' "$out/$variant-$trial.log"
-    grep -q 'VERIFIED_CAPS_GPU=0x080d' "$out/$variant-$trial.log"
+    grep -q 'VERIFIED_CAPS_GPU=0x280d' "$out/$variant-$trial.log"
     grep -q 'GPU_EVAL_OK' "$out/$variant-$trial.log"
     python3 "$gpu_root/gpu_compare.py" "$out/$variant-$trial.bin" "$cpu_root/validate/oracle.bin" "$cpu_root/validate/native.bin" "$cpu_root/validate/meta.json" > "$out/$variant-$trial-compare.log"
     grep -q '^OVERALL: PASS$' "$out/$variant-$trial-compare.log"

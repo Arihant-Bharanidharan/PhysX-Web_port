@@ -15,6 +15,14 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// Allow verification of a staged build without replacing an existing dist/.
+const distOutput = resolve(root, process.env.PHYSX_VERIFY_DIST ?? "dist");
+function packagePath(path) {
+  const normalized = path.replace(/^\.\//, "");
+  if (normalized === "dist") return distOutput;
+  if (normalized.startsWith("dist/")) return join(distOutput, normalized.slice("dist/".length));
+  return join(root, path);
+}
 const results = [];
 function check(name, fn) {
   try {
@@ -58,7 +66,7 @@ check("export targets exist", () => {
     else for (const p of Object.values(value)) if (typeof p === "string") targets.add(p);
   }
   for (const target of targets) {
-    assert(existsSync(join(root, target)), `missing export target ${target}`);
+    assert(existsSync(packagePath(target)), `missing export target ${target}`);
   }
   return `${targets.size} targets present`;
 });
@@ -107,7 +115,7 @@ function stripComments(text) {
 
 check("vendored tree is byte-identical", () => {
   const sourceRoot = join(root, "src", "vendor");
-  const distRoot = join(root, "dist", "vendor");
+  const distRoot = join(distOutput, "vendor");
   assert(existsSync(sourceRoot), "src/vendor missing");
   assert(existsSync(distRoot), "dist/vendor missing (run npm run build)");
   const sourceFiles = walk(sourceRoot);
@@ -159,7 +167,7 @@ check("browser entries have no Node builtins or absolute paths", () => {
   const builtin = /["']node:[a-z_]+["']|require\s*\(/;
   const absolute = /[A-Za-z]:\\|file:\/\/\/[A-Za-z]:|\/home\/|\/usr\/|\/tmp\/|http:\/\/localhost|http:\/\/127\.0\.0\.1/;
   for (const file of BROWSER_FILES) {
-    const full = join(root, file);
+    const full = packagePath(file);
     assert(existsSync(full), `missing browser file ${file}`);
     const text = stripComments(readFileSync(full, "utf8"));
     assert(!builtin.test(text), `Node builtin in browser file ${file}`);
@@ -170,9 +178,9 @@ check("browser entries have no Node builtins or absolute paths", () => {
 
 check("Node WASM helper is emitted and Node-only", () => {
   for (const file of ["dist/node-wasm.js", "dist/node-wasm.d.ts"]) {
-    assert(existsSync(join(root, file)), `missing ${file}`);
+    assert(existsSync(packagePath(file)), `missing ${file}`);
   }
-  const nodeText = readFileSync(join(root, "dist/node-wasm.js"), "utf8");
+  const nodeText = readFileSync(packagePath("dist/node-wasm.js"), "utf8");
   assert(/["']node:fs\/promises["']/.test(nodeText),
     "node-wasm.js must read the packaged binary via node:fs/promises");
   assert(nodeText.includes("wasmBinary"),
@@ -182,28 +190,29 @@ check("Node WASM helper is emitted and Node-only", () => {
 
   // Node builtins must never leak into any other top-level dist entry.
   const builtin = /["']node:[a-z_]+["']/;
-  for (const name of readdirSync(join(root, "dist"))) {
-    if (!name.endsWith(".js") || name === "node-wasm.js" || name === "node-native-probe.js") continue;
-    const text = readFileSync(join(root, "dist", name), "utf8");
+  for (const name of readdirSync(distOutput)) {
+    if (!name.endsWith(".js") || name === "node-wasm.js" ||
+        name === "node-native-probe.js" || name === "node-native-host.js") continue;
+    const text = readFileSync(join(distOutput, name), "utf8");
     assert(!builtin.test(text), `Node builtin leaked into dist/${name}`);
   }
-  const probeText = readFileSync(join(root, "dist/node-native-probe.js"), "utf8");
+  const probeText = readFileSync(packagePath("dist/node-native-probe.js"), "utf8");
   assert(/node:fs\/promises/.test(probeText), "native probe must use real Node filesystem metadata");
   return "Node builtins confined to isolated Node-only helpers";
 });
 
 check("native artifact probe is dynamically isolated", () => {
   for (const file of ["dist/native-discovery.js", "dist/native-discovery.d.ts", "dist/node-native-probe.js"]) {
-    assert(existsSync(join(root, file)), `missing ${file}`);
+    assert(existsSync(packagePath(file)), `missing ${file}`);
   }
-  const discovery = readFileSync(join(root, "dist/native-discovery.js"), "utf8");
+  const discovery = readFileSync(packagePath("dist/native-discovery.js"), "utf8");
   assert(discovery.includes('import("./node-native-probe.js")'), "native probe must be dynamically loaded");
   assert(!/\bfrom\s*["']\.\/node-native-probe\.js["']/.test(discovery), "native probe has static import");
   return "Node file probe dynamically loaded and device availability remains host-authoritative";
 });
 
 check("wasm-runtime imports the Node helper dynamically only", () => {
-  const text = readFileSync(join(root, "dist/wasm-runtime.js"), "utf8");
+  const text = readFileSync(packagePath("dist/wasm-runtime.js"), "utf8");
   assert(text.includes('import("./node-wasm.js")'), "missing dynamic Node helper import");
   assert(!/\bfrom\s*["']\.\/node-wasm\.js["']/.test(text),
     "static Node helper import in the browser-facing wasm-runtime entry");
@@ -211,7 +220,7 @@ check("wasm-runtime imports the Node helper dynamically only", () => {
 });
 
 check("chemistry bridge is only dynamically imported", () => {
-  const file = join(root, "dist/vendor/platform/web/pxw_chemistry_advanced.js");
+  const file = packagePath("dist/vendor/platform/web/pxw_chemistry_advanced.js");
   const lines = readFileSync(file, "utf8").split(/\r?\n/);
   for (const line of lines) {
     if (!line.includes("chem_advanced_bridge.mjs")) continue;
@@ -229,7 +238,7 @@ check("public entries have no private vendor static imports", () => {
   ];
   const staticImport = /\b(?:import|export)\b[^\n]*?\bfrom\s*["']\.\/vendor\//;
   for (const file of files) {
-    const text = readFileSync(join(root, file), "utf8");
+    const text = readFileSync(packagePath(file), "utf8");
     assert(!staticImport.test(text), `static vendor import in ${file}`);
   }
   return `${files.length} entries use lazy loadModule only`;
@@ -246,7 +255,7 @@ check("optional entries never statically import third-party engines", () => {
   const heavy = /["'](?:three(?:\/[A-Za-z0-9._/-]+)?|three-gpu-pathtracer|three-mesh-bvh|xatlas-web|manifold-3d|@recast-navigation\/[A-Za-z0-9._/-]+|recast-navigation|meshoptimizer|draco3d|ktx-parse|bitecs|denoiser|@pmndrs\/upscaler)["']/;
   const staticImport = /\b(?:import|export)\b[^\n]*?\bfrom\s*["'][^"']+["']/g;
   for (const file of optional) {
-    const full = join(root, file);
+    const full = packagePath(file);
     assert(existsSync(full), `missing optional entry ${file} (run npm run build)`);
     const text = stripComments(readFileSync(full, "utf8"));
     let m;
@@ -258,8 +267,8 @@ check("optional entries never statically import third-party engines", () => {
 });
 
 // ---- runtime capability inventory -----------------------------------------
-const capUrl = pathToFileURL(join(root, "dist", "capabilities.js")).href;
-const chemUrl = pathToFileURL(join(root, "dist", "chemistry.js")).href;
+const capUrl = pathToFileURL(packagePath("dist/capabilities.js")).href;
+const chemUrl = pathToFileURL(packagePath("dist/chemistry.js")).href;
 let caps, chem;
 try {
   caps = await import(capUrl);
@@ -272,7 +281,7 @@ try {
 if (caps) {
   check("chemistry masks are exact", () => {
     const expected = {
-      NATIVE_CPU: 0x180f, NATIVE_GPU: 0x080d, BROWSER_GPU: 0x180f,
+      NATIVE_CPU: 0x180f, NATIVE_GPU: 0x280d, BROWSER_GPU: 0x180f,
       WASM_HOST: 0x180f, CANTERA_ORACLE: 0x1fdf,
     };
     const actual = caps.CHEMISTRY_VERIFIED_MASKS;
@@ -286,7 +295,7 @@ if (caps) {
     const expected = [
       "THERMO", "JACOBIAN", "SURFACE_KINETICS", "CONST_VOLUME_REACTOR",
       "CONST_PRESSURE_REACTOR", "CSTR", "PFR", "SENSITIVITY",
-      "ENERGY_EXCHANGE", "DEVICE_BUFFER_ABI",
+      "ENERGY_EXCHANGE",
     ];
     const list = caps.CHEMISTRY_WITHHELD_NATIVE_GPU;
     for (const bit of expected) assert(list.includes(bit), `missing withheld bit ${bit}`);
@@ -330,13 +339,13 @@ if (chem) {
     }
     const gpu = chem.PXW_CHEM_BACKEND.NATIVE_GPU;
     const info = chem.capabilitiesFor(gpu);
-    assert(info.caps === 0x080d, `NATIVE_GPU caps=0x${info.caps.toString(16)}`);
-    assert(info.withheld.includes("DEVICE_BUFFER_ABI"), "device-buffer bit not withheld");
+    assert(info.caps === 0x280d, `NATIVE_GPU caps=0x${info.caps.toString(16)}`);
+    assert((info.caps & chem.PXW_CHEM_CAPS.DEVICE_BUFFER_ABI) !== 0, "verified device-buffer bit missing");
     let refused = false;
     try { chem.assertCapability(gpu, chem.PXW_CHEM_CAPS.THERMO); }
     catch { refused = true; }
     assert(refused, "assertCapability did not refuse withheld THERMO on NATIVE_GPU");
-    return "NATIVE_GPU=0x080d, withheld enforced";
+    return "NATIVE_GPU=0x280d, verified device-buffer ABI and withheld capabilities enforced";
   });
 }
 

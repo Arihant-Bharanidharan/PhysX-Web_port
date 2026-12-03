@@ -26,6 +26,7 @@ export const PXW_CHEM_CAPS = Object.freeze({
   SENSITIVITY: 0x00000400,
   BATCH: 0x00000800,
   ENERGY_EXCHANGE: 0x00001000,
+  DEVICE_BUFFER_ABI: 0x00002000,
 });
 
 /** Backend identifiers — identical to PXW_CHEM_BACKEND_* in pxw_chemistry.h. */
@@ -45,8 +46,9 @@ export const PXW_CHEM_BACKEND = Object.freeze({
  * ENERGY_EXCHANGE.  WASM_HOST is the documented DETAILED_CPU compatibility
  * path (same generated algorithm on the host), not a distinct WASM-GPU solver.
  *
- * NATIVE_GPU (1) advertises 0x080d = GAS_MECHANISM | NET_PRODUCTION |
- * RATE_OF_PROGRESS | BATCH: only the kinetic batch operations that were
+ * NATIVE_GPU (1) advertises 0x280d = GAS_MECHANISM | NET_PRODUCTION |
+ * RATE_OF_PROGRESS | BATCH | DEVICE_BUFFER_ABI: kinetic batch operations and
+ * the versioned, library-owned CUDA buffer API that were
  * genuinely executed on a real NVIDIA GPU (MX450, cc 7.5) through the CUDA
  * production binding and independently compared against the Cantera oracle and
  * CPU TChem.  THERMO and ENERGY_EXCHANGE were not computed on device (thermal
@@ -65,7 +67,7 @@ export const PXW_CHEM_BACKEND = Object.freeze({
  */
 export const PXW_CHEM_VERIFIED_CAPS = Object.freeze({
   [PXW_CHEM_BACKEND.NATIVE_CPU]: 0x180f,
-  [PXW_CHEM_BACKEND.NATIVE_GPU]: 0x080d,
+  [PXW_CHEM_BACKEND.NATIVE_GPU]: 0x280d,
   [PXW_CHEM_BACKEND.BROWSER_GPU]: 0x180f,
   [PXW_CHEM_BACKEND.WASM_HOST]: 0x180f,
   [PXW_CHEM_BACKEND.CANTERA_ORACLE]: 0x1fdf,

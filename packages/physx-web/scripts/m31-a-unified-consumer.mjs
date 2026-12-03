@@ -203,10 +203,11 @@ await check("chemistry: constants, verified masks, withheld NATIVE_GPU bits", as
   assert.equal(chem.PXW_CHEM_BACKEND.NATIVE_GPU, 1);
   assert.equal(chem.PXW_CHEM_BACKEND.CANTERA_ORACLE, 4);
   const masks = PhysX.diagnostics.capabilities().chemistryMasks;
-  assert.equal(masks.NATIVE_GPU, 0x080d);
+  assert.equal(masks.NATIVE_GPU, 0x280d);
   assert.equal(masks.CANTERA_ORACLE, 0x1fdf);
   const native = PhysX.chemistry.capabilitiesFor(1);
-  assert.equal(native.caps, 0x080d);
+  assert.equal(native.caps, 0x280d);
+  assert.ok((native.caps & chemCaps.DEVICE_BUFFER_ABI) === chemCaps.DEVICE_BUFFER_ABI);
   for (const name of ["THERMO", "JACOBIAN", "CONST_VOLUME_REACTOR", "SENSITIVITY", "ENERGY_EXCHANGE"]) {
     assert.ok(native.withheld.includes(name), "NATIVE_GPU must withhold " + name);
   }
@@ -363,7 +364,7 @@ notDemo("audio spatial / mixer buses", "Web Audio AudioContext is a browser glob
 notDemo("acoustics propagation", "needs OfflineAudioContext ConvolverNode rendering");
 notDemo("advanced animation IK / state machine", "needs a Three.js scene graph and real skeleton in a browser");
 notDemo("chemical reactor (Cantera)", "Node-only bridge; no mechanism or reactor was executed here");
-notDemo("native CUDA physics", "requires an injected nativeHost; fail-closed reported above");
+notDemo("native CUDA physics", "binary execution is covered by verify-native-node-host.mjs against a freshly built package; this non-native consumer fixture has no platform addon");
 notDemo("joints / vehicles", "MISSING BINDING; RAW upstream access only");
 notDemo("destruction (Blast)", "BACKEND UNSUPPORTED in the browser/WASM port");
 

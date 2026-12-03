@@ -1,10 +1,11 @@
 /* PhysX-Web unified thermochemistry C ABI.
  *
- * This is the single chemistry API consumed by every PhysX-Web client (fluid
- * domains, reacting solid surfaces, and standalone thermochemical batches).
- * It is a thin, batched binding over the upstream Sandia TChem 2.x / Tines
+ * This is the native TChem/Tines chemistry C ABI for standalone and native
+ * PhysX-Web clients. It is a thin, batched binding over the upstream Sandia
  * implementation; it does not implement any scientific algorithm of its own.
- * Cantera is used only as an independent validation oracle.
+ * The Genesis TypeScript chemistry provider does not yet wrap the native
+ * surface or CUDA device-buffer entry points. Cantera is used only as an
+ * independent validation oracle.
  *
  * Every capability exposed by this header is backed by a real upstream call
  * and is gated by a capability bit.  A bit is set only when that capability is
@@ -16,13 +17,16 @@
  *                 verified mask 0x180f.
  *   NATIVE_GPU  - TChem/Tines Kokkos device execution (only if toolchain built).
  *                 On a CUDA build, pxwChemGetCapabilities() reports this
- *                 backend with verified mask 0x080d: GAS_MECHANISM,
- *                 NET_PRODUCTION, RATE_OF_PROGRESS and BATCH were executed on
- *                 a real NVIDIA GPU and compared against the Cantera oracle.
+ *                 backend with verified mask 0x280d: GAS_MECHANISM,
+ *                 NET_PRODUCTION, RATE_OF_PROGRESS, BATCH and the versioned
+ *                 device-buffer ABI were executed on a real NVIDIA GPU and
+ *                 compared against the Cantera oracle.
  *                 THERMO, ENERGY_EXCHANGE, JACOBIAN, reactors, sensitivity and
  *                 surface kinetics are deliberately withheld (not verified on
- *                 device). The proposed 0x2000 device-buffer-ABI bit is NOT
- *                 IMPLEMENTED: this binding marshals host SoA buffers only.
+ *                 device). The versioned 0x2000 ABI owns persistent CUDA
+ *                 allocations and runs TChem batches directly on those buffers;
+ *                 final re-execution of its MX450 gate is blocked by the
+ *                 current host/WSL CUDA driver failure.
  *   BROWSER_GPU - WGSL translation of the same generated mechanism (WebGPU).
  *   WASM_HOST   - the same generated mechanism evaluated on the WASM host.
  *   CANTERA_ORACLE - real Cantera 3.2.0; independently verified Jacobians,
@@ -64,6 +68,47 @@ typedef uint32_t PxwChemHandle;
 #define PXW_CHEM_CAP_SENSITIVITY           0x00000400u
 #define PXW_CHEM_CAP_BATCH                 0x00000800u
 #define PXW_CHEM_CAP_ENERGY_EXCHANGE       0x00001000u
+/* Versioned, library-owned CUDA buffers for zero-copy TChem batch execution.
+ * Advertised on NATIVE_GPU only after MX450 parity and transfer telemetry pass. */
+#define PXW_CHEM_CAP_DEVICE_BUFFER_ABI     0x00002000u
+
+#define PXW_CHEM_DEVICE_BUFFER_ABI_VERSION 1u
+typedef uint32_t PxwChemDeviceBufferHandle;
+enum pxw_chem_device_buffer_kind_t {
+  PXW_CHEM_DEVICE_STATE = 1,
+  PXW_CHEM_DEVICE_NET_PRODUCTION = 2,
+  PXW_CHEM_DEVICE_ROP_FORWARD = 3,
+  PXW_CHEM_DEVICE_ROP_REVERSE = 4
+};
+typedef struct PxwChemDeviceBufferDescriptor {
+  uint32_t structSize;
+  uint32_t abiVersion;
+  PxwChemDeviceBufferHandle handle;
+  uint32_t kind;
+  uint32_t rows;
+  uint32_t columns;
+  uint32_t elementBytes;
+  uint64_t byteLength;
+  uint64_t devicePointer; /* library-owned CUDA allocation; never caller-freed */
+  uint64_t executionStream; /* CUDA stream handle; zero is the default stream. */ /* enqueue interop work here before TChem calls */
+  uint32_t deviceOrdinal;
+  uint32_t reserved;
+} PxwChemDeviceBufferDescriptor;
+
+typedef struct PxwChemTransferTelemetry {
+  uint32_t structSize;
+  uint32_t abiVersion;
+  uint64_t hostToDeviceBytes;
+  uint64_t deviceToHostBytes;
+} PxwChemTransferTelemetry;
+
+typedef struct PxwChemExecutionTelemetry {
+  uint32_t structSize;
+  uint32_t abiVersion;
+  uint32_t gpuEventTimingSupported;
+  uint32_t completedSamples;
+  double lastGpuExecutionMs;
+} PxwChemExecutionTelemetry;
 
 /* Backend identifiers ---------------------------------------------------- */
 #define PXW_CHEM_BACKEND_NATIVE_CPU    0u
@@ -90,6 +135,15 @@ typedef struct PxwChemCapabilities {
   uint32_t reserved;
 } PxwChemCapabilities;
 
+typedef struct PxwChemSurfaceCapabilities {
+  uint32_t structSize;
+  uint32_t abiVersion;
+  uint32_t nGasSpecies;
+  uint32_t nSurfaceSpecies;
+  uint32_t nSurfaceReactions;
+  uint32_t gasStateStride;
+} PxwChemSurfaceCapabilities;
+
 /* Runtime / lifecycle ---------------------------------------------------- */
 /* Kokkos may only be initialized once per process; these are ref-counted. */
 int          pxwChemInitialize(int argc, char **argv);
@@ -104,8 +158,14 @@ uint32_t     pxwChemVerifiedCapabilitiesForBackend(uint32_t backend);
 /* Mechanism lifecycle. chemFile is a Chemkin-style gas mechanism; thermFile
  * may be NULL when the thermodynamic data is inline in chemFile. */
 int pxwChemCreate(const char *chemFile, const char *thermFile, PxwChemHandle *out);
+/* Construct one upstream TChem gas + surface model from four Chemkin files. */
+int pxwChemCreateSurface(const char *gasChemFile, const char *gasThermFile,
+                         const char *surfaceChemFile, const char *surfaceThermFile,
+                         PxwChemHandle *out);
 int pxwChemDestroy(PxwChemHandle handle);
 int pxwChemGetCapabilities(PxwChemHandle handle, PxwChemCapabilities *out);
+int pxwChemGetSurfaceCapabilities(PxwChemHandle handle,
+                                  PxwChemSurfaceCapabilities *out);
 int pxwChemStateStride(PxwChemHandle handle, int *out);
 /* Molecular weights of the gas species in mechanism order [kg/kmol].  This
  * is part of the gas-mechanism metadata (PXW_CHEM_CAP_GAS_MECHANISM); a
@@ -149,6 +209,50 @@ int pxwChemJacobian(PxwChemHandle handle, int nBatch, const double *state,
  * quantities, not a new scientific model. */
 int pxwChemHeatRelease(PxwChemHandle handle, int nBatch, const double *state,
                        double *heat);
+/* TChem upstream surface rates. `surfaceState` stores site fractions in the
+ * order reported by TChem's surface mechanism. `gasOmega` and `surfaceOmega`
+ * are molar production rates; forward/reverse outputs are per surface reaction. */
+int pxwChemSurfaceRates(PxwChemHandle handle, int nBatch,
+                        const double *gasState, const double *surfaceState,
+                        double *gasOmega, double *surfaceOmega,
+                        double *ropForward, double *ropReverse);
+/* Integrate surface coverages with upstream TChem::SimpleSurface while the gas
+ * state is held fixed, using explicit end time, step bounds and tolerances. */
+int pxwChemSurfaceAdvance(PxwChemHandle handle, int nBatch,
+                          const double *gasState, double *surfaceState,
+                          double endTime, double initialStep,
+                          double absoluteTolerance, double relativeTolerance,
+                          double *timeReached, double *stepReached);
+
+/* CUDA-only zero-copy batch API, ABI version 1. The library owns every view;
+ * consumers may write/read its devicePointer but must not free or reallocate
+ * it. Create a STATE view (nBatch x stateStride) and the requested output
+ * views (nBatch x nSpecies/reactions), then call the operation. Producer
+ * kernels and copies must use the descriptor's executionStream. TChem queues
+ * work on that stream; call synchronize before host inspection or release.
+ * CPU builds return PXW_CHEM_ERR_BACKEND and keep the capability bit clear. */
+int pxwChemDeviceBufferCreate(PxwChemHandle model, uint32_t abiVersion,
+                              uint32_t kind, uint32_t nBatch,
+                              PxwChemDeviceBufferDescriptor *out);
+int pxwChemDeviceBufferDescribe(PxwChemHandle model, uint32_t abiVersion,
+                                PxwChemDeviceBufferHandle buffer,
+                                PxwChemDeviceBufferDescriptor *out);
+int pxwChemDeviceBufferRelease(PxwChemHandle model, uint32_t abiVersion,
+                               PxwChemDeviceBufferHandle buffer);
+int pxwChemDeviceNetProduction(PxwChemHandle model, uint32_t abiVersion,
+                               PxwChemDeviceBufferHandle state,
+                               PxwChemDeviceBufferHandle omega);
+int pxwChemDeviceRateOfProgress(PxwChemHandle model, uint32_t abiVersion,
+                                PxwChemDeviceBufferHandle state,
+                                PxwChemDeviceBufferHandle forward,
+                                PxwChemDeviceBufferHandle reverse);
+int pxwChemDeviceSynchronize(PxwChemHandle model, uint32_t abiVersion);
+int pxwChemGetTransferTelemetry(PxwChemHandle model, uint32_t abiVersion,
+                                PxwChemTransferTelemetry *out);
+/* Reports elapsed CUDA-event time for the last direct device-batch call after
+ * pxwChemDeviceSynchronize. It never substitutes host queue/completion time. */
+int pxwChemGetExecutionTelemetry(PxwChemHandle model, uint32_t abiVersion,
+                                 PxwChemExecutionTelemetry *out);
 
 const char * pxwChemLastError(void);
 

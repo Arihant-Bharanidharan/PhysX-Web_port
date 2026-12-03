@@ -59,7 +59,7 @@ import {
 
 console.log(capabilitiesFor(PXW_CHEM_BACKEND.NATIVE_GPU));
 try {
-  // THERMO is intentionally withheld on NATIVE_GPU (mask 0x080d).
+  // THERMO is intentionally withheld on NATIVE_GPU (mask 0x280d).
   assertCapability(PXW_CHEM_BACKEND.NATIVE_GPU, PXW_CHEM_CAPS.THERMO);
 } catch (err) {
   if (err instanceof CapabilityError) console.warn(chemistryStatus());

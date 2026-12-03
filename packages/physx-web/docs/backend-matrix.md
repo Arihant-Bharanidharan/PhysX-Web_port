@@ -40,7 +40,7 @@ Chemistry uses its own numeric backend ids, independent of the physics `BackendK
 | Id | Name | Verified mask | Notable bits |
 |---|---|---|---|
 | 0 | `NATIVE_CPU` | `0x180f` | GAS_MECHANISM, THERMO, NET_PRODUCTION, RATE_OF_PROGRESS, BATCH, ENERGY_EXCHANGE |
-| 1 | `NATIVE_GPU` | `0x080d` | GAS_MECHANISM, NET_PRODUCTION, RATE_OF_PROGRESS, BATCH only |
+| 1 | `NATIVE_GPU` | `0x280d` | Native TChem C ABI: GAS_MECHANISM, NET_PRODUCTION, RATE_OF_PROGRESS, BATCH, device-buffer ABI |
 | 2 | `BROWSER_GPU` | `0x180f` | generated WGSL mechanism on the device |
 | 3 | `WASM_HOST` | `0x180f` | same generated mechanism evaluated on the host |
 | 4 | `CANTERA_ORACLE` | `0x1fdf` | only backend with JACOBIAN, reactors, SENSITIVITY |
@@ -66,8 +66,9 @@ assertCapability(PXW_CHEM_BACKEND.NATIVE_GPU, PXW_CHEM_CAPS.THERMO);
 
 `THERMO`, `JACOBIAN`, `SURFACE_KINETICS`, all four reactors
 (`CONST_VOLUME_REACTOR`, `CONST_PRESSURE_REACTOR`, `CSTR`, `PFR`), `SENSITIVITY`,
-`ENERGY_EXCHANGE`, and the unimplemented `0x2000` device-buffer bit. Thermal scalars
-and heat output are zero on the device, so those bits are deliberately clear.
+`ENERGY_EXCHANGE` remain withheld. The native C ABI includes the versioned
+`0x2000` device-buffer bit; the Genesis TypeScript chemistry factory does not yet
+wrap the native TChem device-buffer provider.
 
 ### Oracle availability
 

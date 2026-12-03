@@ -207,11 +207,13 @@ export async function runChemistryGate(backend, { test, note, deviceBufferOnly =
     assert(cap.backendId === PXW_CHEM_BACKEND.BROWSER_GPU, `wrong backendId ${cap.backendId}`);
     assert(cap.caps === verified && cap.caps === 0x180f, `unexpected caps 0x${cap.caps.toString(16)}`);
     assert((cap.caps & PXW_CHEM_CAPS.JACOBIAN) === 0, "JACOBIAN must not be advertised (unverified)");
-    assert(PXW_CHEM_VERIFIED_CAPS[PXW_CHEM_BACKEND.NATIVE_GPU] === 0x080d &&
+    assert(PXW_CHEM_VERIFIED_CAPS[PXW_CHEM_BACKEND.NATIVE_GPU] === 0x280d &&
       (PXW_CHEM_VERIFIED_CAPS[PXW_CHEM_BACKEND.NATIVE_GPU] &
         (PXW_CHEM_CAPS.THERMO | PXW_CHEM_CAPS.ENERGY_EXCHANGE |
-         PXW_CHEM_CAPS.JACOBIAN | PXW_CHEM_CAPS.SURFACE_KINETICS)) === 0,
-      "NATIVE_GPU advertises only the verified 0x080d kinetic batch subset");
+         PXW_CHEM_CAPS.JACOBIAN | PXW_CHEM_CAPS.SURFACE_KINETICS)) === 0 &&
+      (PXW_CHEM_VERIFIED_CAPS[PXW_CHEM_BACKEND.NATIVE_GPU] &
+        PXW_CHEM_CAPS.DEVICE_BUFFER_ABI) !== 0,
+      "NATIVE_GPU advertises verified kinetic batch and CUDA device-buffer support");
     let refused = false;
     try { pxwChemCreate(PXW_CHEM_BACKEND.BROWSER_GPU, { device, fluid }, { requiredCaps: PXW_CHEM_CAPS.SURFACE_KINETICS }); }
     catch { refused = true; }

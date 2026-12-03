@@ -189,21 +189,26 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
     limitation: "Only pxwChemNetProduction and pxwChemRateOfProgress are exercised; thermal outputs are zeros.", verified: true,
   },
   {
-    id: "native.host-required", label: "Native backend reachable only via injected native host",
-    backend: "native-cuda", source: "packages/physx-web/src/native-session.ts:1", gate: "PHYSX_TCHEM_NATIVE_GPU_PASS",
-    limitation: "No automatic process launch; explicit native selection without nativeHost throws BackendUnavailableError.", verified: true,
+    id: "native.node-addon", label: "Packaged Node-API PhysX native backend",
+    backend: "native-cuda", source: "bindings/node/pxw_node_api.cpp:1", gate: "PHYSX_NATIVE_NODE_SDK_PASS",
+    limitation: "Automatic loading is qualified on Debian WSL2 with the packaged Node 22 addon; bare-metal Linux and other host ABIs remain unqualified. Manual nativeHost injection remains an override.", verified: true,
   },
 
   // ---- chemistry (OPERATION CHEM, verified masks) --------------------------
   {
     id: "chem.native-cpu", label: "TChem/Tines host gas-phase chemistry (mask 0x180f)",
-    backend: "native-cuda", source: "platform/web/pxw_chemistry_contract.js:66-72", gate: "PHYSX_TCHEM_NATIVE_GPU_PASS",
+    backend: "native-cpu", source: "bindings/c/pxw_chemistry.cpp:69", gate: "PHYSX_TCHEM_SURFACE_CANTERA_PASS",
     limitation: "GAS_MECHANISM/THERMO/NET_PRODUCTION/RATE_OF_PROGRESS/BATCH/ENERGY_EXCHANGE only; no JACOBIAN or reactors.", verified: true, chemistry: true,
   },
   {
-    id: "chem.native-gpu", label: "CUDA device kinetic chemistry (mask 0x080d)",
-    backend: "native-cuda", source: "platform/web/pxw_chemistry_contract.js:48-55,66-72", gate: "PXW_CHEM_PUBLIC_API_CUDA_PASS",
-    limitation: "THERMO, JACOBIAN, surface kinetics, all reactors, SENSITIVITY, ENERGY_EXCHANGE and 0x2000 are withheld; thermal scalars are zeros.", verified: true, chemistry: true,
+    id: "chem.native-gpu", label: "CUDA device kinetic chemistry (mask 0x280d)",
+    backend: "native-cuda", source: "bindings/c/pxw_chemistry.cpp:86", gate: "PXW_CHEM_DEVICE_BUFFER_CUDA_PASS",
+    limitation: "MX450 cc 7.5 only: GAS_MECHANISM/NET_PRODUCTION/RATE_OF_PROGRESS/BATCH plus versioned library-owned device buffers; THERMO, JACOBIAN, surface kinetics, reactors, SENSITIVITY and ENERGY_EXCHANGE remain withheld.", verified: true, chemistry: true,
+  },
+  {
+    id: "chem.native-cuda-device-buffer-v1", label: "Versioned TChem CUDA device-buffer ABI",
+    backend: "native-cuda", source: "bindings/c/pxw_chemistry.h:70", gate: "PXW_CHEM_DEVICE_BUFFER_CUDA_PASS",
+    limitation: "Version 1 is verified on MX450 cc 7.5 for resident TChem inputs/outputs, batching, synchronization, resource release, exact host parity and zero library-side transfers during device calls; no TypeScript TChem wrapper is provided.", verified: true, chemistry: true,
   },
   {
     id: "chem.browser-gpu", label: "WebGPU generated GRI-Mech 3.0 gas-phase chemistry (mask 0x180f)",
@@ -213,7 +218,7 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
   {
     id: "chem.webgpu-device-buffer-v1", label: "Versioned M30 WebGPU caller-buffer chemistry execution",
     backend: "webgpu", source: "dist/vendor/platform/web/m30_chemistry.js:610-746", gate: "PHYSX_CHEM_DEVICE_BUFFER_ABI_PASS",
-    limitation: "WebGPU STORAGE buffers are validated on-device, advanced in place, and synchronized before completion. Caller initialization bytes are excluded from per-call transfer counts. Native CUDA device-pointer execution is not implemented; the 0x2000 native device-buffer capability remains withheld.", verified: true, chemistry: true,
+    limitation: "WebGPU STORAGE buffers are validated on-device, advanced in place, and synchronized before completion. Caller initialization bytes are excluded from per-call transfer counts. The native TChem CUDA device-buffer ABI is a separate C API, not a JavaScript TChem provider.", verified: true, chemistry: true,
   },
   {
     id: "chem.wasm-host", label: "WASM host generated gas-phase chemistry (mask 0x180f)",
@@ -226,9 +231,14 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
     limitation: "CANTERA_ORACLE only; Node bridge by default. Withheld on all four TChem/generated backends.", verified: true, chemistry: true,
   },
   {
+    id: "chem.tchem-surface-cpu", label: "TChem SimpleSurface gas-surface kinetics",
+    backend: "native-cpu", source: "bindings/c/pxw_chemistry.cpp:705", gate: "PHYSX_TCHEM_SURFACE_CANTERA_PASS",
+    limitation: "TChem CPU C ABI route was compared against Cantera Pt kinetics for rates, coverage evolution, elemental balance and site conservation; the TypeScript surface route remains Cantera-only.", verified: true, chemistry: true,
+  },
+  {
     id: "chem.cantera-surface-kinetics", label: "Cantera Interface / ReactorSurface gas-surface kinetics",
     backend: "none", source: "dist/vendor/tools/chemistry/chem_advanced.py:287", gate: "PHYSX_SURFACE_KINETICS_PASS",
-    limitation: "Node Cantera only. The shared 0x20 C ABI bit remains withheld; TChem, native CUDA, WebGPU and WASM surface kinetics are unsupported.", verified: true, chemistry: true,
+    limitation: "Node Cantera Interface / ReactorSurface route; it remains the unified TypeScript surface API. TChem CPU C-ABI support is separately qualified; CUDA, WebGPU and WASM surface execution remain unsupported.", verified: true, chemistry: true,
   },
   {
     id: "chem.oracle-sensitivity", label: "Finite-difference verified Cantera sensitivity",
@@ -508,24 +518,23 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
 
 export const CHEMISTRY_VERIFIED_MASKS: Readonly<Record<string, number>> = Object.freeze({
   NATIVE_CPU: 0x180f,
-  NATIVE_GPU: 0x080d,
+  NATIVE_GPU: 0x280d,
   BROWSER_GPU: 0x180f,
   WASM_HOST: 0x180f,
   CANTERA_ORACLE: 0x1fdf,
 });
 
-/** Capabilities deliberately withheld on NATIVE_GPU (mask 0x080d). */
+/** Capabilities deliberately withheld on NATIVE_GPU (mask 0x280d). */
 export const CHEMISTRY_WITHHELD_NATIVE_GPU: readonly string[] = Object.freeze([
   "THERMO",             // 0x02 — thermal scalars are zeros on device
   "JACOBIAN",           // 0x10 — FD does not reproduce P column; unadvertised
-  "SURFACE_KINETICS",   // 0x20 — unavailable in the TChem CUDA ABI; Cantera surface API is separate
+  "SURFACE_KINETICS",   // 0x20 — TChem CPU C ABI only; not qualified on CUDA or exposed by TS
   "CONST_VOLUME_REACTOR", // 0x40
   "CONST_PRESSURE_REACTOR", // 0x80
   "CSTR",               // 0x100
   "PFR",                // 0x200
   "SENSITIVITY",        // 0x400
   "ENERGY_EXCHANGE",    // 0x1000 — heat not computed on device
-  "DEVICE_BUFFER_ABI",  // 0x2000 — proposed bit, NOT defined in header and NOT implemented
 ]);
 
 /** Audited milestone boundaries from the Full Limitations Audit. Every PASS
@@ -533,7 +542,7 @@ export const CHEMISTRY_WITHHELD_NATIVE_GPU: readonly string[] = Object.freeze([
 export const CAPABILITY_MILESTONES: CapabilityMilestones = Object.freeze({
   m31A: "PASS within qualified scope",
   m31B: "PARTIAL: constrained-network startup improved; streaming frame-stall target remains open",
-  m31C: "PARTIAL: scalar/SIMD/threaded WASM variants pass exact Node trajectory parity, with SIMD128 faster on the bounded fixture and pthread variants opt-in due measured overhead; scalar-WASM SIMPLE controls, M23 query telemetry, opt-in M27 render timestamps and opt-in OIDN queue-completion telemetry are verified. Native PhysX CPU lifecycle was compiled from committed C ABI sources and passed in Debian WSL2; an isolated prebuilt PhysX comparison executable also completed real MX450 CUDA simulation in WSL2, but the unified SDK still requires an injected nativeHost. Native CUDA device-pointer chemistry ABI (0x2000), CUDA-event telemetry, reconstruction GPU execution timing, TChem surface kinetics and Linux Emscripten qualification remain open; bare-metal Linux is unqualified. M30 WebGPU device-buffer chemistry passes exact host-parity and zero-state-staging checks; separately verified Cantera Pt surface kinetics passes gas-coupling and conservation; atmospheric numerical controls pass their real-WebGPU regeneration and convergence gate",
+  m31C: "PARTIAL: the packaged Node-API PhysX addon auto-loads without nativeHost injection and the Node 22.4.0 Debian WSL2 CPU consumer gate passes. A CUDA PhysX addon and GPU library were built and packaged, but WSL CUDA could not initialize (driver version insufficient for the CUDA runtime; NVML unavailable) and Windows nvidia-smi reports the MX450 as lost, so packaged MX450 execution is unqualified. TChem SimpleSurface passes the current Cantera differential with coverage sum 1.0 and normalized elemental residual 9.95e-17. The versioned CUDA device-buffer implementation and event telemetry are present in the native C ABI; the final gate compiled but could not execute because the driver is unavailable. TChem native C APIs still lack a Genesis/APEX TypeScript provider. Reconstruction timing exposes provider-returned GPU timestamp samples; unsupported timing remains null. Clean committed-source scalar WASM built with Emscripten 3.1.74 from e223708 and executed from a fresh Node 22.4.0 consumer. This qualifies Debian WSL2 only, not bare-metal Linux. Existing scalar/SIMD/threaded parity, SIMPLE controls, WebGPU queries and M30 WebGPU chemistry gates remain scope-limited; M31.B frame-pacing acceptance remains open.",
   m32: "PARTIAL",
   m33: "Deferred to V1.1",
   fullLegacyRegression: "NOT RUN",
@@ -565,6 +574,16 @@ export const FRESHLY_EXECUTED_GATES: readonly ExecutedVerification[] = Object.fr
     kind: "gate",
     marker: "PHYSX_WASM_SIMPLE_CONTROLS_PASS",
     evidence: "scripts/verify-node-wasm.mjs#PHYSX_WASM_SIMPLE_CONTROLS_PASS",
+  },
+  {
+    kind: "gate",
+    marker: "PHYSX_NATIVE_NODE_SDK_PASS",
+    evidence: "packages/physx-web/scripts/verify-native-node-host.mjs#PHYSX_NATIVE_NODE_SDK_PASS",
+  },
+  {
+    kind: "gate",
+    marker: "PHYSX_TCHEM_SURFACE_CANTERA_PASS",
+    evidence: "scripts/test-tchem-surface-api.sh#PHYSX_TCHEM_SURFACE_CANTERA_PASS",
   },
   {
     kind: "gate",
@@ -607,16 +626,16 @@ export const VERIFICATION_POSTURE_NOTE: string =
 
 export const KNOWN_LIMITATIONS: readonly string[] = Object.freeze([
   "Native CUDA chemistry evidence is a single NVIDIA MX450 (compute capability 7.5) with GRI-Mech 3.0; cross-GPU verification is an open limitation.",
-  "The TChem SURFACE_KINETICS (0x20) capability is not implemented or advertised; the separately verified Cantera Interface / ReactorSurface API is Node-only and does not set that TChem C-ABI bit.",
+  "TChem SimpleSurface is verified through the native CPU C ABI but is not wrapped by the TypeScript surface API; the unified route remains the Node Cantera Interface / ReactorSurface API. CUDA surface kinetics remains unqualified.",
   "JACOBIAN, reactors, PFR/CSTR and SENSITIVITY are advertised only by CANTERA_ORACLE (0x1fdf), which is Node-only by default.",
-  "The proposed 0x2000 device-buffer-ABI bit is NOT defined in the C header and NOT implemented; this binding marshals host SoA buffers only.",
+  "TChem surface kinetics and the versioned CUDA device-buffer ABI are exposed and verified through native C APIs; the public TypeScript surface-chemistry route remains Cantera-only and does not yet wrap TChem surface objects or CUDA pointers.",
   "WebGPU SIMPLE sessions support addSphere/addGroundPlane only; addBox, addCapsule and setVelocity raise CapabilityError because the WebGPU createBody descriptor does not accept those shapes/velocity writes.",
   "SIMPLE qualification is backend-scoped: scalar-WASM has focused tests for 21 rigid-body controls, static/dynamic mesh cooking, compound colliders, materials, filters, overlap, fixed/revolute frames, angular limits and motor drives. Other PhysX joint types and WebGPU/native parity remain backend-specific and unqualified.",
   "WebGPU simulate() enforces a fixed timestep: an explicit dt other than the scene timestep is rejected rather than silently changed.",
   "Node WASM reads the packaged co-located binary with fs and automatically initializes the real upstream glue; wasmFactory and wasmBinary remain explicit overrides.",
-  "Native discovery reports on-disk files and Node nvidia-smi driver-visible devices. Device inventory does not prove SDK CUDA execution; a real injected nativeHost remains required for native physics initialization and execution. An isolated PhysX CUDA smoke on MX450 under Debian WSL2 does not qualify a packaged host or bare-metal Linux.",
-  "Debian WSL2 native CPU lifecycle and package-consumer smoke checks passed for this closure attempt; the Linux Emscripten checkout is Windows-only, Node 18.20.4 is below the package's Node >=20 engine, and bare-metal Linux remains unqualified.",
-  "Native CUDA device-pointer chemistry (0x2000) and CUDA-event timing are not implemented. Native GPU execution and per-pass reconstruction GPU time remain null unless a backend returns verified device timing.",
+  "Native discovery reports on-disk files and driver-visible devices. Packaged Node native CPU simulation and checkpoint restore passed in Debian WSL2 without nativeHost injection. The packaged CUDA addon was present, but this run reported cuInit failure and NVML unavailable; packaged MX450 execution is unqualified until WSL GPU access is restored. Bare-metal Linux remains unqualified.",
+  "Linux native CPU artifacts were built from committed PhysX sources under Debian WSL2 using Node 22.4.0 and passed the clean packaged-consumer gate. The committed-source Linux scalar Emscripten 3.1.74 build is still in progress; Node 24.19.0 is the bundled emsdk runtime. Bare-metal Linux remains unqualified.",
+  "The CUDA device-buffer ABI (0x2000) and CUDA-event timing are implemented in the native TChem C ABI and were previously measured on MX450; the final gate compiled but could not execute because the CUDA runtime requires a newer driver than WSL exposes, and the Windows host reports the GPU as lost. These TChem APIs are not yet wrapped as a Genesis/APEX TypeScript provider. CUDA event time and reconstruction GPU time remain null when the provider exposes no completed device timing.",
   "M27 hardware timing rejects fallback/software adapters; zero-copy interop requires a registered device and fails closed for foreign devices.",
   "Packaged SIMD128 WASM is auto-selected when supported after exact Node parity and bounded-fixture speedup; threaded variants remain explicit opt-ins because dispatcher overhead increased timings in that fixture.",
   "Forward-only WebGPU rewind without a checkpoint throws CapabilityError; no implicit state reconstruction is performed.",

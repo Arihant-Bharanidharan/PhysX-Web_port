@@ -189,10 +189,11 @@ export function assertCapability(backend: number, requiredCaps: number): void;
 export function chemistryStatus(): string;
 ```
 
-Native GPU mask `0x080d` advertises only GAS_MECHANISM, NET_PRODUCTION,
-RATE_OF_PROGRESS, BATCH. Withheld on NATIVE_GPU: THERMO, JACOBIAN,
-SURFACE_KINETICS, all four reactors, SENSITIVITY, ENERGY_EXCHANGE, and the
-unimplemented `0x2000` device-buffer bit. CANTERA_ORACLE (`0x1fdf`) is the only
+Native TChem GPU C ABI mask `0x280d` advertises GAS_MECHANISM, NET_PRODUCTION,
+RATE_OF_PROGRESS, BATCH, and the implemented versioned `0x2000` device-buffer
+bit. Withheld on NATIVE_GPU: THERMO, JACOBIAN, SURFACE_KINETICS, all four
+reactors, SENSITIVITY, and ENERGY_EXCHANGE. The TypeScript chemistry factory does
+not yet wrap the native TChem provider. CANTERA_ORACLE (`0x1fdf`) is the only
 backend advertising JACOBIAN/reactors/sensitivity and it is Node-only by default.
 
 ## `./capabilities` — machine-readable inventory

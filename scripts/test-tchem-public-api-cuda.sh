@@ -100,7 +100,7 @@ say "=== run public C API on the real CUDA device ==="
 say "PUBLIC_API_DRIVER_RUN_EXIT=0"
 for token in 'KOKKOS_ENABLE_CUDA=1' 'EXEC_IS_KOKKOS_CUDA=1' \
              'BACKEND_IS_NATIVE_GPU=1' 'CAPS_MATCH_GPU_MASK=1' \
-             'VERIFIED_CAPS_GPU=0x080d' \
+             'VERIFIED_CAPS_GPU=0x280d' \
              'CUDA_KERNEL_LAST_ERROR=0 err=no error' \
              'SHAPES ns=53 nr=325 stride=56 n=12' 'GPU_EVAL_OK'; do
   grep -q "$token" "$EVIDENCE" || fail "missing public-API device evidence: $token"

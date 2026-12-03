@@ -24,9 +24,28 @@ detects the Microsoft kernel. WSL2 success is not bare-metal Linux GPU
 qualification. A compatible Linux browser must separately run the browser
 WebGPU/WASM gates on its actual adapter.
 
-On the development laptop, Debian WSL2 native PhysX CPU and package checks
-passed using Linux CMake 3.31.6 and a SHA-256-verified portable Linux Node
-22.4.0 runtime. The distribution's installed Node 18.20.4 is below the
-package's declared `>=20` requirement. Linux `emcmake` was unavailable, so a
-Linux-hosted WASM rebuild was skipped. No bare-metal Linux, Linux CUDA, or
-Linux browser WebGPU qualification is claimed.
+## M31.C WSL2 build record (2026-12-03)
+
+The Node-API PhysX addons were built from committed native source at
+`47cee8883d6ae43d4caa9de037d034991fbd63a8` using Debian WSL2, GCC 12.2,
+CMake 3.25.1, Ninja 1.11.1 and Node 22.4.0. The CPU addon was installed in a
+fresh npm consumer; `PHYSX_NATIVE_NODE_SDK_PASS` settled a box at
+`y=0.499996` and verified checkpoint restore without `nativeHost` injection.
+The CUDA addon and `libPhysXGpu_64.so` were also built; a build-only CUDA
+architecture override targeted `sm_75` (MX450). The packaged SDK correctly
+fell back to CPU when WSL's CUDA initialization failed.
+
+The Linux scalar WASM artifact was rebuilt from clean committed HEAD
+`e223708129396190cf62a71778eb1a3a1d2400df` with emsdk 3.1.74 (472 Ninja
+compile/link actions; bundled Node 24.19.0). It was installed from a fresh npm
+tarball under Node 22.4.0 and the package quickstart executed as `cpu-wasm`,
+settling the body at `y=0.49999994`. SHA-256: JS
+`99f1c8a2e2a713b19beebaaa3507911478c95d07de3bf5cfe0b3866df290de3a`; WASM
+`087ca64c925b0fd323ef75e0af043a45258efda7c882e45e78da6e47d1134aab`.
+
+CUDA device execution is not qualified in this run: the TChem test compiled but
+reported `CUDA driver version is insufficient for CUDA runtime version`, WSL
+NVML was unavailable, and Windows `nvidia-smi.exe` reported the MX450 as lost.
+No driver was changed and the host was not rebooted. This is Debian WSL2
+qualification only; bare-metal Linux, Linux browser WebGPU and physical CUDA
+execution remain unqualified.

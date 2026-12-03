@@ -115,7 +115,7 @@ export async function probeNativeArtifacts(): Promise<NativeProbeResult> {
       artifacts.push({ path: candidate, sizeBytes: info.size, kind: describeKind(candidate) });
       reasons.push(
         `native artifact present on disk: ${candidate} (${info.size} bytes) — ` +
-        "device availability still requires an injected nativeHost",
+        "artifact presence does not prove loadability; explicit Node native selection validates the packaged addon, and nativeHost remains an override",
       );
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);

@@ -23,7 +23,7 @@ console.log(chemistryStatus());
 | Name | Value | Mask |
 |---|---|---|
 | `NATIVE_CPU` | 0 | `0x180f` |
-| `NATIVE_GPU` | 1 | `0x080d` |
+| `NATIVE_GPU` | 1 | `0x280d` |
 | `BROWSER_GPU` | 2 | `0x180f` |
 | `WASM_HOST` | 3 | `0x180f` |
 | `CANTERA_ORACLE` | 4 | `0x1fdf` |
@@ -120,18 +120,20 @@ gas and coverage evolution, and resource disposal.
 
 ## `NATIVE_GPU` boundary
 
-Mask `0x080d` advertises only `GAS_MECHANISM`, `NET_PRODUCTION`, `RATE_OF_PROGRESS`,
-and `BATCH`. Withheld: `THERMO`, `JACOBIAN`, `SURFACE_KINETICS`, all four reactors,
-`SENSITIVITY`, `ENERGY_EXCHANGE`, and `0x2000`. Thermal scalars and heat output are
-zero on the device, which is why those bits stay clear.
+The native TChem C ABI reports `0x280d`: `GAS_MECHANISM`, `NET_PRODUCTION`,
+`RATE_OF_PROGRESS`, `BATCH`, and the versioned `0x2000` device-buffer ABI.
+`THERMO`, `JACOBIAN`, `SURFACE_KINETICS`, reactors, `SENSITIVITY`, and
+`ENERGY_EXCHANGE` remain withheld on CUDA. This native route is not yet registered
+as a Genesis TypeScript chemistry factory; `createChemistry()` does not create a
+TChem CUDA session.
 
 ```js
 import { capabilitiesFor, assertCapability, PXW_CHEM_BACKEND, PXW_CHEM_CAPS } from "physx-web/chemistry";
 
 const caps = capabilitiesFor(PXW_CHEM_BACKEND.NATIVE_GPU);
-console.log(caps.caps.toString(16)); // "80d"
+console.log(caps.caps.toString(16)); // "280d" (native C ABI mask)
 console.log(caps.withheld);          // names of all withheld capabilities
-assertCapability(PXW_CHEM_BACKEND.NATIVE_GPU, PXW_CHEM_CAPS.BATCH); // ok
+assertCapability(PXW_CHEM_BACKEND.NATIVE_GPU, PXW_CHEM_CAPS.BATCH); // mask check only
 // assertCapability(..., PXW_CHEM_CAPS.THERMO); // throws CapabilityError
 ```
 

@@ -98,7 +98,7 @@ await editor.dispose();
 import { capabilitiesFor, assertCapability, PXW_CHEM_CAPS, PXW_CHEM_BACKEND } from "physx-web/chemistry";
 
 const gpu = capabilitiesFor(PXW_CHEM_BACKEND.NATIVE_GPU);
-console.log(gpu); // { backend: 1, caps: 0x080d, withheld: [...] }
+console.log(gpu); // { backend: 1, caps: 0x280d, withheld: [...] }
 
 // Throws CapabilityError when the bit is not advertised.
 assertCapability(PXW_CHEM_BACKEND.NATIVE_GPU, PXW_CHEM_CAPS.THERMO);

@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const entry = process.env.PHYSX_TEST_PACKAGE_ENTRY;
+const expectedBackend = process.env.PHYSX_EXPECT_NATIVE_BACKEND ?? "native-cpu";
 const sdk = await import(entry ? pathToFileURL(resolve(entry)).href : "../dist/index.js");
 const { createPhysics } = sdk;
 
@@ -10,8 +11,8 @@ const { createPhysics } = sdk;
 // must load the co-located Node-API addon and exercise the upstream C ABI.
 const session = await createPhysics({ backend: "native", gravity: [0, -9.81, 0] });
 try {
-  assert.equal(session.backend, "native-cpu");
-  assert.equal(session.backendDetail.capabilities?.backend, "native-cpu");
+  assert.equal(session.backend, expectedBackend);
+  assert.equal(session.backendDetail.capabilities?.backend, expectedBackend);
   await session.addGroundPlane();
   const body = await session.addBox({ position: [0, 3, 0], halfExtents: [0.5, 0.5, 0.5], mass: 1 });
   for (let i = 0; i < 240; i++) await session.step(1 / 60);

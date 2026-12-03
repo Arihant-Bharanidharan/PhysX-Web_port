@@ -13,7 +13,7 @@
  * It prints PXW_CHEM-ish evidence tokens and exits 0 only when:
  *   - Kokkos was built with CUDA and TChem::exec_space is Kokkos::Cuda,
  *   - pxwChemCreate selected PXW_CHEM_BACKEND_NATIVE_GPU,
- *   - pxwChemGetCapabilities reports the independently verified 0x080d mask,
+ *   - pxwChemGetCapabilities reports the independently verified 0x280d mask,
  *   - pxwChemNetProduction / pxwChemRateOfProgress ran through that binding on
  *     the real device with no CUDA error, and
  *   - the resulting gpu.bin is written for gpu_compare.py to check against the
@@ -168,7 +168,7 @@ int main(int argc, char **argv) {
   const int backend_is_gpu =
     (cap.backend == PXW_CHEM_BACKEND_NATIVE_GPU) ? 1 : 0;
   std::printf("BACKEND_IS_NATIVE_GPU=%d\n", backend_is_gpu);
-  const int caps_match = (cap.caps == 0x080du) ? 1 : 0;
+  const int caps_match = (cap.caps == 0x280du) ? 1 : 0;
   std::printf("CAPS_MATCH_GPU_MASK=%d\n", caps_match);
   const uint32_t verified =
     pxwChemVerifiedCapabilitiesForBackend(PXW_CHEM_BACKEND_NATIVE_GPU);
@@ -178,8 +178,8 @@ int main(int argc, char **argv) {
   const int svd = (int)cap.stateStride;
   std::printf("SHAPES ns=%d nr=%d stride=%d n=%d\n", ns, nr, svd, nBatch);
   if (backend_is_gpu != 1) return failure("backend is not NATIVE_GPU");
-  if (caps_match != 1) return failure("GPU capability mask is not 0x080d");
-  if (verified != 0x080du) return failure("static verified GPU mask mismatch");
+  if (caps_match != 1) return failure("GPU capability mask is not 0x280d");
+  if (verified != 0x280du) return failure("static verified GPU mask mismatch");
   if (ns != 53 || nr != 325 || svd != 56 || stride != svd)
     return failure("unexpected mechanism shape");
   if (nBatch != 12) return failure("unexpected batch count");

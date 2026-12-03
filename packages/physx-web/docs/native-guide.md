@@ -62,10 +62,11 @@ selected before relying on a feature.
 
 ## Chemistry on native
 
-Native chemistry is a separate C ABI path with masks `0x180f` (CPU) and `0x080d`
-(GPU). On `NATIVE_GPU`, only `GAS_MECHANISM`, `NET_PRODUCTION`, `RATE_OF_PROGRESS`,
-and `BATCH` are advertised; thermo, heat release, Jacobians, reactors, sensitivity,
-and surface kinetics are withheld. See [chemistry guide](chemistry-guide.md).
+Native chemistry is a separate C ABI path with masks `0x180f` (CPU) and `0x280d`
+(GPU). The CUDA mask includes the versioned device-buffer ABI. TChem surface
+kinetics and device buffers are not yet exposed as a Genesis TypeScript provider;
+the unified TypeScript surface route remains Cantera. See
+[chemistry guide](chemistry-guide.md).
 
 Recorded device evidence is limited to one NVIDIA MX450 (compute capability 7.5)
 with GRI 3.0 (53 species / 325 reactions, batch `n=12`). Cross-GPU behavior is an

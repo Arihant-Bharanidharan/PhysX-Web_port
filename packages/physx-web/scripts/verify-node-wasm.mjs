@@ -328,8 +328,8 @@ check("public native discovery does not invent device availability", () => {
   assert(observations.nativeDiscovery.runtime === "node", `runtime=${observations.nativeDiscovery.runtime}`);
   assert(observations.nativeDiscovery.hostInjected === false, "unexpected native host injection");
   assert(observations.nativeDiscovery.available === false, "device became available without a native host");
-  assert(observations.nativeDiscovery.reasons.some((reason) => reason.includes("no injected nativeHost")),
-    "missing actionable native-host limitation");
+  assert(observations.nativeDiscovery.reasons.some((reason) => reason.includes("no native artifact at")),
+    "missing actionable packaged-native artifact limitation");
   return `runtime=${observations.nativeDiscovery.runtime} artifacts=${observations.nativeDiscovery.artifacts.length} available=${observations.nativeDiscovery.available}`;
 });
 
