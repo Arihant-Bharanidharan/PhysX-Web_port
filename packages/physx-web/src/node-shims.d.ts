@@ -9,6 +9,10 @@ declare module "node:fs/promises" {
   export function stat(path: string | URL): Promise<{ size: number; isFile(): boolean }>;
 }
 
+declare module "node:fs" {
+  export function existsSync(path: string | URL): boolean;
+}
+
 declare module "node:url" {
   export function fileURLToPath(url: string | URL): string;
 }

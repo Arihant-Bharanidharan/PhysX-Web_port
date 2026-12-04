@@ -17,6 +17,11 @@ import {
 import { CHEMISTRY_WITHHELD_NATIVE_GPU } from "./capabilities-data.js";
 import { CapabilityError } from "./errors.js";
 import { pxwChemAdvancedCreate } from "./vendor/platform/web/pxw_chemistry_advanced.js";
+import {
+  createNativeTChemModel, createNativeTChemSurface, loadNativeTChemAddon, nativeTChemBackends,
+} from "./native-chemistry.js";
+
+export * from "./native-chemistry.js";
 
 export interface ChemistryCreateOptions {
   /** Canonical backend id from PXW_CHEM_BACKEND. Defaults to CANTERA_ORACLE. */
@@ -127,12 +132,15 @@ const CAP_BITS = Object.entries(PXW_CHEM_CAPS) as Array<[string, number]>;
 export function surfaceCapabilitiesFor(
   backend: number = PXW_CHEM_BACKEND.CANTERA_ORACLE,
 ): ChemistrySurfaceCapabilities {
-  const supported = backend === PXW_CHEM_BACKEND.CANTERA_ORACLE;
+  const supported = backend === PXW_CHEM_BACKEND.CANTERA_ORACLE || backend === PXW_CHEM_BACKEND.NATIVE_CPU;
+  const implementation = backend === PXW_CHEM_BACKEND.CANTERA_ORACLE
+    ? "Cantera Interface / ReactorSurface"
+    : backend === PXW_CHEM_BACKEND.NATIVE_CPU ? "TChem SimpleSurface (native CPU Node-API)" : null;
   return {
     backend,
     supported,
-    implementation: supported ? "Cantera Interface / ReactorSurface" : null,
-    reason: supported ? null : "Surface kinetics is qualified only through the Node Cantera Interface / ReactorSurface route.",
+    implementation,
+    reason: supported ? null : "Surface kinetics is qualified through Cantera or the TChem native CPU SimpleSurface route; this backend has no verified surface binding.",
   };
 }
 
@@ -142,6 +150,9 @@ export async function createSurfaceKinetics(
   options: ChemistrySurfaceOptions,
 ): Promise<ChemistrySurfaceHandle> {
   const backend = options.backend ?? PXW_CHEM_BACKEND.CANTERA_ORACLE;
+  if (backend !== PXW_CHEM_BACKEND.CANTERA_ORACLE) {
+    throw new CapabilityError("SURFACE_KINETICS", "createSurfaceKinetics is the Cantera YAML route; use createNativeTChemSurface for native TChem Chemkin files");
+  }
   const capability = surfaceCapabilitiesFor(backend);
   if (!capability.supported) {
     throw new CapabilityError("SURFACE_KINETICS", capability.reason ?? "unsupported backend");
@@ -268,3 +279,12 @@ export async function advanceChemistryDeviceBuffersV1(
 export function chemistryStatus(): string {
   return pxwChemStatus();
 }
+
+/** Native TChem factories remain opt-in and Node-only. The dynamic Node-API
+ * loader is reached only when a caller selects one of these methods. */
+export const nativeTChem = Object.freeze({
+  backends: nativeTChemBackends,
+  loadAddon: loadNativeTChemAddon,
+  createModel: createNativeTChemModel,
+  createSurface: createNativeTChemSurface,
+});

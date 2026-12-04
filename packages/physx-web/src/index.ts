@@ -16,6 +16,16 @@ export { BackendUnavailableError, CapabilityError, StaleHandleError } from "./er
 export { createPhysics } from "./session.js";
 export { PhysX } from "./sdk.js";
 export type { PhysXSDK } from "./sdk.js";
+export {
+  createNativeTChemModel, createNativeTChemSurface, loadNativeTChemAddon,
+  nativeTChemBackends, TCHEM_DEVICE_BUFFER_KIND,
+} from "./native-chemistry.js";
+export type {
+  NativeChemistryAddon, NativeChemistryBackend, NativeChemistryDeviceDescriptor,
+  NativeTChemModelOptions, NativeTChemSurfaceOptions, NativeTChemCapabilities,
+  NativeTChemModel, NativeTChemDeviceBuffer, NativeTChemSurfaceCapabilities,
+  NativeTChemSurfaceRates, NativeTChemSurfaceAdvance, NativeTChemSurfaceHandle,
+} from "./native-chemistry.js";
 export { discoverNativePhysics, describeNativeDiscovery } from "./native-discovery.js";
 export type { NativeDiscoveryOptions, NativeDiscoveryReport, NativeArtifact, NvidiaSmiProbe } from "./native-discovery.js";
 export type * from "./types.js";

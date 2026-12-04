@@ -41,7 +41,7 @@ Use these instead of assuming a backend supports an operation.
 | `0x4` | `NET_PRODUCTION` | All five |
 | `0x8` | `RATE_OF_PROGRESS` | All five |
 | `0x10` | `JACOBIAN` | `CANTERA_ORACLE` only |
-| `0x20` | `SURFACE_KINETICS` | Unclaimed in the shared gas-phase C ABI on every backend. A separate Node-only Cantera surface route is qualified below. |
+| `0x20` | `SURFACE_KINETICS` | Not included in the shared gas-phase masks. Separate Cantera and native CPU TChem SimpleSurface APIs are exposed; see below. |
 | `0x40` | `CONST_VOLUME_REACTOR` | `CANTERA_ORACLE` only |
 | `0x80` | `CONST_PRESSURE_REACTOR` | `CANTERA_ORACLE` only |
 | `0x100` | `CSTR` | `CANTERA_ORACLE` only |
@@ -78,18 +78,18 @@ Run the focused real-WebGPU check with
 It exits after the V1 buffer parity case instead of running the longer ignition
 trajectory suite.
 
-The native CUDA C device-pointer ABI remains unimplemented and unqualified. The
-proposed `0x2000` capability bit stays withheld on every native backend; the
-WebGPU-specific V1 methods do not imply CUDA support.
+The native TChem CUDA device-buffer ABI is separate from the WebGPU methods.
+It is available through the optional Node-API addon and uses library-owned
+CUDA allocations; `0x2000` is present only on the native CUDA build. It does
+not make CUDA support portable across devices or drivers.
 
 ### Cantera surface kinetics
 
-Surface kinetics is available as an explicitly separate Cantera API; it does
-not set the shared `SURFACE_KINETICS` capability bit. Cantera owns the surface
-phase, site density, coverage, reaction rates, gas-surface coupling and reactor
-integration. This route is Node-only and requires an installed Cantera Python
-environment plus a YAML mechanism containing both requested phases. TChem,
-CUDA, WebGPU and WASM surface kinetics are not supported.
+Cantera surface kinetics remains an explicitly separate API and continues to
+own the YAML `Interface` / `ReactorSurface` route. A second Node-only route uses
+upstream TChem `SimpleSurface` on the native CPU backend; it takes Chemkin gas
+and surface mechanism/thermo files. Neither route sets the shared gas-phase
+`SURFACE_KINETICS` bit. CUDA surface kinetics remains unqualified.
 
 ```ts
 import { PhysX } from "physx-web";
@@ -114,6 +114,36 @@ try {
 }
 ```
 
+For native TChem SimpleSurface, use the typed native factory. It returns
+forward/reverse surface rates of progress, gas and surface production rates,
+and integrated coverage/time results. Input state and coverage arrays are
+`Float64Array`s in TChem mechanism order; each coverage row must be
+nonnegative and sum to one.
+
+```ts
+import { PhysX } from "physx-web";
+
+const surface = await PhysX.chemistry.native.createSurface({
+  backend: "native-cpu",
+  gasChemFile: "chem.inp", gasThermFile: "therm.dat",
+  surfaceChemFile: "chemSurf.inp", surfaceThermFile: "thermSurf.dat",
+});
+try {
+  const rates = surface.rates(gasState, coverages);
+  const advanced = surface.advance(gasState, coverages, {
+    endTime: 1e-12, initialStep: 1e-14,
+    absoluteTolerance: 1e-12, relativeTolerance: 1e-6,
+  });
+  console.log(rates.gasProductionRates, rates.surfaceProductionRates, advanced.coverages);
+} finally {
+  surface.dispose();
+}
+```
+
+`PhysX.simple.chemistry.surface.createTChem` and
+`PhysX.access.advanced.chemistry.surface.createTChem` route to this factory.
+The Cantera API remains `PhysX.chemistry.surface.create`.
+
 `node scripts/verify_surface_kinetics.mjs <package-dist> <python> <mechanism>`
 checks the packaged public route, Pt rates, site and elemental conservation,
 gas and coverage evolution, and resource disposal.
@@ -123,9 +153,17 @@ gas and coverage evolution, and resource disposal.
 The native TChem C ABI reports `0x280d`: `GAS_MECHANISM`, `NET_PRODUCTION`,
 `RATE_OF_PROGRESS`, `BATCH`, and the versioned `0x2000` device-buffer ABI.
 `THERMO`, `JACOBIAN`, `SURFACE_KINETICS`, reactors, `SENSITIVITY`, and
-`ENERGY_EXCHANGE` remain withheld on CUDA. This native route is not yet registered
-as a Genesis TypeScript chemistry factory; `createChemistry()` does not create a
-TChem CUDA session.
+`ENERGY_EXCHANGE` remain withheld on CUDA. `PhysX.chemistry.native.createModel`
+loads the optional packaged `physx_chemistry_cuda.node` addon explicitly,
+without `nativeHost` injection. Its `deviceBuffers` namespace wraps ABI v1,
+including allocation, explicit `Float64Array` upload/download, direct
+net-production/rate-of-progress execution, synchronization, byte telemetry,
+CUDA-event telemetry and disposal. Explicit staging is counted by the Node
+adapter; the native C ABI gate separately confirms zero implicit transfers
+during resident execution. Buffer descriptors expose 64-bit device pointers
+and streams as `bigint`; the C ABI owns and frees those allocations. External
+CUDA work must use the descriptor's stream. Raw access is available at
+`PhysX.raw.chemistry.loadNativeTChemAddon`.
 
 ```js
 import { capabilitiesFor, assertCapability, PXW_CHEM_BACKEND, PXW_CHEM_CAPS } from "physx-web/chemistry";
@@ -136,6 +174,14 @@ console.log(caps.withheld);          // names of all withheld capabilities
 assertCapability(PXW_CHEM_BACKEND.NATIVE_GPU, PXW_CHEM_CAPS.BATCH); // mask check only
 // assertCapability(..., PXW_CHEM_CAPS.THERMO); // throws CapabilityError
 ```
+
+Build an optional native addon from committed sources against an existing pinned
+TChem installation with `scripts/build-tchem-node-addon.sh cpu|cuda`.
+`nativeTChemBackends()` reports packaged artifacts without initializing Kokkos.
+This addon build is qualified on Linux x64 Debian WSL2; bare-metal Linux and
+other Node ABIs are unqualified. The CUDA variant was exercised on an NVIDIA
+MX450 cc 7.5 with driver 617.14. There is no implicit CPU/GPU fallback in
+these native factories.
 
 ## Creating a chemistry context
 

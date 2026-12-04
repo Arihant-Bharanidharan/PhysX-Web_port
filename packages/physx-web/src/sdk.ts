@@ -219,6 +219,18 @@ async function loadRecording(bytes: Uint8Array, options: AnyRecord = {}): Promis
  * type. Nested M31.A routes reference these SAME consts, so they are pure
  * aliases — never a second implementation, never an empty namespace. */
 
+const simpleChemistryRoutes = Object.freeze({
+  native: Object.freeze({
+    backends: chemistry.nativeTChemBackends,
+    createModel: chemistry.createNativeTChemModel,
+  }),
+  surface: Object.freeze({
+    capabilitiesFor: chemistry.surfaceCapabilitiesFor,
+    createCantera: chemistry.createSurfaceKinetics,
+    createTChem: chemistry.createNativeTChemSurface,
+  }),
+});
+
 const simpleRoutes = Object.freeze({
   createWorld: createPhysics,
   addBox: (session: PhysicsSession, desc: AnyRecord) => session.addBox(desc as any),
@@ -287,6 +299,7 @@ const simpleRoutes = Object.freeze({
     return rendering.createThreeRenderer({ canvas, device: resolved.device });
   },
   material: materials.createMaterial,
+  chemistry: simpleChemistryRoutes,
   lighting: lighting.configureLighting,
   graphics: Object.freeze({
     presetNames: graphicsPresets.GRAPHICS_PRESET_NAMES,
@@ -425,7 +438,9 @@ const chemistryRoutes = Object.freeze({
   surface: Object.freeze({
     capabilitiesFor: chemistry.surfaceCapabilitiesFor,
     create: chemistry.createSurfaceKinetics,
+    createTChem: chemistry.createNativeTChemSurface,
   }),
+  native: chemistry.nativeTChem,
   cantera: Object.freeze({
     create: chemistry.createChemistry,
     capabilitiesFor: chemistry.capabilitiesFor,
@@ -754,8 +769,14 @@ const nativeRoutes = Object.freeze({
   modules: rawModules,
 });
 
+const rawChemistryRoutes = Object.freeze({
+  nativeTChemBackends: chemistry.nativeTChemBackends,
+  loadNativeTChemAddon: chemistry.loadNativeTChemAddon,
+});
+
 const rawRoutes = Object.freeze({
   modules: rawModules,
+  chemistry: rawChemistryRoutes,
   /** Call a named method on a lazy upstream module. Arguments are passed
    *  through unchanged; the returned object is owned by the caller. */
   call: callSubsystem,
@@ -789,13 +810,15 @@ const accessRoutes = Object.freeze({
     render: (canvas: HTMLCanvasElement, device?: unknown) =>
       rendering.createThreeRenderer({ canvas, device: device as any }),
     material: materials.createMaterial,
+    chemistry: simpleChemistryRoutes,
   },
   advanced: {
     physics: createPhysics,
     graphics: rendering.createThreeRenderer,
     geometry: geometry.createGeometryEngine,
+    chemistry: chemistryRoutes,
   },
-  raw: rawModules,
+  raw: Object.freeze({ ...rawModules, chemistry: rawChemistryRoutes }),
 });
 
 /** The complete engine. Frozen so consumer code cannot silently replace a

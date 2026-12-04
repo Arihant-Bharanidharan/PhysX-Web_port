@@ -56,22 +56,48 @@ cpSync(vendorSource, join(dist, "vendor"), { recursive: true });
 // sources. Include only binaries matching the current build's explicit output
 // directory; source packages without them remain usable through WASM/WebGPU.
 const nativeArtifactSource = resolve(root, process.env.PHYSX_NATIVE_ARTIFACT_DIR ?? "../../build/native-node/native");
-if (existsSync(nativeArtifactSource)) {
-  const names = ["physx_native_cpu.node", "physx_native_cuda.node"];
-  for (const name of names) {
-    const from = join(nativeArtifactSource, name);
-    if (existsSync(from)) {
-      const target = join(dist, "native");
-      mkdirSync(target, { recursive: true });
-      cpSync(from, join(target, name));
-    }
+const chemistryArtifactSource = resolve(root, process.env.PHYSX_CHEMISTRY_ARTIFACT_DIR ?? nativeArtifactSource);
+const nativeTarget = join(dist, "native");
+const copyNativeArtifacts = (source, names, label, required) => {
+  if (!existsSync(source)) {
+    if (required) fail(label + " artifact directory does not exist: " + source);
+    return;
   }
-  const target = join(dist, "native");
-  if (existsSync(nativeArtifactSource) && existsSync(target)) {
-    for (const name of readdirSync(nativeArtifactSource)) {
-      if (/^libPhysXGpu.*\.(so(\..*)?|dylib|dll)$/i.test(name)) {
-        const from = join(nativeArtifactSource, name);
-        if (statSync(from).isFile()) cpSync(from, join(target, name));
+  for (const name of names) {
+    const from = join(source, name);
+    if (!existsSync(from)) {
+      if (required) fail(label + " artifact is missing: " + from);
+      continue;
+    }
+    mkdirSync(nativeTarget, { recursive: true });
+    cpSync(from, join(nativeTarget, name));
+  }
+};
+copyNativeArtifacts(
+  nativeArtifactSource,
+  ["physx_native_cpu.node", "physx_native_cuda.node"],
+  "PhysX native",
+  Boolean(process.env.PHYSX_NATIVE_ARTIFACT_DIR),
+);
+copyNativeArtifacts(
+  chemistryArtifactSource,
+  ["physx_chemistry_cpu.node", "physx_chemistry_cuda.node"],
+  "TChem native",
+  Boolean(process.env.PHYSX_CHEMISTRY_ARTIFACT_DIR),
+);
+copyNativeArtifacts(
+  chemistryArtifactSource,
+  ["physx_chemistry.node"],
+  "Legacy chemistry",
+  false,
+);
+if (existsSync(nativeArtifactSource)) {
+  for (const name of readdirSync(nativeArtifactSource)) {
+    if (/^libPhysXGpu.*\.(so(\..*)?|dylib|dll)$/i.test(name)) {
+      const from = join(nativeArtifactSource, name);
+      if (statSync(from).isFile()) {
+        mkdirSync(nativeTarget, { recursive: true });
+        cpSync(from, join(nativeTarget, name));
       }
     }
   }

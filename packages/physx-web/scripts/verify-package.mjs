@@ -192,7 +192,8 @@ check("Node WASM helper is emitted and Node-only", () => {
   const builtin = /["']node:[a-z_]+["']/;
   for (const name of readdirSync(distOutput)) {
     if (!name.endsWith(".js") || name === "node-wasm.js" ||
-        name === "node-native-probe.js" || name === "node-native-host.js") continue;
+        name === "node-native-probe.js" || name === "node-native-host.js" ||
+        name === "node-native-chemistry.js") continue;
     const text = readFileSync(join(distOutput, name), "utf8");
     assert(!builtin.test(text), `Node builtin leaked into dist/${name}`);
   }
@@ -209,6 +210,32 @@ check("native artifact probe is dynamically isolated", () => {
   assert(discovery.includes('import("./node-native-probe.js")'), "native probe must be dynamically loaded");
   assert(!/\bfrom\s*["']\.\/node-native-probe\.js["']/.test(discovery), "native probe has static import");
   return "Node file probe dynamically loaded and device availability remains host-authoritative";
+});
+
+check("native TChem Node helper is dynamically isolated", () => {
+  for (const file of ["dist/native-chemistry.js", "dist/node-native-chemistry.js", "dist/node-native-chemistry.d.ts"]) {
+    assert(existsSync(packagePath(file)), `missing ${file}`);
+  }
+  const bridge = readFileSync(packagePath("dist/native-chemistry.js"), "utf8");
+  const helper = readFileSync(packagePath("dist/node-native-chemistry.js"), "utf8");
+  assert(bridge.includes('import("./node-native-chemistry.js")'), "TChem Node helper must be dynamically imported");
+  assert(!/\bfrom\s*["']\.\/node-native-chemistry\.js["']/.test(bridge), "TChem helper has a static import");
+  assert(/node:module/.test(helper) && /node:fs/.test(helper), "TChem helper must isolate Node-only loaders");
+  return "Node-API addon loader is dynamically isolated from browser imports";
+});
+
+check("optional TChem Node addons are Linux ELF artifacts when packaged", () => {
+  const names = ["physx_chemistry_cpu.node", "physx_chemistry_cuda.node"];
+  const present = names.filter((name) => existsSync(packagePath("dist/native/" + name)));
+  if (present.length === 0) return "optional TChem addons are omitted from this build";
+  for (const name of present) {
+    const path = packagePath("dist/native/" + name);
+    const bytes = readFileSync(path);
+    assert(bytes.length > 1024 * 1024, name + " appears truncated (" + bytes.length + " bytes)");
+    assert(bytes[0] === 0x7f && bytes.subarray(1, 4).toString("ascii") === "ELF",
+      name + " is not a Linux ELF addon");
+  }
+  return present.join(" and ") + " verified as Linux ELF artifacts";
 });
 
 check("wasm-runtime imports the Node helper dynamically only", () => {

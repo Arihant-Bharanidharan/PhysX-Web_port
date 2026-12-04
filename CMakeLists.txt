@@ -291,6 +291,23 @@ if(PXW_ENABLE_NATIVE_CHEMISTRY AND NOT EMSCRIPTEN AND NOT WIN32)
   target_compile_options(physx_web_chemistry_c PRIVATE -fopenmp)
   target_link_options(physx_web_chemistry_c INTERFACE -fopenmp)
   target_compile_features(physx_web_chemistry_c PUBLIC cxx_std_14)
+  if(PXW_BUILD_NODE_ADDON)
+    add_library(physx_web_chemistry_node MODULE bindings/node/pxw_chemistry_node_api.cpp)
+    target_include_directories(physx_web_chemistry_node PRIVATE
+      ${PXW_NODE_API_INCLUDE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/bindings/c)
+    target_link_libraries(physx_web_chemistry_node PRIVATE physx_web_chemistry_c)
+    target_compile_definitions(physx_web_chemistry_node PRIVATE NODE_GYP_MODULE_NAME=physx_chemistry)
+    if(PXW_BUILD_NATIVE_CUDA)
+      find_package(CUDAToolkit REQUIRED)
+      target_compile_definitions(physx_web_chemistry_node PRIVATE PXW_CHEM_NODE_CUDA=1)
+      target_link_libraries(physx_web_chemistry_node PRIVATE CUDA::cudart CUDA::cuda_driver)
+    endif()
+    target_compile_features(physx_web_chemistry_node PRIVATE cxx_std_17)
+    set_target_properties(physx_web_chemistry_node PROPERTIES
+      PREFIX "" SUFFIX ".node" OUTPUT_NAME "physx_chemistry"
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/native")
+  endif()
 endif()
 
 add_executable(falling_box_native tests/native/falling_box.cpp)

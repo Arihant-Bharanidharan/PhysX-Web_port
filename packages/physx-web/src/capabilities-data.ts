@@ -208,7 +208,7 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
   {
     id: "chem.native-cuda-device-buffer-v1", label: "Versioned TChem CUDA device-buffer ABI",
     backend: "native-cuda", source: "bindings/c/pxw_chemistry.h:70", gate: "PXW_CHEM_DEVICE_BUFFER_CUDA_PASS",
-    limitation: "Version 1 is verified on MX450 cc 7.5 for resident TChem inputs/outputs, batching, synchronization, resource release, exact host parity and zero library-side transfers during device calls; no TypeScript TChem wrapper is provided.", verified: true, chemistry: true,
+    limitation: "Version 1 is verified on MX450 cc 7.5 for resident TChem inputs/outputs, batching, synchronization, resource release, exact host parity, zero implicit library-side transfers during device calls and CUDA-event timing. The typed Node wrapper counts explicit staging separately in cumulative byte totals.", verified: true, chemistry: true,
   },
   {
     id: "chem.browser-gpu", label: "WebGPU generated GRI-Mech 3.0 gas-phase chemistry (mask 0x180f)",
@@ -233,12 +233,12 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
   {
     id: "chem.tchem-surface-cpu", label: "TChem SimpleSurface gas-surface kinetics",
     backend: "native-cpu", source: "bindings/c/pxw_chemistry.cpp:705", gate: "PHYSX_TCHEM_SURFACE_CANTERA_PASS",
-    limitation: "TChem CPU C ABI route was compared against Cantera Pt kinetics for rates, coverage evolution, elemental balance and site conservation; the TypeScript surface route remains Cantera-only.", verified: true, chemistry: true,
+    limitation: "TChem CPU SimpleSurface is exposed through the typed Node factory and compared against Cantera Pt kinetics for rates, coverage evolution, elemental balance and site conservation.", verified: true, chemistry: true,
   },
   {
     id: "chem.cantera-surface-kinetics", label: "Cantera Interface / ReactorSurface gas-surface kinetics",
     backend: "none", source: "dist/vendor/tools/chemistry/chem_advanced.py:287", gate: "PHYSX_SURFACE_KINETICS_PASS",
-    limitation: "Node Cantera Interface / ReactorSurface route; it remains the unified TypeScript surface API. TChem CPU C-ABI support is separately qualified; CUDA, WebGPU and WASM surface execution remain unsupported.", verified: true, chemistry: true,
+    limitation: "The Cantera YAML Interface / ReactorSurface route remains independently available; TChem uses a separate Chemkin-based native CPU factory. CUDA, WebGPU and WASM surface execution remain unsupported.", verified: true, chemistry: true,
   },
   {
     id: "chem.oracle-sensitivity", label: "Finite-difference verified Cantera sensitivity",
@@ -542,7 +542,7 @@ export const CHEMISTRY_WITHHELD_NATIVE_GPU: readonly string[] = Object.freeze([
 export const CAPABILITY_MILESTONES: CapabilityMilestones = Object.freeze({
   m31A: "PASS within qualified scope",
   m31B: "PARTIAL: constrained-network startup improved; streaming frame-stall target remains open",
-  m31C: "PARTIAL: the packaged Node-API PhysX addon auto-loads without nativeHost injection and the Node 22.4.0 Debian WSL2 CPU consumer gate passes. A CUDA PhysX addon and GPU library were built and packaged, but WSL CUDA could not initialize (driver version insufficient for the CUDA runtime; NVML unavailable) and Windows nvidia-smi reports the MX450 as lost, so packaged MX450 execution is unqualified. TChem SimpleSurface passes the current Cantera differential with coverage sum 1.0 and normalized elemental residual 9.95e-17. The versioned CUDA device-buffer implementation and event telemetry are present in the native C ABI; the final gate compiled but could not execute because the driver is unavailable. TChem native C APIs still lack a Genesis/APEX TypeScript provider. Reconstruction timing exposes provider-returned GPU timestamp samples; unsupported timing remains null. Clean committed-source scalar WASM built with Emscripten 3.1.74 from e223708 and executed from a fresh Node 22.4.0 consumer. This qualifies Debian WSL2 only, not bare-metal Linux. Existing scalar/SIMD/threaded parity, SIMPLE controls, WebGPU queries and M30 WebGPU chemistry gates remain scope-limited; M31.B frame-pacing acceptance remains open.",
+  m31C: "PASS within qualified scope: Debian WSL2 Node 22.4.0 package consumers auto-loaded and executed native PhysX CPU and MX450 CUDA without nativeHost injection; packaged TChem CPU SimpleSurface and CUDA device-buffer factories passed rates/coverage, parity, explicit-transfer accounting, and CUDA-event checks. Linux native and committed-source Emscripten 3.1.74 WASM execution are qualified under Debian WSL2 only. Reconstruction telemetry reports provider GPU timestamps when exposed; unsupported GPU timings remain null. Bare-metal Linux, other Node ABIs, and other GPU/driver combinations remain unqualified. M31.B frame-pacing remains PARTIAL, M32 remains PARTIAL, M33 is deferred, and the full legacy regression was not run.",
   m32: "PARTIAL",
   m33: "Deferred to V1.1",
   fullLegacyRegression: "NOT RUN",
@@ -578,7 +578,22 @@ export const FRESHLY_EXECUTED_GATES: readonly ExecutedVerification[] = Object.fr
   {
     kind: "gate",
     marker: "PHYSX_NATIVE_NODE_SDK_PASS",
-    evidence: "packages/physx-web/scripts/verify-native-node-host.mjs#PHYSX_NATIVE_NODE_SDK_PASS",
+    evidence: "packages/physx-web/scripts/verify-native-node-host.mjs (native CPU consumer); packages/physx-web/scripts/verify-tchem-node-sdk.mjs#PHYSX_NATIVE_NODE_SDK_PASS (native-cuda on MX450, no nativeHost)",
+  },
+  {
+    kind: "gate",
+    marker: "PXW_CHEM_DEVICE_BUFFER_CUDA_PASS",
+    evidence: "tests/native/pxw_chem_device_buffer_cuda.cpp#PXW_CHEM_DEVICE_BUFFER_CUDA_PASS; scripts/test-tchem-device-buffer-cuda.sh",
+  },
+  {
+    kind: "gate",
+    marker: "PHYSX_TCHEM_NODE_SDK_PASS",
+    evidence: "packages/physx-web/scripts/verify-tchem-node-sdk.mjs#PHYSX_TCHEM_NODE_SDK_PASS; fresh packed consumer",
+  },
+  {
+    kind: "gate",
+    marker: "PHYSX_TCHEM_CUDA_NODE_SDK_PASS",
+    evidence: "packages/physx-web/scripts/verify-tchem-node-sdk.mjs#PHYSX_TCHEM_CUDA_NODE_SDK_PASS; fresh packed consumer on MX450",
   },
   {
     kind: "gate",
@@ -615,27 +630,33 @@ export const FRESHLY_EXECUTED_GATES: readonly ExecutedVerification[] = Object.fr
     marker: null,
     evidence: "scripts/verify-node-wasm.mjs#public native discovery does not invent device availability",
   },
+  {
+    kind: "selftest",
+    marker: null,
+    evidence: "packages/physx-web/scripts/verify-tchem-node-sdk.mjs#fresh packed TypeScript consumer checks public TChem types and facade routes",
+  },
 ]);
 
 export const VERIFICATION_POSTURE_NOTE: string =
   "Terminal _PASS strings in drivers are KNOWN script-defined contracts, not " +
   "execution results. API-inventory gate/selftest evidence and the named " +
-  "freshly re-run M31.B gates and the current packaged Node WASM/SIMPLE gates " +
-  "are recorded. The streaming frame-stall target remains open, and no full " +
-  "legacy regression was run.";
+  "freshly re-run M31.B gates, strict TypeScript/package checks, and the current " +
+  "packed Node WASM/SIMPLE/native PhysX/TChem CPU/CUDA consumer gates are recorded. " +
+  "M31.C is qualified only on Debian WSL2 and the MX450 configuration; the " +
+  "streaming frame-stall target remains open, and no full legacy regression was run.";
 
 export const KNOWN_LIMITATIONS: readonly string[] = Object.freeze([
   "Native CUDA chemistry evidence is a single NVIDIA MX450 (compute capability 7.5) with GRI-Mech 3.0; cross-GPU verification is an open limitation.",
-  "TChem SimpleSurface is verified through the native CPU C ABI but is not wrapped by the TypeScript surface API; the unified route remains the Node Cantera Interface / ReactorSurface API. CUDA surface kinetics remains unqualified.",
+  "TChem SimpleSurface and CUDA device buffers are exposed through opt-in typed Node factories. Those native addons are qualified only on Linux x64 Debian WSL2 in this release; CUDA is qualified only on the MX450 cc 7.5.",
   "JACOBIAN, reactors, PFR/CSTR and SENSITIVITY are advertised only by CANTERA_ORACLE (0x1fdf), which is Node-only by default.",
-  "TChem surface kinetics and the versioned CUDA device-buffer ABI are exposed and verified through native C APIs; the public TypeScript surface-chemistry route remains Cantera-only and does not yet wrap TChem surface objects or CUDA pointers.",
+  "TChem SimpleSurface is a separate native CPU Chemkin API; the existing Cantera YAML surface API remains unchanged. CUDA, WebGPU and WASM surface chemistry remain unsupported.",
   "WebGPU SIMPLE sessions support addSphere/addGroundPlane only; addBox, addCapsule and setVelocity raise CapabilityError because the WebGPU createBody descriptor does not accept those shapes/velocity writes.",
   "SIMPLE qualification is backend-scoped: scalar-WASM has focused tests for 21 rigid-body controls, static/dynamic mesh cooking, compound colliders, materials, filters, overlap, fixed/revolute frames, angular limits and motor drives. Other PhysX joint types and WebGPU/native parity remain backend-specific and unqualified.",
   "WebGPU simulate() enforces a fixed timestep: an explicit dt other than the scene timestep is rejected rather than silently changed.",
   "Node WASM reads the packaged co-located binary with fs and automatically initializes the real upstream glue; wasmFactory and wasmBinary remain explicit overrides.",
-  "Native discovery reports on-disk files and driver-visible devices. Packaged Node native CPU simulation and checkpoint restore passed in Debian WSL2 without nativeHost injection. The packaged CUDA addon was present, but this run reported cuInit failure and NVML unavailable; packaged MX450 execution is unqualified until WSL GPU access is restored. Bare-metal Linux remains unqualified.",
-  "Linux native CPU artifacts were built from committed PhysX sources under Debian WSL2 using Node 22.4.0 and passed the clean packaged-consumer gate. The committed-source Linux scalar Emscripten 3.1.74 build is still in progress; Node 24.19.0 is the bundled emsdk runtime. Bare-metal Linux remains unqualified.",
-  "The CUDA device-buffer ABI (0x2000) and CUDA-event timing are implemented in the native TChem C ABI and were previously measured on MX450; the final gate compiled but could not execute because the CUDA runtime requires a newer driver than WSL exposes, and the Windows host reports the GPU as lost. These TChem APIs are not yet wrapped as a Genesis/APEX TypeScript provider. CUDA event time and reconstruction GPU time remain null when the provider exposes no completed device timing.",
+  "Native TChem Node-API addons are Linux x64 only in the qualified Debian WSL2 build and are opt-in. The packaged PhysX host is auto-discovered separately. Bare-metal Linux and other Node ABIs remain unqualified.",
+  "The committed-source Linux scalar Emscripten 3.1.74 build executed through a clean Node 22.4.0 consumer under Debian WSL2. This does not qualify bare-metal Linux.",
+  "The native CUDA chemistry/device-buffer TypeScript route and CUDA-event telemetry are qualified on one NVIDIA MX450 (compute capability 7.5). Other GPU models, architectures and drivers remain unqualified; CUDA timing stays null where a provider exposes no completed GPU timestamp, including OIDN execution.",
   "M27 hardware timing rejects fallback/software adapters; zero-copy interop requires a registered device and fails closed for foreign devices.",
   "Packaged SIMD128 WASM is auto-selected when supported after exact Node parity and bounded-fixture speedup; threaded variants remain explicit opt-ins because dispatcher overhead increased timings in that fixture.",
   "Forward-only WebGPU rewind without a checkpoint throws CapabilityError; no implicit state reconstruction is performed.",
@@ -694,6 +715,11 @@ export const GATE_MARKERS: readonly string[] = Object.freeze([
   "PHYSX_CHEMISTRY_ADVERSARIAL_PASS",
   "PHYSX_TCHEM_NATIVE_GPU_PASS",
   "PXW_CHEM_PUBLIC_API_CUDA_PASS",
+  "PXW_CHEM_DEVICE_BUFFER_CUDA_PASS",
+  "PHYSX_NATIVE_NODE_SDK_PASS",
+  "PHYSX_TCHEM_NODE_SDK_PASS",
+  "PHYSX_TCHEM_CUDA_NODE_SDK_PASS",
+  "PHYSX_TCHEM_TYPES_PACKAGED_PASS",
   "OPERATION_CHEM_CLOSURE_PASS",
 
   // ---- M31.A / M31 graphics / RESONANCE / M31.B / M32 ----------------------
