@@ -12,7 +12,7 @@ you get in `PhysicsSession.backend`.
 | `"auto"` (default) | `"webgpu"` if available, otherwise `"cpu-wasm"` | Falls back to WASM and **reports the selection** in `backendDetail` |
 | `"webgpu"` | `"webgpu"` | Throws `BackendUnavailableError`; no silent downgrade |
 | `"wasm"` | `"cpu-wasm"` | Throws if the real WASM module cannot load |
-| `"native"` | `"native-cuda"` | Throws unless `nativeHost` is injected |
+| `"native"` | `"native-cuda"` or `"native-cpu"` | Node tries packaged CUDA then CPU; throws if no packaged addon or `nativeHost` is available |
 
 ```js
 import { discoverBackends, createPhysics } from "physx-web";
@@ -30,8 +30,9 @@ Notes:
   thrown `BackendUnavailableError` from `createPhysics` when explicitly requested.
 - There is **no JavaScript physics fallback**. `"cpu-wasm"` is a real WASM/C-ABI
   module, not a JS simulation.
-- Native CUDA is reachable only via an injected `NativePhysicsHost`
-  ([native guide](native-guide.md)). There is no browser CUDA path.
+- In Node, `backend: "native"` dynamically tries the packaged CUDA addon and
+  then the packaged CPU addon. An injected `nativeHost` overrides automatic
+  loading. Browsers have no native-addon loader; they require an injected host.
 
 ## Chemistry backends
 
@@ -67,8 +68,9 @@ assertCapability(PXW_CHEM_BACKEND.NATIVE_GPU, PXW_CHEM_CAPS.THERMO);
 `THERMO`, `JACOBIAN`, `SURFACE_KINETICS`, all four reactors
 (`CONST_VOLUME_REACTOR`, `CONST_PRESSURE_REACTOR`, `CSTR`, `PFR`), `SENSITIVITY`,
 `ENERGY_EXCHANGE` remain withheld. The native C ABI includes the versioned
-`0x2000` device-buffer bit; the Genesis TypeScript chemistry factory does not yet
-wrap the native TChem device-buffer provider.
+`0x2000` device-buffer bit. The Genesis TypeScript `PhysX.chemistry.native`
+factory wraps native model and device-buffer ownership; it requires an
+optional matching Node-API addon and does not silently fall back across backends.
 
 ### Oracle availability
 
@@ -76,7 +78,8 @@ wrap the native TChem device-buffer provider.
 Jacobian, reactor, and sensitivity capability, and it is not available in the
 browser by default. Its separately gated `PhysX.chemistry.surface` route also
 supports Cantera `Interface` / `ReactorSurface`; this does not set the shared
-`SURFACE_KINETICS` bit and is unsupported by TChem, CUDA, WebGPU and WASM.
+`SURFACE_KINETICS` bit. A separate native CPU factory wraps TChem SimpleSurface;
+native CUDA, WebGPU and WASM surface execution remain unsupported.
 `BROWSER_GPU` and `WASM_HOST` run the same generated mechanism; there is no
 distinct browser WASM-GPU chemistry route.
 
@@ -99,7 +102,7 @@ import { getApiInventory } from "physx-web/api-inventory";
 
 const caps = getCapabilities();
 const inventory = getApiInventory();
-console.log(caps.milestones);        // M31.A PASS (qualified), M31.B PARTIAL, M32 PARTIAL, M33 Deferred, regression NOT RUN
+console.log(caps.milestones);        // M31.A/M31.C PASS (qualified), M31.B/M32 PARTIAL, M33 Deferred, regression NOT RUN
 console.log(inventory.stats);        // totals computed from entries, never hardcoded
 console.log(caps.unsupportedRoutes); // one row per missing binding / unsupported route
 ```
@@ -125,20 +128,22 @@ terminal strings that exist in source) separate from `executedGates` and
 contract, not proof that the gate ran. Freshly executed evidence includes
 `PHYSX_M31_A_APEX_SDK_PASS`, the M31.B cache-restart and deferred-fluid gates,
 the packaged cache/recovery and browser-streaming gates, plus the packaged
-Node WASM and SIMPLE controls gates. The full legacy regression was **NOT RUN**.
+Node WASM and SIMPLE controls gates, and the fresh native PhysX/TChem tarball
+consumer gates. The full legacy regression was **NOT RUN**.
 
 Milestone status is scope-qualified: `M31.A` PASS within qualified scope,
 `M31.B` PARTIAL (startup gain verified; frame-stall acceptance open), `M31.C`
-PARTIAL (Node WASM and scalar-WASM mesh/material/filter/overlap, compound body,
-fixed/revolute frames, limits, motor drive and 21 body-control routes verified;
-Cantera Pt gas-surface kinetics verified through the separate Node ReactorSurface route;
-M23 WebGPU query timestamps, M27 render timestamps and opt-in OIDN queue-completion
-telemetry are verified; backend parity and remaining workstreams open), `M32` PARTIAL,
+PASS within qualified scope (Debian WSL2 Node 22.4.0 package consumer auto-loaded
+native PhysX CUDA on MX450 cc 7.5 without nativeHost and passed simulation plus
+checkpoint restore; packaged TChem CPU SimpleSurface and CUDA device-buffer
+parity/transfer/event-timing routes passed; committed-source Linux native CPU
+and scalar WASM builds executed in WSL2; reconstruction GPU timestamps are
+reported only when the provider exposes completed timing), `M32` PARTIAL,
 `M33` Deferred to V1.1, full legacy regression NOT RUN.
-All counts in `stats` are derived from the inventory entries themselves (166
-entries: `VERIFIED CALLABLE` 98, `EXPOSED BUT NOT FULLY QUALIFIED` 40,
-`RAW UPSTREAM ACCESS` 13, `EXPERIMENTAL` 11, `MISSING BINDING` 2,
-`BACKEND UNSUPPORTED` 2; verification kinds gate 93, selftest 47, none 26).
+All counts in `stats` are derived from the inventory entries themselves (174
+entries: `VERIFIED CALLABLE` 104, `EXPOSED BUT NOT FULLY QUALIFIED` 40,
+`RAW UPSTREAM ACCESS` 15, `EXPERIMENTAL` 11, `MISSING BINDING` 2,
+`BACKEND UNSUPPORTED` 2; verification kinds gate 102, selftest 46, none 26).
 An earlier manual audit tally recorded 65/44/33; those figures were superseded
 by the counts derived from the authoritative machine-readable entries and are
 not used by any runtime API.

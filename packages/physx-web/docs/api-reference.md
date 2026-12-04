@@ -9,7 +9,7 @@ package declarations; runtime symbols are named exports (there is no default exp
 type Vec3 = readonly [number, number, number];
 type Quat = readonly [number, number, number, number];
 type BodyMode = "static" | "dynamic" | "kinematic";
-type BackendKind = "cpu-wasm" | "native-cuda" | "webgpu";
+type BackendKind = "cpu-wasm" | "native-cpu" | "native-cuda" | "webgpu";
 type BackendSelection = "auto" | "webgpu" | "wasm" | "native";
 type QueryHit = { hit: boolean; body: number; position: Vec3; normal: Vec3; distance: number };
 ```
@@ -119,7 +119,7 @@ export class StaleHandleError extends Error;
 | `backend` | `BackendSelection` | `"auto"` | Explicit values never silently downgrade |
 | `gravity` | `Vec3` | `[0,-9.81,0]` | Applied to created world |
 | `device` | `GPUDevice` | — | Optional pre-created WebGPU device |
-| `nativeHost` | `NativePhysicsHost` | — | **Required** when `backend === "native"` |
+| `nativeHost` | `NativePhysicsHost` | — | Optional advanced override; Node tries packaged CUDA then CPU addons. Browser use requires injection. |
 | `wasmFactory` | `() => Promise<WasmModuleLike>` | — | Advanced real-module override; Node reads and initializes the packaged WASM binary automatically |
 | `wasmBinary` | `Uint8Array` | — | Advanced explicit WASM binary override |
 

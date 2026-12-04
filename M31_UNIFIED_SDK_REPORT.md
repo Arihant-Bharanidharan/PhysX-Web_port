@@ -4,10 +4,12 @@
 milestone only. It is not an aggregate M31.C closure result for the current
 checkout.
 
-**Current M31.C status:** `PARTIAL`. Native WSL2 results and exact remaining
-blockers are recorded in [M31C_NATIVE_BACKEND_CLOSURE.md](M31C_NATIVE_BACKEND_CLOSURE.md).
-The historical 14/14 gate count does not close the native CUDA chemistry ABI,
-CUDA-event telemetry, TChem surface chemistry, or Linux Emscripten requirements.
+**Current M31.C status:** `PASS within qualified scope`. The final Debian
+WSL2 package consumer passed native PhysX CUDA auto-loading, TChem CPU
+SimpleSurface, and TChem CUDA device-buffer checks; the supported scope and
+remaining platform limitations are recorded in
+[M31C_NATIVE_BACKEND_CLOSURE.md](M31C_NATIVE_BACKEND_CLOSURE.md). The historical
+14/14 gate count below describes the earlier unified SDK milestone only.
 
 Package: `physx-web@0.31.0` (ESM only, `"type": "module"`).
 Canonical artifact: `build/npm/physx-web-0.31.0.tgz`
@@ -156,6 +158,11 @@ errors; 23 network requests, zero failures. No new renderer was introduced.
 ---
 
 ## 6. Chemistry, masks, and capability inventory
+
+This section records chemistry and native behavior at the historical unified
+SDK report HEAD. Its native-host qualification is superseded by the final
+WSL2 package-consumer evidence in
+[M31C_NATIVE_BACKEND_CLOSURE.md](M31C_NATIVE_BACKEND_CLOSURE.md).
 
 Verified mask constants (exported from `physx-web/capabilities`, **not** from
 `physx-web/chemistry`):

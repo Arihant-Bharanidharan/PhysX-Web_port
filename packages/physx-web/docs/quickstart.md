@@ -11,7 +11,7 @@ for (const r of reports) {
 }
 ```
 
-`kind` is one of `"webgpu"`, `"cpu-wasm"`, `"native-cuda"`.
+`kind` is one of `"webgpu"`, `"cpu-wasm"`, `"native-cpu"`, `"native-cuda"`.
 
 ## 2. Create a session
 

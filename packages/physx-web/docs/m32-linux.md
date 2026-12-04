@@ -26,6 +26,10 @@ WebGPU/WASM gates on its actual adapter.
 
 ## M31.C WSL2 build record (2026-12-03)
 
+The December 3 CUDA failure below was a sandboxed WSL invocation and driver
+state snapshot from that run. It was superseded on December 4 after WSL access
+was restored; no host driver was modified.
+
 The Node-API PhysX addons were built from committed native source at
 `47cee8883d6ae43d4caa9de037d034991fbd63a8` using Debian WSL2, GCC 12.2,
 CMake 3.25.1, Ninja 1.11.1 and Node 22.4.0. The CPU addon was installed in a
@@ -43,9 +47,18 @@ settling the body at `y=0.49999994`. SHA-256: JS
 `99f1c8a2e2a713b19beebaaa3507911478c95d07de3bf5cfe0b3866df290de3a`; WASM
 `087ca64c925b0fd323ef75e0af043a45258efda7c882e45e78da6e47d1134aab`.
 
-CUDA device execution is not qualified in this run: the TChem test compiled but
-reported `CUDA driver version is insufficient for CUDA runtime version`, WSL
-NVML was unavailable, and Windows `nvidia-smi.exe` reported the MX450 as lost.
-No driver was changed and the host was not rebooted. This is Debian WSL2
-qualification only; bare-metal Linux, Linux browser WebGPU and physical CUDA
-execution remain unqualified.
+In that December 3 run, the TChem test compiled but reported
+`CUDA driver version is insufficient for CUDA runtime version`, WSL NVML was
+unavailable, and Windows `nvidia-smi.exe` reported the MX450 as lost.
+
+### Final M31.C closure update (2026-12-04)
+
+Under Debian WSL2, Node 22.4.0, and the MX450 (driver 617.14, compute
+capability 7.5), a fresh package tarball consumer auto-loaded the packaged
+PhysX CUDA addon without `nativeHost`, completed falling-body simulation and
+checkpoint restore, and exercised the packaged TChem CUDA device-buffer ABI.
+The same consumer passed TChem CPU SimpleSurface rates and coverage evolution,
+CUDA numerical parity, explicit transfer accounting, and CUDA-event telemetry.
+The final package verifier passed 18/18 checks. These results qualify Debian
+WSL2 only; bare-metal Linux, Linux browser WebGPU, other Node ABIs, and other
+physical GPU configurations remain unqualified.

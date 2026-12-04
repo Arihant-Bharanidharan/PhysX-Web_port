@@ -17,12 +17,12 @@ The release build was checked with strict TypeScript, a fresh package build, pac
 
 ## Explicit limitations
 
-- **M31.C remains PARTIAL.** The full SIMPLE API is incomplete: unified compound and mesh shape coverage, material friction/restitution, collision filtering, overlap queries and supported joints are not complete and qualified across backends.
+- **M31.C passes within its qualified scope.** Debian WSL2 with Node 22.4.0 and an NVIDIA MX450 (driver 617.14, compute capability 7.5) passed fresh packaged-consumer checks for native PhysX CPU/CUDA auto-loading, TChem CPU SimpleSurface, and TChem CUDA device buffers. This does not qualify bare-metal Linux, other Node ABIs, or other GPUs and drivers. SIMPLE qualification is backend-specific: scalar WASM has focused gates for mesh and compound colliders, materials, filters, overlap queries, fixed/revolute joints, limits, motor drives and 21 body controls; it does not imply parity on every backend.
 - **WASM variants are qualified within a bounded Node fixture.** Scalar, SIMD128, pthread, and combined modules pass exact trajectory comparison. SIMD128 measured faster on the checked workload; pthread variants were slower and remain opt-in. Browser pthread execution still requires cross-origin isolation.
-- **Native CUDA is not a packaged execution backend.** The public interface accepts an injected host; automatic native artifact loading and CUDA runtime/device qualification are not complete. No native artifact is bundled.
-- **GPU telemetry is incomplete.** Reliable WebGPU timestamp-query and native CUDA timing/usage coverage is not provided for every subsystem.
-- **Surface kinetics, a stable device-resident chemistry ABI, and supported atmospheric numerical controls are not implemented/qualified.** Gas-phase chemistry capability masks remain narrow and backend-specific.
-- **Linux native/WASM package qualification is unavailable for this release.** WSL2 startup was denied in the current environment; bare-metal Linux is unqualified.
+- **Native CUDA qualification is narrow.** The package can auto-load its native PhysX host and TChem CUDA addon; actual execution was verified on the WSL2 MX450 configuration above. Other GPU and driver combinations remain unqualified.
+- **GPU telemetry is subsystem-specific.** TChem CUDA uses CUDA events and reconstruction reports provider GPU timestamps where available. OIDN GPU execution timing remains null because its provider does not expose the encoder for timestamp placement; no timing is inferred from queue completion.
+- **Chemistry routes remain backend-specific.** Native CPU TChem SimpleSurface and the versioned CUDA device-buffer ABI are implemented and qualified in WSL2. The separate Cantera YAML interface remains available. CUDA surface kinetics and browser surface execution are unsupported.
+- **Linux qualification is WSL2-only.** Committed-source native CPU and scalar WASM builds executed under Debian WSL2; bare-metal Linux remains unqualified.
 - **HYPERSTREAM frame-pacing qualification is incomplete.** Fixed scheduling is the default because adaptive scheduling was slower in the measured comparison. No maximum-frame-stall guarantee is made.
 - The full legacy regression was not run. M33 remains deferred to V1.1.
 

@@ -46,7 +46,7 @@ choice is reported in `physics.backendDetail` — it is never silent. Explicit
 
 | Error | Thrown by | Typical cause | What to do |
 |---|---|---|---|
-| `BackendUnavailableError` | `createPhysics` | Explicit backend cannot be satisfied (e.g. no WebGPU device, or `"native"` without `nativeHost`) | Check `discoverBackends()`, secure context, `navigator.gpu`, or inject a real host |
+| `BackendUnavailableError` | `createPhysics` | Explicit backend cannot be satisfied (e.g. no WebGPU device, or `"native"` without a usable packaged Node addon or injected host) | Check `discoverBackends()`, secure context, `navigator.gpu`, install a supported native addon, or inject a real host |
 | `CapabilityError` | `assertCapability` in `physx-web/chemistry` | Requested chemistry bit is withheld on the chosen backend | Pick a backend that advertises the bit; see [chemistry guide](chemistry-guide.md) |
 | `StaleHandleError` | Editor handle mutations | Handle generation no longer matches after a topology-changing commit | Reacquire the handle; use `onGenerationChange` to observe changes |
 

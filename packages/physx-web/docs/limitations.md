@@ -170,7 +170,8 @@ For all three gates, `gpuFrameTimeMs`, `gpuMemoryBytes` and
 `denoiseReconstructionMs` stay `null`; no timing or memory value was fabricated.
 
 Scope boundaries (Full Limitations Audit): `M31.A` is **PASS within qualified
-scope**, `M31.B` is **PARTIAL** (streaming-stall goal open), `M32` is **PARTIAL**, `M33` is **Deferred to
+scope**, `M31.B` is **PARTIAL** (streaming-stall goal open), `M31.C` is
+**PASS within qualified scope**, `M32` is **PARTIAL**, `M33` is **Deferred to
 V1.1**, and the **full legacy regression was NOT RUN**. Graphics presets never
 mutate physics or chemistry; every preset is `simulationUntouched: true` with an
 empty `physicsParameterKeys`.
@@ -184,7 +185,7 @@ always scope-qualified and never implies a full legacy regression:
 |---|---|---|
 | M31.A | PASS within qualified scope | The 12/12 APEX gate contract was re-executed (`PHYSX_M31_A_APEX_SDK_PASS`). No full legacy regression is implied. |
 | M31.B | PARTIAL | Medium/large constrained-network first-playable gains verified; frame-stall goal, locked pre-change comparison, licensed representative assets and MX450 qualification remain open. |
-| M31.C | PARTIAL | The packaged Node-API PhysX addon auto-loads without nativeHost injection; a clean Node 22 Debian WSL2 package consumer passed CPU simulation and checkpoint restore. The CUDA addon and PhysX GPU library were built and included, but the final CUDA gate compiled and reported that the driver was insufficient for the runtime; NVML was unavailable and Windows nvidia-smi reported the MX450 as lost. Packaged MX450 execution remains unqualified. TChem SimpleSurface passes the current Cantera differential (coverage sum 1.0; elemental residual `9.95e-17`). The TChem CUDA device-buffer implementation is present in the native C ABI, but the final gate could not execute due to the driver failure. Genesis/APEX TypeScript chemistry does not yet wrap these TChem APIs. Reconstruction telemetry exposes provider-returned GPU timestamps when available. Clean scalar Linux WASM from committed e223708 built with emsdk 3.1.74 and passed a fresh Node 22 consumer quickstart; this qualifies Debian WSL2 only, not bare-metal Linux. |
+| M31.C | PASS within qualified scope | A fresh Node 22.4.0 Debian WSL2 tarball consumer auto-loaded the packaged native PhysX addon, selected native-cuda, and passed falling-body simulation plus checkpoint restore on MX450 cc 7.5 without nativeHost injection. The same package passed TChem CPU SimpleSurface rates/coverage and CUDA device-buffer parity, explicit transfer accounting, and CUDA-event timing. Linux native CPU and committed-source scalar WASM were built and executed under Debian WSL2. Reconstruction reports provider-returned GPU timestamps where available; OIDN execution timing remains null because the provider does not expose timestamp placement. Bare-metal Linux, other Node ABIs, and other GPU/driver combinations remain unqualified. M31.B frame-pacing remains PARTIAL; M33 remains deferred. |
 | M32 | PARTIAL | Lossless delivery, browser-delivery comparison and Linux package paths are recorded; WebGPU equivalence/correctness claims are not promoted here. |
 | M33 | Deferred to V1.1 | No M33 capability is advertised in this inventory. |
 | Full legacy regression | NOT RUN | No unqualified PASS is inferred from a public symbol resolving. |
@@ -195,9 +196,9 @@ never hardcoded. The last M31.B baseline was 142 entries (`VERIFIED CALLABLE`
 81, `EXPOSED BUT NOT FULLY QUALIFIED` 35, `RAW UPSTREAM ACCESS` 11,
 `EXPERIMENTAL` 11, `MISSING BINDING` 2, `BACKEND UNSUPPORTED` 2; verification
 kinds gate 70, selftest 46, none 26). At this M31.C audit the derived inventory
-contains 166 entries (`VERIFIED CALLABLE` 98, `EXPOSED BUT NOT FULLY QUALIFIED`
-40, `RAW UPSTREAM ACCESS` 13, `EXPERIMENTAL` 11, `MISSING BINDING` 2,
-`BACKEND UNSUPPORTED` 2; verification kinds gate 93, selftest 47, none 26).
+contains 174 entries (`VERIFIED CALLABLE` 104, `EXPOSED BUT NOT FULLY QUALIFIED`
+40, `RAW UPSTREAM ACCESS` 15, `EXPERIMENTAL` 11, `MISSING BINDING` 2,
+`BACKEND UNSUPPORTED` 2; verification kinds gate 102, selftest 46, none 26).
 These are dated audit observations; runtime counts continue to derive from entries.
 An earlier manual audit tally recorded 65/44/33; those figures were superseded
 by the derived counts and are not used by any runtime API.
@@ -247,12 +248,11 @@ applicable backend and reason, in `getCapabilities().unsupportedRoutes` and in
   unrelated M32 markers remain **KNOWN contracts**, not recorded runs.
 - Documented run logs predate the audited HEAD and are cited with provenance
   only; no hardware result beyond the single MX450 record is asserted.
-- The three newly resolved blocker gates were executed by their own driver
-  scripts; their recorded results are cited above. This documentation update
-  itself re-ran only the package build and the structural verifiers
-  (`verify_genesis_api`, `verify_blacklist_graphics`, `verify_ultra_graphics`,
-  `verify-package`); no browser gate was re-executed to produce this edit. No
-  pack, publish, or commit was performed by this lane.
+- The current M31.C closure ran strict TypeScript, a fresh package build,
+  `verify-package` (18/18), and `verify:tchem-native` from a new tarball in a
+  clean consumer. That consumer exercised native PhysX CUDA auto-loading,
+  TChem SimpleSurface, and the TChem CUDA device-buffer path. The full legacy
+  regression was not run; no npm publication was performed.
 
 The machine-readable form of these boundaries is available as
 `KNOWN_LIMITATIONS` from `physx-web/capabilities`.
