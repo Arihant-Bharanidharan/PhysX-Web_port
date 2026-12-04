@@ -32,13 +32,30 @@ Node.js 20 or later is required. See DOCS.md for the unified SDK manual, API cal
 
 This uses the real packaged PhysX WASM runtime. It does not require a custom loader, wasmBinary, or JavaScript physics fallback. A runnable copy is in examples/node-wasm-quickstart.mjs.
 
-## Included systems
+## Included systems and how they fit together
 
-- Physics: upstream PhysX through real WebAssembly, selected WebGPU routes, and optional Node native addons. No JavaScript physics substitute is used.
-- WASM: scalar, SIMD128, threaded, and combined modules. Exact trajectory parity was verified on a bounded fixture; SIMD was faster in that fixture while threaded modes were slower. Results are workload-specific.
-- Multiphysics and chemistry: selected fluid and solver routes, caller-supplied gas chemistry mechanisms, Cantera oracle routes, native CPU TChem surface chemistry, and a versioned CUDA device-buffer route. CUDA surface chemistry and browser/WASM surface execution are unsupported.
-- Graphics, geometry, audio, and animation: WebGPU integrations and optional upstream modules with route-level capability reporting.
-- Lossless asset delivery: canonical SHA-256 verification, progressive regions, persistent caching, worker decoding, interrupted-transfer recovery, and preemption. Fixed scheduling is the default; HYPERSTREAM frame-pacing qualification is incomplete.
+| Area | Features and typical use |
+|---|---|
+| Runtime and backend selection | `discoverBackends`, `createPhysics`, and `getCapabilities` let an application inspect WebGPU, WASM, and native routes before creating a session. Backend selection is explicit and fail-closed. |
+| SIMPLE rigid-body simulation | `PhysX.simple` creates worlds, ground planes, primitive/mesh/compound bodies, materials, filters, and joints; it steps simulation and provides body state and collision queries. |
+| Advanced physics | `PhysX.physics`, `rigid`, `collision`, `joints`, `vehicles`, `characters`, `particles`, `deformables`, `destruction`, and `fluids` expose specialized routes. Operation availability depends on the selected backend and is reported in the API inventory. |
+| Fluids and continuum methods | The M30 fluid route exposes sparse Navier–Stokes/FLIP/APIC simulation and numerical references. Deformable/FEM routes are separately capability-reported. These are specialized paths rather than a promise of general-purpose support on all devices. |
+| Chemistry | Chemistry contexts, capability checks, Cantera oracle integration, native TChem models, and surface-kinetics routes are exposed through `PhysX.chemistry`. Native TChem/CUDA qualification and limitations are described in the chemistry guide. Mechanism data is supplied by the application. |
+| WebGPU and rendering | `PhysX.graphics` resolves shared devices and builds the Three.js WebGPU renderer path. Physics and rendering resources have separate lifetimes; the render-interop guide describes ownership and copy/direct paths. |
+| Lighting and optional graphics | Materials, lighting, effects, cascaded/contact shadows, atmosphere, clouds, path tracing, reconstruction, and denoising have dedicated namespaces. Optional dependencies and GPU support vary; consult each route status. |
+| Geometry and navigation | Geometry utilities, visual BVH construction, mesh integrations, and a Recast navigation adapter support scene preparation and spatial queries. Visual BVHs are distinct from cooked physics colliders. |
+| Animation | Skeleton, clip, controller/state-machine, IK, and retargeting routes help connect animated data to applications. Feature maturity is route-specific. |
+| Audio and acoustics | Spatial audio, mixer buses, material presets, and geometric propagation routes are optional integrations; they do not replace general-purpose audio middleware. |
+| Assets and streaming | Supported import/export, collider preparation, region providers, adaptive strictly lossless delivery, SHA-256 reconstruction checks, persistent caching, and interrupted-transfer recovery are available. HYPERSTREAM frame-pacing remains unqualified. |
+| Authoring and diagnostics | Project persistence, editor transactions, entities, timeline checkpoints, WGSL structural checks, native discovery, and capability/telemetry reporting are grouped under their respective namespaces. |
+
+The public surface is organized into three access levels:
+
+- **SIMPLE:** concise common operations through `PhysX.simple`.
+- **ADVANCED:** subsystem-specific methods and configuration through `PhysX.physics` and the flat or nested namespace aliases.
+- **RAW:** lazy access to upstream modules through `PhysX.raw` when a stable facade does not cover the required function.
+
+Use the [full SDK manual](DOCS.md) for the feature-by-feature guide, [API reference](docs/api-reference.md) for signatures, [backend matrix](docs/backend-matrix.md) for verified configurations, and [limitations](docs/limitations.md) before choosing a production route.
 
 ## Tested configurations and boundaries
 
