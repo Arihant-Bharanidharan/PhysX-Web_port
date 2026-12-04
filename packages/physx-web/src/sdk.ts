@@ -30,6 +30,7 @@
  * The M31 named exports remain available from the same module (see index.ts).
  */
 
+import { VERSION } from "./version.js";
 import { discoverBackends, selectBackend } from "./discovery.js";
 import { getCapabilities } from "./capabilities.js";
 import { BackendUnavailableError, CapabilityError, StaleHandleError } from "./errors.js";
@@ -826,7 +827,7 @@ const accessRoutes = Object.freeze({
  *  namespace is already frozen and every nested route is the same const, so
  *  this single shallow freeze covers the full public object graph. */
 export const PhysX = Object.freeze({
-  version: "0.1.0",
+  version: VERSION,
 
   simple: simpleRoutes,
   physics: physicsRoutes,

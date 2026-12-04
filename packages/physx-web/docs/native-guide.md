@@ -88,3 +88,7 @@ The native Blast ABI (fracture assets and radial damage) is native-only and is n
 part of the ESM export surface described here. The WASM/cwrap facade and the WebGPU
 backend are separate code paths and must not be treated as wrappers around each
 other.
+
+## Native artifact provenance
+
+The buildable SDK source archive contains the TypeScript and committed WebAssembly runtime sources plus the qualified Linux x64 native binaries. The Node-API binaries are prebuilt artifacts; their C++/TChem source trees are not part of this package archive. To rebuild or modify native addons, use the full GitHub source repository and its native build instructions. The ordinary SDK build without native artifacts remains usable through WASM and applicable browser WebGPU routes.

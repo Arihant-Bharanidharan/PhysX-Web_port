@@ -14,71 +14,45 @@ type BackendSelection = "auto" | "webgpu" | "wasm" | "native";
 type QueryHit = { hit: boolean; body: number; position: Vec3; normal: Vec3; distance: number };
 ```
 
-## Unified `PhysX` facade (canonical flat paths)
+## Unified PhysX facade
 
-`physx-web` also exports one frozen object, `PhysX` (`src/index.ts:17`, backed by
-`src/sdk.ts:651`). It is a lazy routing layer over the same gated modules — every
-namespace is frozen and resolves its implementation on first use. The table below
-lists the **canonical flat paths present in the published `dist/` build**
-(verified in the `0.1.0` tarball). These are the paths consumer code should use.
+The root entry exports one frozen PhysX object. It is a lazy routing layer over the same subsystem modules used by the named exports. Version 0.1.1 includes both the flat namespaces and nested aliases below; aliases refer to the same functions and do not create additional physics implementations.
 
-| Namespace | Flat public routes |
+| Namespace | Main routes |
 |---|---|
-| `simple` | `createWorld`, primitive/mesh/compound body creation, `createMaterial`, `setMaterial`, `setCollisionFilter`, `overlapSphere`, `raycast`, `raycastBatch`, `sweepSphere`, fixed/revolute joint creation, local joint frames, revolute limits/motor drive/state, all 21 rigid-body controls, `step`, `getBodies`, `dispose`, `render`, `material`, `lighting`, `graphics` |
-| `physics` | `create`, `discoverBackends`, `selectBackend`, `getCapabilities`, `requestBackend`, `createAdvancedScene`, `errors` |
-| `rigid` | `addBox`, `addSphere`, `addCapsule`, `addGround`, `remove`, `setVelocity`, `getBodies`, `step` |
-| `collision` | `raycast`, `broadphaseReference` |
-| `geometry` | `createEngine`, `buildVisualBVH`, `manifold` |
-| `navigation` | `create`, `recast`, `generators` |
-| `chemistry` | `create`, `capabilitiesFor`, `assertCapability`, `status`, `advanced` |
-| `project` | `createStore` |
-| `editor` | `create`, `composeEntity` |
-| `diagnostics` | `capabilities`, `materialTelemetry`, `reconstructionCapabilities`, `pathTracingStatus`, `sharedDeviceGeneration`, `formats` |
-| `native` | `discover`, `describeDiscovery`, `createSession`, `authoring`, `renderInterop` |
-| `raw`, `access` | lazy upstream loaders (`modules`, `call`, …) — caller owns the returned object; no native pointer crosses the boundary |
-| Graphics / FX | `graphics`, `cinematic`, `volumetricClouds`, `atmosphericTransport`, `contactShadows`, `oidn`, `materials`, `lighting`, `effects`, `pathtracing`, `reconstruction` |
-| Authoring / time | `animation`, `audio`, `acoustics`, `assets`, `streaming`, `timeline`, `kernels` |
-| Status-only | `joints`, `vehicles` (`status.classification === "MISSING BINDING"`), `destruction` (`BACKEND UNSUPPORTED`) |
+| simple | createWorld, primitive/mesh/compound body creation, materials, collision filters, overlap/ray/sweep queries, joints, body controls, step, state, dispose, render, lighting, graphics |
+| physics | create, backend discovery/selection, capability access, advanced scene creation |
+| rigid and collision | rigid-body creation/removal/state/step; raycast and broadphase reference |
+| joints, vehicles, characters, particles, deformables, destruction, fluids | subsystem-specific routes, with qualification reported by the API inventory |
+| chemistry | create, capabilities, status, surface and advanced routes |
+| graphics and rendering | WebGPU device resolution, renderer helpers, cameras, lighting, effects, path tracing, reconstruction, shadows, clouds, atmosphere |
+| geometry and navigation | geometry engine, BVH, manifold, Recast navigation |
+| animation, audio, acoustics | animation controllers, spatial audio, mixer buses, acoustic propagation |
+| assets and streaming | universal asset I/O, lossless delivery, cache, region streaming |
+| project and authoring | project store, editor, entities, timeline, kernels |
+| native and diagnostics | native discovery/session, telemetry and status |
+| raw and access | lazy upstream loaders and explicit access tiers |
 
-`joints`, `vehicles`, `characters`, `particles`, `deformables`, `fluids` are exposed
-but qualified by their status (below); exposure alone never implies a passing
-functional gate. A single frozen facade means consumer code cannot swap a
-subsystem and invalidate the shared-device/ownership invariants.
+PhysX.simple.supported(session) lists body-control methods implemented by that session's backend. The scalar WASM simple API is covered by the targeted simple API gate. A missing operation on another backend raises a capability error; no JavaScript physics fallback is used. Native artifact presence alone does not prove that a CUDA device is usable.
 
-`PhysX.simple.supported(session)` lists body-control methods implemented by the
-selected backend. Scalar WASM shapes, material/filter/query operations, joints
-and body controls use the upstream PhysX C ABI; a missing operation on another
-backend raises `CapabilityError`. No JS physics fallback is used.
-`npm run verify:simple-api` exercises the packaged scalar-WASM facade, including
-compound child queries, friction/filter response, and revolute motor limits.
-`PhysX.native.discover()` inspects packaged native files on Node and
-accepts device capabilities only from an injected host; file presence does not
-claim that a CUDA device is usable.
+### Nested aliases
 
-### Flat paths vs. source-only nested aliases
-
-The current source tree (`src/sdk.ts`) additionally defines **nested aliases** that
-are *not* in the canonical `0.1.0` tarball. They are aliases to the same frozen
-routes, not new implementations, but a consumer pinned to the published package
-must use the flat paths above:
-
-| Flat (canonical, tarball) | Nested alias (source only) |
+| Flat route | Nested alias |
 |---|---|
-| `rigid.*` | `physics.rigid.*` |
-| `collision.*` | `physics.collision.*` |
-| — (`createAdvancedScene`) | `physics.scene.build`, `.fromConfig`, `.validate` |
-| `graphics.resolveSharedDevice`, `.createRenderer`, `.perspectiveCamera`, `.orthographicCamera`, `.loadThreeRuntime`, `.getSharedDeviceGeneration` | `graphics.rendering.*` |
-| `lighting.*` | `graphics.lighting.*` |
-| `cinematic.cascadedShadows` / `contactShadows.*` | `graphics.shadows.cascaded` / `.contact` |
-| `atmosphericTransport.*` | `graphics.atmosphere.*` |
-| `volumetricClouds.*` | `graphics.clouds.*` |
-| `oidn.*` / `reconstruction.*` | `graphics.denoising.oidn` / `.reconstruction` |
-| `animation.createAdvancedController`, `.clip.*` | `animation.skeleton.create`, `.ik.create`, `.retargeting.create`, `.stateMachine.create`, `.clip.*` |
-| `audio.createSpatial`, `.createMixerBus` | `audio.spatial.create`, `audio.buses.create` |
-
+| rigid.* | physics.rigid.* |
+| collision.* | physics.collision.* |
+| createAdvancedScene | physics.scene.build, physics.scene.fromConfig, physics.scene.validate |
+| graphics device/renderer/camera helpers | graphics.rendering.* |
+| lighting.* | graphics.lighting.* |
+| cinematic cascaded shadows and contact shadows | graphics.shadows.cascaded and graphics.shadows.contact |
+| atmosphericTransport.* | graphics.atmosphere.* |
+| volumetricClouds.* | graphics.clouds.* |
+| oidn.* and reconstruction.* | graphics.denoising.oidn and graphics.denoising.reconstruction |
+| animation controller and clip routes | animation.skeleton, animation.ik, animation.retargeting, animation.stateMachine, animation.clip |
+| audio spatial and bus routes | audio.spatial and audio.buses |
 ### Honest status vocabulary
 
-`src/types.ts:184-192` and `src/api-inventory.ts:46` define exactly eight statuses.
+The public declarations and API inventory define exactly eight route statuses.
 `exposure` (how a symbol is reachable) is deliberately separate from `verification`
 (what evidence backs it):
 
@@ -93,12 +67,7 @@ must use the flat paths above:
 | `NOT INTEGRATED` | Exposed as a status/loader only; no verified integration exists. |
 | `V2 DEFERRED` | Deliberately out of scope for the current release line. |
 
-`AVAILABLE THROUGH RAW UPSTREAM API` is **retired** (`types.ts:195` keeps it only as
-a backward-compatible type alias); use `RAW UPSTREAM ACCESS`. The machine-readable
-inventory is available via `getApiInventory` / `API_INVENTORY_ENTRIES` from
-`physx-web/api-inventory`. Note that the published tarball still carries the retired
-label in its built `dist/` files; the eight-value vocabulary above is the canonical
-source contract and must be used in documentation.
+AVAILABLE THROUGH RAW UPSTREAM API remains only as a legacy TypeScript alias for compatibility. It is not one of the eight inventory statuses; use RAW UPSTREAM ACCESS for current route classification. The machine-readable inventory is exported from physx-web/api-inventory.
 
 ## `physx-web`
 

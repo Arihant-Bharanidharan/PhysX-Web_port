@@ -1,6 +1,6 @@
 {
   "name": "physx-web",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Early development release of the unified PhysX-Web SDK for real PhysX physics through WebGPU and WebAssembly.",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE.md",
@@ -9,7 +9,7 @@
     "url": "https://github.com/Arihant-Bharanidharan/PhysX-Web_port.git",
     "directory": "packages/physx-web"
   },
-  "homepage": "https://github.com/Arihant-Bharanidharan/PhysX-Web_port/tree/main/packages/physx-web",
+  "homepage": "https://github.com/Arihant-Bharanidharan/PhysX-Web_port/tree/v0.1.1/packages/physx-web",
   "bugs": {
     "url": "https://github.com/Arihant-Bharanidharan/PhysX-Web_port/issues"
   },
@@ -19,13 +19,24 @@
   },
   "files": [
     "dist/",
-    "docs/",
     "examples/",
     "README.md",
+    "DOCS.md",
     "LICENSE.md",
     "LICENSES/",
-    "RELEASE_NOTES_v0.1.0.md",
-    "THIRD_PARTY_NOTICES.md"
+    "RELEASE_NOTES_v0.1.1.md",
+    "THIRD_PARTY_NOTICES.md",
+    "docs/README.md",
+    "docs/api-reference.md",
+    "docs/quickstart.md",
+    "docs/examples.md",
+    "docs/installation.md",
+    "docs/backend-matrix.md",
+    "docs/limitations.md",
+    "docs/native-guide.md",
+    "docs/chemistry-guide.md",
+    "docs/troubleshooting.md",
+    "docs/render-interop.md"
   ],
   "exports": {
     ".": {

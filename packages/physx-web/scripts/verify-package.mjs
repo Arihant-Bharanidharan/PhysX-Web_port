@@ -48,9 +48,9 @@ check("manifest identity", () => {
     "./navigation", "./audio", "./project", "./reconstruction", "./materials",
     "./graphics-presets", "./sdk", "./api-inventory"];
   for (const key of optionalKeys) assert(key in pkg.exports, `missing optional export ${key}`);
-  for (const dir of ["dist/", "docs/", "examples/", "LICENSES/"])
-    assert(pkg.files.includes(dir), `files missing ${dir}`);
-  for (const path of ["README.md", "LICENSE.md", "RELEASE_NOTES_v0.1.0.md", "THIRD_PARTY_NOTICES.md"])
+  for (const dir of ["dist/", "examples/", "LICENSES/"]) assert(pkg.files.includes(dir), "files missing: " + dir);
+  for (const path of ["DOCS.md", "RELEASE_NOTES_v0.1.1.md", "docs/README.md", "docs/api-reference.md", "docs/quickstart.md", "docs/examples.md", "docs/installation.md", "docs/backend-matrix.md", "docs/limitations.md", "docs/native-guide.md", "docs/chemistry-guide.md", "docs/troubleshooting.md", "docs/render-interop.md"]) { assert(pkg.files.includes(path), "public documentation missing: " + path); assert(existsSync(join(root, path)), "public documentation file missing on disk: " + path); }
+  for (const path of ["README.md", "DOCS.md", "LICENSE.md", "RELEASE_NOTES_v0.1.1.md", "THIRD_PARTY_NOTICES.md"])
     assert(existsSync(join(root, path)), `release file missing ${path}`);
   for (const path of ["examples/node-wasm-quickstart.mjs", "examples/capabilities.mjs",
     "LICENSES/Apache-2.0.txt", "LICENSES/BASIS-UNIVERSAL-NOTICE.txt",
