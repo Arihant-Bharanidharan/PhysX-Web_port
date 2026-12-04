@@ -3,6 +3,12 @@
 `physx-web/chemistry` exposes first-class gas-phase thermochemistry and an oracle
 path for advanced operations. Capabilities are **bitmasks**; check them before use.
 
+The package does not bundle a chemical mechanism dataset. The M30 solver accepts
+caller-supplied `physx-web-chemistry-v1` mechanism data. The optional Cantera
+provider resolves `gri30.yaml` from the user-installed Cantera data by default,
+or accepts an explicit mechanism path. Verify redistribution terms for mechanisms
+you provide; this package does not redistribute GRI-Mech files.
+
 ## Backend ids and masks
 
 ```js
@@ -36,7 +42,7 @@ Use these instead of assuming a backend supports an operation.
 
 | Bit | Name | Notes |
 |---|---|---|
-| `0x1` | `GAS_MECHANISM` | All five backends; GRI-Mech 3.0, 53 species / 325 reactions |
+| `0x1` | `GAS_MECHANISM` | All five backends; validated caller-supplied mechanism data |
 | `0x2` | `THERMO` | All except `NATIVE_GPU` |
 | `0x4` | `NET_PRODUCTION` | All five |
 | `0x8` | `RATE_OF_PROGRESS` | All five |
@@ -64,7 +70,7 @@ caller's responsibility.
 
 The state layout is float32 with stride 72: `Y[0..63]`, temperature at 64,
 density at 65, heat at 67. Species count is returned by the ABI descriptor; only
-the first 53 GRI-Mech lanes are active in the qualified mechanism. The gate
+the first 53 lanes are active in the externally supplied qualification mechanism. The gate
 compared the WebGPU output bit-for-bit with the existing solver under identical
 integration settings. For that tested single-cell step, the host-marshalled
 comparison read back 73,728 bytes, while the V1 compute call staged 0 state

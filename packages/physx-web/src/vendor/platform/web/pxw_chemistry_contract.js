@@ -63,7 +63,7 @@ export const PXW_CHEM_BACKEND = Object.freeze({
  * Cantera 3.2.0 backend.  Its mask 0x1fdf adds JACOBIAN, the four reactor
  * kinds, PFR/CSTR and SENSITIVITY to the baseline; SURFACE_KINETICS (0x20)
  * remains unclaimed.  Evidence: the executed Lane D gates recorded in
- * tools/chemistry/chem_advanced.py (D:\TEMP\chem-advanced\gate_evidence.json).
+ * tools/chemistry/chem_advanced.py (release validation evidence).
  */
 export const PXW_CHEM_VERIFIED_CAPS = Object.freeze({
   [PXW_CHEM_BACKEND.NATIVE_CPU]: 0x180f,

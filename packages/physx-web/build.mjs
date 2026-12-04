@@ -3,7 +3,7 @@
  * Steps (all local, no network, no global state):
  *   1. assert the package version equals the version compiled into source
  *   2. type-check + emit strict declarations with tsc (allowJs:false)
- *   3. copy the vendored runtime tree verbatim into dist/vendor/ so the
+ *   3. copy the vendored runtime tree into dist/vendor/ and omit development-only generators so the
  *      relative import graph stays byte-compatible with upstream PhysX
  *   4. assert every declared export target exists on disk
  *
@@ -51,6 +51,9 @@ execFileSync(process.execPath, [tsc, "-p", join(root, "tsconfig.json"), "--outDi
 const vendorSource = join(root, "src", "vendor");
 if (!existsSync(vendorSource)) fail("src/vendor is missing");
 cpSync(vendorSource, join(dist, "vendor"), { recursive: true });
+// Mechanism generators are development tooling and may reference local fixtures.
+// Keep only the runtime Cantera provider in the published tree.
+rmSync(join(dist, "vendor", "tools", "chemistry", "generate_mechanism.py"), { force: true });
 
 // Native Node-API artifacts are built separately from the committed C/C++
 // sources. Include only binaries matching the current build's explicit output
@@ -194,4 +197,4 @@ for (const file of required) {
   if (!existsSync(join(dist, file.slice("dist/".length)))) fail(`required artifact is missing: ${file}`);
 }
 
-console.log(`build: physx-web@${pkg.version} emitted ${targets.size} export targets and verbatim vendor tree.`);
+console.log(`build: physx-web@${pkg.version} emitted ${targets.size} export targets and runtime vendor tree.`);

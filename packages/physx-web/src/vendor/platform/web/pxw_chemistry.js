@@ -140,11 +140,11 @@ const m30GasFactory = (target, options) => {
 
 pxwChemRegisterBackend(PXW_CHEM_BACKEND.BROWSER_GPU, m30GasFactory, {
   name: "m30-generated-gas-phase/WebGPU",
-  mechanism: "GRI-Mech 3.0",
+  mechanism: "caller-supplied mechanism",
 });
 pxwChemRegisterBackend(PXW_CHEM_BACKEND.WASM_HOST, m30GasFactory, {
   name: "m30-generated-gas-phase/host-compatibility",
-  mechanism: "GRI-Mech 3.0",
+  mechanism: "caller-supplied mechanism",
 });
 
 // The CANTERA_ORACLE backend is the independently verified advanced Cantera
@@ -155,7 +155,7 @@ pxwChemRegisterBackend(PXW_CHEM_BACKEND.WASM_HOST, m30GasFactory, {
 pxwChemRegisterBackend(PXW_CHEM_BACKEND.CANTERA_ORACLE,
   (target, options) => pxwChemAdvancedCreate(options), {
     name: "cantera-3.2.0-oracle/advanced",
-    mechanism: "GRI-Mech 3.0",
+    mechanism: "caller-supplied mechanism",
   });
 
 // Human-readable status for the capability registry (used by gate diagnostics).

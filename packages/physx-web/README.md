@@ -52,7 +52,7 @@ The 48-body, 240-step Node fixture produced the same exact state hash for scalar
 ## Subsystems
 
 - **Physics:** upstream PhysX through real WASM, selected WebGPU routes, or optional Node native addons. No JavaScript simulation fallback is used.
-- **Multiphysics and thermochemistry:** exposed FLIP/APIC and solver APIs; gas-phase GRI-Mech 3.0; Node Cantera oracle routes; native CPU TChem SimpleSurface and the versioned CUDA device-buffer ABI. Surface execution on CUDA, WebGPU, and WASM is unsupported.
+- **Multiphysics and thermochemistry:** exposed FLIP/APIC and solver APIs; gas-phase chemistry with caller-supplied mechanisms; Node Cantera oracle routes (no mechanism dataset is bundled); native CPU TChem SimpleSurface and the versioned CUDA device-buffer ABI. Surface execution on CUDA, WebGPU, and WASM is unsupported.
 - **Graphics and geometry:** WebGPU rendering/lighting integrations, selected effects, mesh processing, BVH, navigation, and animation APIs. Each API's inventory status defines the tested claim.
 - **Audio and acoustics:** browser Web Audio and selected propagation APIs; optional modules remain experimental or unavailable where upstream support is absent.
 - **Lossless asset delivery:** canonical SHA-256 verification, progressive regions, persistent cache, worker decoding, interrupted-transfer recovery, and preemption. Fixed scheduling is the default. HYPERSTREAM frame-pacing qualification remains incomplete; no frame-stall guarantee is made.

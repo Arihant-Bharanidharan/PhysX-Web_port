@@ -28,7 +28,7 @@ import numpy as np
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
-DEFAULT_MECH = "/mnt/d/TEMP/chem-native/gri30_chemkin.yaml"
+DEFAULT_MECH = "gri30.yaml"  # resolved from the user-installed Cantera data
 MECH = os.environ.get("CHEM_ADVANCED_MECH", DEFAULT_MECH)
 
 # Lane-local proposed backend id (see REPORT.md patch proposal).

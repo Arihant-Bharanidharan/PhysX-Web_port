@@ -122,7 +122,7 @@ check("vendored tree is byte-identical", () => {
   const distRoot = join(distOutput, "vendor");
   assert(existsSync(sourceRoot), "src/vendor missing");
   assert(existsSync(distRoot), "dist/vendor missing (run npm run build)");
-  const sourceFiles = walk(sourceRoot);
+  const sourceFiles = walk(sourceRoot).filter((file) => file !== "tools/chemistry/generate_mechanism.py");
   const distFiles = walk(distRoot);
   assert(JSON.stringify(sourceFiles) === JSON.stringify(distFiles),
     `vendor file lists differ: src=${sourceFiles.length} dist=${distFiles.length}`);
@@ -131,7 +131,23 @@ check("vendored tree is byte-identical", () => {
     const b = readFileSync(join(distRoot, file));
     assert(a.equals(b), `vendor file drifted: ${file}`);
   }
-  return `${sourceFiles.length} vendored files match upstream bytes`;
+  return `${sourceFiles.length} runtime vendor files match source; development generator excluded`;
+});
+
+
+check("package excludes build-only mechanism tooling and local paths", () => {
+  const files = walk(distOutput);
+  assert(!files.includes("vendor/tools/chemistry/generate_mechanism.py"),
+    "development mechanism generator must not be published");
+  assert(!files.some((file) => /(^|\/)(gri30[^/]*\.(yaml|yml|inp|json)|chemistry\/data\/)/i.test(file)),
+    "mechanism datasets must not be bundled");
+  const textFiles = files.filter((file) => /\.(?:js|mjs|cjs|ts|py|md|json)$/i.test(file));
+  const privatePath = /(?:\/mnt\/d\/TEMP|D:\\TEMP|C:\\Users\\B\.Shanker)/i;
+  for (const file of textFiles) {
+    assert(!privatePath.test(readFileSync(join(distOutput, file), "utf8")),
+      "local build path leaked into " + file);
+  }
+  return textFiles.length + " text files clean; mechanism data and dev generator excluded";
 });
 
 const BROWSER_FILES = [

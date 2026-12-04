@@ -8,7 +8,7 @@ trajectories computed by Cantera's own CVODES reactor integrator. The browser
 gate compares the production WGSL chemistry against these references only.
 
 Usage (WSL):
-  /mnt/d/TEMP/chem-venv/bin/python tools/chemistry/generate_mechanism.py
+  python3 tools/chemistry/generate_mechanism.py
 
 Outputs:
   tools/chemistry/data/gri30.mechanism.json

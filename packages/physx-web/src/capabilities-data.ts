@@ -211,7 +211,7 @@ export const CAPABILITY_INVENTORY_ENTRIES: readonly CapabilityEntry[] = Object.f
     limitation: "Version 1 is verified on MX450 cc 7.5 for resident TChem inputs/outputs, batching, synchronization, resource release, exact host parity, zero implicit library-side transfers during device calls and CUDA-event timing. The typed Node wrapper counts explicit staging separately in cumulative byte totals.", verified: true, chemistry: true,
   },
   {
-    id: "chem.browser-gpu", label: "WebGPU generated GRI-Mech 3.0 gas-phase chemistry (mask 0x180f)",
+    id: "chem.browser-gpu", label: "WebGPU gas-phase chemistry with caller-supplied mechanisms (mask 0x180f)",
     backend: "webgpu", source: "platform/web/pxw_chemistry_contract.js:66-72", gate: "PHYSX_WEBGPU_CHEMISTRY_PASS",
     limitation: "BROWSER_GPU mask 0x180f; same generated mechanism as WASM_HOST, no separate GPU chemistry solver claim.", verified: true, chemistry: true,
   },

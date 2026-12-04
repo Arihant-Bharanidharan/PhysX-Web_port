@@ -22,12 +22,12 @@ import path from "node:path";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_MODULE = path.resolve(HERE, "../tools/chemistry/chem_advanced.py");
-const DEFAULT_INTERPRETER = "/mnt/d/TEMP/chem-venv/bin/python";
+const DEFAULT_INTERPRETER = process.platform === "win32" ? "python" : "python3";
 
 /**
  * Create a persistent bridge to the Python oracle.
  * options:
- *   interpreter : python executable (default Cantera venv python)
+ *   interpreter : Python executable (platform default; override with options.interpreter)
  *   module      : path to chem_advanced.py
  *   mechanism   : .yaml mechanism path (sets CHEM_ADVANCED_MECH env)
  *   env         : extra environment variables

@@ -1,8 +1,8 @@
 //
 // OPERATION CHEM — detailed gas-phase chemistry for the existing M30 fluid
-// engine. Thermodynamic and kinetic coefficients are NOT authored here: they
-// are generated from the validated upstream Cantera GRI-Mech 3.0 mechanism by
-// tools/chemistry/generate_mechanism.py. The WGSL below is a translation of the
+// engine. This generic solver consumes caller-supplied, validated mechanism
+// coefficients and stoichiometry. No mechanism dataset or generator is shipped.
+// The WGSL below is a translation of the
 // established NASA-7 thermo / Arrhenius / Troe falloff / equilibrium formulas
 // used by Cantera and Tines, driven by a diagonally-implicit (stiffness-aware)
 // time integrator with conserved internal energy.
