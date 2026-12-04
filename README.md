@@ -35,7 +35,7 @@ The Genesis facade provides a SIMPLE API, advanced subsystem namespaces, and laz
 
 Every route is capability-reported. API presence does not guarantee backend support or platform qualification. Optional subsystems load only when requested. See the route inventory and limitations before choosing a production workload.
 
-**Copyright and license:** Original PhysX-Web SDK integration and authored documentation (c) 2026 Arihant Bharanidharan, licensed under BSD-3-Clause. NVIDIA PhysX and other upstream components retain their own copyright and license terms; see `packages/physx-web/LICENSE.md` and `packages/physx-web/THIRD_PARTY_NOTICES.md`.
+**Copyright and license:** Original PhysX-Web SDK integration and authored documentation (c) 2026 Arihant Bharanidharan are licensed under BSD-3-Clause; see [LICENSE-PHYSX-WEB.md](LICENSE-PHYSX-WEB.md). NVIDIA PhysX and other upstream components retain their own copyrights and license terms; see the root LICENSE.md and packages/physx-web/THIRD_PARTY_NOTICES.md.
 
 ## Tested platform boundaries
 
