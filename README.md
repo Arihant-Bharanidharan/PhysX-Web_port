@@ -59,7 +59,7 @@ M31.A and M31.C passed within their recorded scope. M31.B HYPERSTREAM and M32 re
 - [Chemistry guide](packages/physx-web/docs/chemistry-guide.md)
 - [Third-party notices](packages/physx-web/THIRD_PARTY_NOTICES.md)
 
-To build from a checkout, install Git LFS before cloning. In packages/physx-web, run npm ci, npm run typecheck, npm run build, and npm run verify. See CONTRIBUTING.md for repository workflow.
+To build from a checkout, install Git LFS before cloning. In packages/physx-web, run npm ci --legacy-peer-deps, npm run typecheck, npm run build, and npm run verify. See CONTRIBUTING.md for repository workflow.
 
 ## Acknowledgements
 

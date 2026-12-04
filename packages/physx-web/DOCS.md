@@ -16,11 +16,11 @@ Both package managers resolve the npm registry package. The SDK is ESM; use impo
 
 For a source checkout, install Git LFS before cloning so the repository's tracked large files are available. In either checkout or the buildable source archive, run these commands from packages/physx-web:
 
-    npm ci
+    npm ci --legacy-peer-deps
     npm run typecheck
     npm run build
 
-The source build emits JavaScript and declarations and copies the committed runtime assets. Native addons are separately built artifacts; see docs/native-guide.md.
+Use the legacy peer resolution flag because optional Three.js integrations currently declare peer ranges that conflict with the pinned Three.js version. The source build emits JavaScript and declarations and copies the committed runtime assets. Native addons are separately built artifacts; see docs/native-guide.md.
 
 ## First simulation
 

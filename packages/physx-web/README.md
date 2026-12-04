@@ -55,6 +55,6 @@ The included Linux x64 native addons are only runtime-qualified in the WSL2 conf
 
 M31.A and M31.C passed within their documented qualification scope. M31.B HYPERSTREAM and M32 remain PARTIAL. No streaming frame-stall threshold is guaranteed. The full legacy regression suite was not run. M33 is deferred to V1.1.
 
-Read DOCS.md first, then docs/README.md, docs/api-reference.md, docs/backend-matrix.md, docs/limitations.md, docs/native-guide.md, and docs/chemistry-guide.md. Examples are under examples/. The GitHub release includes a buildable SDK source archive; run npm ci, npm run typecheck, and npm run build from its packages/physx-web directory.
+Read DOCS.md first, then docs/README.md, docs/api-reference.md, docs/backend-matrix.md, docs/limitations.md, docs/native-guide.md, and docs/chemistry-guide.md. Examples are under examples/. The GitHub release includes a buildable SDK source archive; run npm ci --legacy-peer-deps, npm run typecheck, and npm run build from its packages/physx-web directory.
 
 See LICENSE.md, LICENSES/, and THIRD_PARTY_NOTICES.md for package and component terms, source provenance, acknowledgements, and redistribution notices. PhysX-Web is not endorsed by NVIDIA or upstream projects.
