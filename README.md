@@ -61,6 +61,10 @@ M31.A and M31.C passed within their recorded scope. M31.B HYPERSTREAM and M32 re
 
 To build from a checkout, install Git LFS before cloning. In packages/physx-web, run npm ci --legacy-peer-deps, npm run typecheck, npm run build, and npm run verify. See CONTRIBUTING.md for repository workflow.
 
+## Project contributors
+
+- [Tactmax](https://github.com/Tactmax)
+
 ## Acknowledgements
 
 PhysX-Web relies on open-source projects and research contributions including NVIDIA PhysX, Sandia National Laboratories TChem and Tines, Kokkos, Cantera, Three.js, Draco, Basis Universal, and the optional integrations listed in the package notices. Their licenses and attribution details are retained in the distribution. PhysX-Web is not endorsed by these upstream organizations.
