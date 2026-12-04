@@ -4,6 +4,8 @@
 
 PhysX-Web combines NVIDIA PhysX with browser and Node access through one ESM TypeScript SDK. The unified PhysX facade exposes SIMPLE, ADVANCED, and lazy RAW access. Capability and API inventories distinguish API exposure from verified backend support.
 
+**Copyright and license:** Original PhysX-Web SDK integration and authored documentation (c) 2026 Arihant Bharanidharan, licensed under BSD-3-Clause. NVIDIA PhysX and other upstream components retain their own notices and license terms; see `LICENSE.md` and `THIRD_PARTY_NOTICES.md`.
+
 ## Install
 
     npm install physx-web@0.1.1

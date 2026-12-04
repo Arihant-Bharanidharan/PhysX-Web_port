@@ -54,6 +54,10 @@ Cantera 3.2.0, TChem 2.2.1, Tines, Kokkos, yaml-cpp 0.6.3, and OpenBLAS 0.3.26 s
 
 The package allow-list includes compiled JavaScript, TypeScript declarations, the PhysX WASM variants, the Linux x64 native artifacts, decoder/model runtime assets, docs, examples, and notices. Development-only mechanism generators, temporary benchmarks, native build trees, credentials, and local configuration are excluded. No GRI-Mech mechanism data is included; callers supply an appropriately licensed mechanism.
 
+## PhysX-Web project copyright and license
+
+The original PhysX-Web SDK integration code and authored documentation in this package are copyright (c) 2026 Arihant Bharanidharan and licensed under BSD-3-Clause, as set out in `LICENSE.md`. This project copyright excludes NVIDIA PhysX and all other third-party material; each upstream component retains its own copyright and license listed below or in `LICENSES/`.
+
 ## Upstream acknowledgements and contributors
 
 This SDK is an integration and distribution; it does not claim authorship of the upstream systems below. Their source, binaries, interfaces, or optional integrations are used under their own licenses. Required full license and notice files are included in this package. Project and institutional credits identify upstream work; they are not endorsements of PhysX-Web.

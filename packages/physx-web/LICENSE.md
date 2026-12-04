@@ -1,5 +1,6 @@
 BSD 3-Clause License
 
+Copyright (c) 2026, Arihant Bharanidharan (original PhysX-Web SDK integration and authored documentation only).
 Copyright (c) 2008-2025, NVIDIA Corporation
 All rights reserved.
 
