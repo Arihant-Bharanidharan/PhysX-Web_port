@@ -14,10 +14,14 @@ listed here as supported should be treated as unverified.
   `WASM_HOST` (mask `0x180f` each) run the same generated WGSL mechanism; the
   WASM host is the `DETAILED_CPU` compatibility path, not a separate
   GPU-through-WASM solver.
-- **The shared `SURFACE_KINETICS` (`0x20`) bit remains unclaimed on every
-  backend.** A separately gated Node-only Cantera `Interface` /
-  `ReactorSurface` API supports genuine Pt surface chemistry and gas coupling.
-  TChem, native CUDA, WebGPU and WASM surface kinetics remain unsupported.
+- **The shared gas-phase `SURFACE_KINETICS` (`0x20`) bit remains unset.**
+  Separate, backend-specific APIs are implemented: Node Cantera
+  `Interface`/`ReactorSurface` and native CPU TChem SimpleSurface support
+  reaction rates, surface coverage, and tested gas coupling. The native CPU
+  route was differentially checked against Cantera; native CUDA surface
+  execution, WebGPU surface execution, and WASM surface execution are not
+  implemented or qualified. Do not infer surface support from the shared
+  gas-phase capability masks.
 - **The sensitivity partial derivative `ddX` is unvalidated and reported with
   `claimed: false`.** The advanced oracle's Jacobian FD self-check validates
   the analytic T and concentration columns; `ddX` is reported but deliberately
@@ -31,11 +35,12 @@ listed here as supported should be treated as unverified.
   explicit state capture only: phase state + volume + `syncState()` +
   `reinitialize()`. Do not assume a reactor network object itself can be
   persisted.
-- **Only the WebGPU V1 chemistry device-buffer path is implemented.** M30 can
-  run directly on caller-owned WebGPU storage buffers and exposes a borrowed
-  view of its own persistent buffers. The native CUDA C device-pointer ABI and
-  cross-backend ownership/synchronization contract remain unimplemented, so the
-  proposed `0x2000` capability bit stays withheld on native backends.
+- **Chemistry device-buffer routes are backend-specific.** M30 can run on
+  caller-owned WebGPU storage buffers and exposes a borrowed view of its own
+  persistent buffers. A versioned native CUDA device-buffer C ABI is also
+  implemented and qualified on the WSL2 MX450 test system, with explicit
+  ownership, synchronization, transfer counts, numerical parity, and CUDA
+  event timing. This does not establish cross-GPU or bare-metal Linux support.
 - **`CANTERA_ORACLE` is Node-only by default**, and the Cantera bridge reports
   the kinetics Jacobian as `UNSUPPORTED`; verified Jacobians come from the
   advanced Cantera path, not that bridge.

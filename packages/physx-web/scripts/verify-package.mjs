@@ -54,7 +54,11 @@ check("manifest identity", () => {
     assert(existsSync(join(root, path)), `release file missing ${path}`);
   for (const path of ["examples/node-wasm-quickstart.mjs", "examples/capabilities.mjs",
     "LICENSES/Apache-2.0.txt", "LICENSES/BASIS-UNIVERSAL-NOTICE.txt",
-    "LICENSES/Cantera-License.txt", "LICENSES/THREE-MIT.txt"])
+    "LICENSES/Cantera-License.txt", "LICENSES/THREE-MIT.txt",
+    "LICENSES/TChem-BSD-2-Clause.txt", "LICENSES/Tines-BSD-2-Clause.txt",
+    "LICENSES/Kokkos-BSD-3-Clause.txt", "LICENSES/yaml-cpp-MIT.txt",
+    "LICENSES/OpenBLAS-BSD-3-Clause.txt", "LICENSES/LAPACK-BSD-3-Clause.txt",
+    "LICENSES/LAPACKE-BSD-3-Clause.txt"])
     assert(existsSync(join(root, path)), `release file missing ${path}`);
   return `name=${pkg.name} version=${pkg.version} exports=${Object.keys(pkg.exports).length}`;
 });

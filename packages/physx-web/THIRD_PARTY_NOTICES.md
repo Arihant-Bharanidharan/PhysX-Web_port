@@ -1,22 +1,29 @@
-# Third-party notices for PhysX-Web V0.1
+# Third-party notices — PhysX-Web 0.1.0
 
-This inventory records components used or redistributed by the V0.1 package. It is a technical provenance/license review, not legal advice. License files for bundled components are included in `LICENSE.md`, `LICENSES/`, or the adjacent `dist/vendor/**/NOTICE.md` files as noted below. Optional npm dependencies are not copied into this tarball; npm installs those packages separately when present and their own license files remain with their distributions.
+This inventory describes third-party material copied into the release tarball, including platform-specific native binaries. The full license texts are in [`LICENSE.md`](LICENSE.md) and [`LICENSES/`](LICENSES/). Optional npm dependencies are declared in `package.json` but are not vendored into the tarball; npm installs those packages separately, with their own notices.
 
-## Bundled runtime artifacts
+## Redistributed runtime files
 
-| Component | Version/source | Included files | License / notice |
-|---|---|---|---|
-| NVIDIA PhysX | This repository's upstream PhysX source | `dist/vendor/wasm/physx-web.js`, `dist/vendor/wasm/physx-web.wasm` and derived bindings | BSD 3-Clause; see `LICENSE.md` and the relevant upstream PhysX notices. |
-| Draco decoder | Three.js `0.187.0` decoder distribution; upstream Google Draco | `dist/decoders/draco/*` | Apache-2.0; full text in `LICENSES/Apache-2.0.txt`. Upstream attribution is in the decoder README at `three/examples/jsm/libs/draco/README.md`. |
-| Basis Universal transcoder | Three.js `0.187.0`; upstream Binomial LLC | `dist/decoders/basis/*` | Apache-2.0; full text in `LICENSES/Apache-2.0.txt`, required attribution in `LICENSES/BASIS-UNIVERSAL-NOTICE.txt`. The transcoder is used for decoding only; no lossy transformation is performed by the lossless delivery API. |
-| Intel Open Image Denoise model weights | `pmndrs/denoiser-weights`, immutable `models-v3` source noted in `src/vendor/reconstruction/NOTICE.md` | four `.tza` blobs under `dist/vendor/reconstruction/tzas/` | Apache-2.0, copyright Intel Corporation; full text in `LICENSES/Apache-2.0.txt`, model provenance and SHA-256 digests in the adjacent notice. The upstream weights repository identifies these models as Apache-2.0. |
-| GRI-Mech 3.0 mechanism data | Transformed from Cantera `gri30.yaml` / the GRI-Mech 3.0 mechanism, via Cantera 3.2.0 generator | Generated mechanism constants in the WebGPU chemistry implementation | Source and provenance are identified in `platform/web/m30_chemistry.js` and `tools/chemistry/data/gri30.mechanism.json`. Cantera's pinned `License.txt` is included as `LICENSES/Cantera-License.txt`. The mechanism's original README/disclaimer is referenced by the source data; no separate upstream GRI-Mech SPDX identifier was established in this review. |
+| Component | Included material | Terms and attribution |
+|---|---|---|
+| NVIDIA PhysX | WASM runtime and Linux Node-API CPU/CUDA addons; `libPhysXGpu_64.so` | BSD 3-Clause. See `LICENSE.md` and the included upstream source notices. The native binaries are Linux x64; runtime qualification is limited to Debian 12 under WSL2, Node 22.4. |
+| TChem 2.2.1 (`7ac5f7e84fc3ddab2abf4a7f8d074237b38d18cb`) | Code statically linked into `physx_chemistry_cpu.node` and `physx_chemistry_cuda.node` | BSD 2-Clause; full text in `LICENSES/TChem-BSD-2-Clause.txt`. |
+| Tines (`a718f2c67e9e77059ccf39558846f69e18fa9737`) | Code statically linked into the TChem addons | BSD 2-Clause; full text in `LICENSES/Tines-BSD-2-Clause.txt`. |
+| Kokkos 3.7.01 (`5ad609661e570ba6aa7716a26a91cb67d559f8a2`) | Code statically linked into the TChem addons | BSD 3-Clause; full text in `LICENSES/Kokkos-BSD-3-Clause.txt`. |
+| yaml-cpp 0.6.3 | Code statically linked into the TChem addons | MIT; full text in `LICENSES/yaml-cpp-MIT.txt`. |
+| OpenBLAS 0.3.26 and bundled LAPACK/LAPACKE | BLAS/LAPACK objects statically linked into the TChem CPU addon | OpenBLAS BSD-3-Clause, LAPACK BSD terms, and LAPACKE BSD-3-Clause notices are retained in `LICENSES/OpenBLAS-BSD-3-Clause.txt`, `LICENSES/LAPACK-BSD-3-Clause.txt`, and `LICENSES/LAPACKE-BSD-3-Clause.txt`. |
+| Draco decoder | Three.js 0.187.0 decoder distribution under `dist/decoders/draco/` | Apache-2.0; text in `LICENSES/Apache-2.0.txt`; upstream attribution is in the decoder README distributed by Three.js. |
+| Basis Universal transcoder | Three.js 0.187.0 decoder distribution under `dist/decoders/basis/` | Apache-2.0; text in `LICENSES/Apache-2.0.txt` and required attribution in `LICENSES/BASIS-UNIVERSAL-NOTICE.txt`. This delivery path does not perform lossy asset transformation. |
+| Intel Open Image Denoise weights | Four `.tza` files under `dist/vendor/reconstruction/tzas/` | Apache-2.0, copyright Intel Corporation. Model provenance and individual SHA-256 digests are in `dist/vendor/reconstruction/NOTICE.md`; license text is in `LICENSES/Apache-2.0.txt`. |
+| GRI-Mech 3.0 mechanism data | Generated constants in the WebGPU chemistry implementation, derived from Cantera 3.2.0 `data/gri30.yaml` | The Cantera source distribution includes its BSD 3-Clause license; a copy is `LICENSES/Cantera-License.txt`. The generated source retains GRI-Mech attribution and its scientific disclaimer. GRI-Mech is third-party scientific data, not authored by Cantera; no separate SPDX license statement was found in the source record. See the [pinned Cantera data source](https://github.com/Cantera/cantera/blob/v3.2.0/data/gri30.yaml) and [Cantera license](https://github.com/Cantera/cantera/blob/v3.2.0/License.txt). |
 
-## Optional runtime dependencies (not vendored into this tarball)
+The two CUDA native addons dynamically link to the CUDA 11 runtime; that runtime is not redistributed in this package. Applications opting into native CUDA must supply a compatible NVIDIA runtime and driver. The release does not install or modify host drivers. Native CPU artifacts also expect compatible Linux system C++/Fortran/OpenMP runtimes. These native dependencies are outside the Windows/WASM path.
 
-Versions and SPDX expressions below are from the package-lock-resolved `package.json` metadata. They are lazy or optional integrations; they do not become qualified merely by installation.
+## Optional runtime dependencies
 
-| Package | Locked version | License |
+The following optional integrations are resolved by the package lockfile and are not copied into `dist/`. Their own package distributions retain their license files:
+
+| Package | Locked version | SPDX expression |
 |---|---:|---|
 | `@pmndrs/upscaler` | 0.5.0 | MIT |
 | `@recast-navigation/core` | 0.44.0 | MIT |
@@ -37,14 +44,10 @@ Versions and SPDX expressions below are from the package-lock-resolved `package.
 | `xatlas-web` | 0.1.0 | MIT |
 | `xstate` | 5.33.4 | MIT |
 
-`LICENSES/THREE-MIT.txt` retains the Three.js MIT notice. Optional package sources are not copied into `dist/`; dynamic import and capability checks preserve the optional boundary. Their own transitive notices are governed by those dependency packages.
+The Three.js MIT notice is retained in `LICENSES/THREE-MIT.txt`. Optional installation does not qualify a subsystem or backend.
 
-## Build-time chemistry sources
+## Build-time sources and review boundary
 
-Cantera 3.2.0 (`BSD-3-Clause`), TChem 2.2.1, and Tines (BSD-2-Clause) were used in the repository's chemistry integration and validation workflow. Their upstream implementation sources are not included in the npm package. The Cantera license text is retained because the generated GRI-Mech data was produced from Cantera's bundled mechanism file. The generated chemistry implementation and capability masks remain scoped to the gas-phase routes described in the docs; surface kinetics and device-buffer ABI are not advertised as supported.
+Cantera 3.2.0, TChem 2.2.1, Tines, Kokkos, yaml-cpp 0.6.3, and OpenBLAS 0.3.26 sources are not included as source trees in the package. The TChem/Tines/Kokkos/yaml-cpp/OpenBLAS/LAPACK notices are included because their code is statically linked into the distributed Linux addons. Cantera's BSD-3-Clause notice accompanies the derived mechanism implementation and the optional Node oracle bridge; Cantera itself is not bundled.
 
-## Review scope
-
-- `npm pack --dry-run` is used to inspect the exact tarball contents; `node_modules`, temporary benchmark output, native build trees, credentials, and local configuration are excluded by the package file allow-list.
-- Native CUDA artifacts are absent from the npm package. The SDK supports an injected native-host interface; it does not bundle or launch native binaries.
-- SIMD128 and pthread WASM modules are generated from the included PhysX sources and pass exact Node trajectory checks; device-specific speedups are not guaranteed. Surface kinetics and the public device-buffer ABI remain unqualified.
+The package allow-list includes compiled JavaScript, TypeScript declarations, the PhysX WASM variants, the Linux x64 native artifacts, decoder/model runtime assets, docs, examples, and notices. Temporary benchmarks, native build trees, credentials, and local configuration are excluded. The release report keeps the GRI-Mech data attribution boundary explicit because its originating scientific mechanism does not provide a separate machine-readable license identifier.

@@ -1,4 +1,25 @@
-# Contributing to PhysX
+# Contributing to PhysX-Web and upstream PhysX
+
+## PhysX-Web SDK
+
+PhysX-Web development takes place in this repository. Report SDK issues and
+propose SDK changes through the
+[PhysX-Web_port issue tracker](https://github.com/Arihant-Bharanidharan/PhysX-Web_port/issues)
+and pull requests. Include the operating system, Node/browser version, backend,
+device, reproduction steps, and the exact verification commands and output.
+
+For changes under `packages/physx-web/`, run the focused checks documented in
+that package's README and preserve the capability/API inventory's distinction
+between exposed routes and routes actually qualified by a gate. Do not commit
+credentials, local configuration, build output, or benchmark data unless a
+maintainer explicitly requests a fixture. Include applicable third-party
+notices when adding redistributed code or assets.
+
+## Upstream NVIDIA PhysX sources
+
+The guidance below applies to direct upstream PhysX contributions and source
+changes under the vendored `physx/` tree. Those issues and pull requests belong
+to the NVIDIA upstream project; keep PhysX-Web-specific reports in this repo.
 
 ## Did you find a bug?
 

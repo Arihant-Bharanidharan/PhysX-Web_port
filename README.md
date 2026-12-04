@@ -1,41 +1,23 @@
-# PhysX-Web
+# PhysX-Web — Genesis SDK
 
-**PhysX-Web V0.1 is an early development pre-release. It is not production-ready V1.0.** APIs, capability coverage, numerical qualification, and platform support are intentionally limited. Check the capability registry and limitations before relying on a subsystem.
+**V0.1.0 is an early public development pre-release, not a production-ready V1.0.** The GitHub pre-release contains the installable ESM SDK and its exact declarations, WASM assets, release notes, checksums, and build provenance. This version is distributed through GitHub Releases; it is **not published to npm**.
 
-PhysX-Web is a unified ESM SDK over NVIDIA PhysX and related real-time simulation and rendering systems. The `PhysX` facade offers three access levels: **SIMPLE** convenience methods, **ADVANCED** subsystem APIs, and **RAW** lazy access to upstream APIs. These routes share implementations; importing the root package does not eagerly load every optional engine.
+PhysX-Web combines NVIDIA PhysX with browser and Node access through one TypeScript SDK. The `PhysX` facade exposes `SIMPLE`, `ADVANCED`, and lazy `RAW` access. Capability and API inventories distinguish implemented routes from routes actually verified on a specific backend.
 
-## What is included
+## Install the release package
 
-- **Rigid-body physics:** real upstream PhysX through scalar WebAssembly in Node and WebGPU compute paths in supported browsers. There is no JavaScript physics fallback. WebGPU support is experimental and only individually tested routes should be treated as verified.
-- **Fluids and multiphysics:** FLIP/APIC fluid and solid coupling modules, custom WGSL kernels, deterministic recording, geometry, navigation, animation, and project/editor APIs. Feature availability varies by backend and is not a general accuracy or performance guarantee.
-- **Thermochemistry:** gas-phase GRI-Mech 3.0 paths for WebGPU, WASM host, native CPU/GPU contracts, plus a Node-only Cantera oracle path. Surface kinetics is not implemented or advertised. Native CUDA chemistry has only narrow MX450 evidence and is not a supported general configuration.
-- **Graphics and lighting:** WebGPU materials, lighting, rendering, path-tracing and post-processing integrations, plus selected real-frame verified effects. Hardware ray tracing, DLSS ray reconstruction, and AMD ray regeneration are unsupported.
-- **Audio and acoustics:** browser Web Audio buses and selected propagation APIs. Steam Audio and effects that lack upstream support remain experimental or unavailable.
-- **Geometry and animation:** mesh processing, BVH, skeleton/IK, and navigation integrations are optional and dependency-gated.
-- **Lossless asset delivery:** progressive regions, exact SHA-256 verification, worker decoding, persistent cache, interruption recovery and urgent-request preemption. Fixed scheduling is the default. HYPERSTREAM frame-pacing qualification is incomplete; no streaming-stall guarantee is made.
-
-## Architecture
-
-```text
-PhysX (SIMPLE | ADVANCED | RAW facade)
-  ├─ physics sessions: WebGPU | scalar WASM | injected native host
-  ├─ multiphysics: fluids | chemistry | custom WGSL
-  ├─ graphics: WebGPU renderer integrations and optional effects
-  ├─ content: lossless delivery | verified cache | region providers
-  └─ support: capability inventory | API inventory | typed errors
-```
-
-This repository includes the SDK under `packages/physx-web/`, the upstream PhysX source tree, and development tools/examples. The npm distribution is scoped to the SDK package. The facade reports backend selection and capabilities; it does not silently substitute a fake implementation. Native execution is supplied by an application host implementing the public native interface. The package does not install or auto-launch a CUDA runtime.
-
-## Install
+Download and verify the tarball before installing it:
 
 ```sh
-npm install physx-web@0.1.0
+curl -L -o physx-web-0.1.0.tgz https://github.com/Arihant-Bharanidharan/PhysX-Web_port/releases/download/v0.1.0/physx-web-0.1.0.tgz
+curl -L -o SHA256SUMS.txt https://github.com/Arihant-Bharanidharan/PhysX-Web_port/releases/download/v0.1.0/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt
+npm install ./physx-web-0.1.0.tgz
 ```
 
-Node examples require Node.js 20 or later. Browser WebGPU requires a secure context (`https://` or `localhost`) and a browser/device exposing `navigator.gpu`.
+The package requires Node.js 20 or later. For the API overview and copyable recipes, see [`packages/physx-web/docs/README.md`](packages/physx-web/docs/README.md) and [`packages/physx-web/docs/quickstart.md`](packages/physx-web/docs/quickstart.md).
 
-## Quickstart (Node.js)
+## Quickstart
 
 ```js
 import { PhysX } from "physx-web";
@@ -50,24 +32,56 @@ console.log((await PhysX.simple.getBodies(world)).find((body) => body.id === bal
 await PhysX.simple.dispose(world);
 ```
 
-This uses the packaged upstream PhysX WASM binary; it does not require `wasmFactory`, `wasmBinary`, or an environment variable override. The matching runnable example is in [`examples/node-wasm-quickstart.mjs`](packages/physx-web/examples/node-wasm-quickstart.mjs).
+This uses the real packaged PhysX WASM runtime. It does not require a custom loader, `wasmBinary`, or a JavaScript physics fallback. A runnable version is in [`packages/physx-web/examples/node-wasm-quickstart.mjs`](packages/physx-web/examples/node-wasm-quickstart.mjs).
 
-## Backends and qualification
+## Architecture
 
-| Configuration | V0.1 status |
+```text
+                         PhysX unified facade
+                      SIMPLE | ADVANCED | RAW
+                                  |
+          +-----------------------+-----------------------+
+          |                       |                       |
+      PhysX C ABI             WebGPU compute       Browser rendering
+          |                       |                       |
+  scalar/SIMD/threaded       fluid and chemistry   lighting and effects
+        WASM                 backend-specific       optional integrations
+          |
+  optional Node native CPU/CUDA add-ons (platform-specific)
+                                  |
+       lossless assets | verified cache | streamed M29 regions
+```
+
+The repository also contains the upstream PhysX source tree, integration code, tests, examples, and development tooling. Optional subsystems load lazily; inclusion in the API does not imply that every route is qualified.
+
+## What is included
+
+- **Physics:** real upstream PhysX through WebAssembly, selected WebGPU paths, and optional Node native addons. There is no JavaScript physics substitute.
+- **WASM:** scalar, SIMD128, threaded, and combined modules. A bounded Node trajectory fixture preserved an exact state hash across the variants; SIMD128 was faster in that fixture and threaded modes were slower, so configure variants against your workload. Browser threads require cross-origin isolation.
+- **Multiphysics:** FLIP/APIC and other exposed solver routes, with support and evidence recorded per API and backend.
+- **Thermochemistry:** backend-specific gas-phase chemistry, Node Cantera oracle operations, native CPU TChem SimpleSurface, and a versioned CUDA device-buffer route. CUDA surface kinetics and browser surface kinetics are unsupported.
+- **Graphics, geometry, audio, and animation:** WebGPU rendering integrations, selected effects, mesh/navigation/animation APIs, browser audio, and optional upstream modules. Read the route-level inventory before relying on a feature.
+- **Lossless asset delivery:** SHA-256 verified canonical assets, progressive regions, persistent caching, worker decoding, interrupted-transfer recovery, and request preemption. Fixed scheduling remains the default; HYPERSTREAM frame-pacing qualification is incomplete.
+
+## Tested configurations
+
+| Configuration | Evidence and boundary |
 |---|---|
-| Node 22 on Windows, scalar PhysX WASM | Clean packed-consumer physics gate passed |
-| Chrome WebGPU on Intel gen-12lp integrated graphics | Selected browser demos and feature gates passed; not broad device qualification |
-| WASM SIMD128 or threaded WASM | Not included in the qualified package |
-| Native CPU / CUDA artifacts | No distributable native artifact in this package; injected host interface only |
-| Debian WSL2 / bare-metal Linux | Not qualified for this release; current execution environment denied WSL startup |
-| Intel Iris Xe / NVIDIA MX450 GPU performance | Not generally qualified; M31.B remains partial and the MX450 gate is unavailable |
+| Node.js 22.4 on Windows, scalar PhysX WASM | Fresh packed-consumer simulation and package gates passed. This is not a claim for every Windows/Node combination. |
+| Debian 12 under WSL2, Node.js 22.4, Linux x64 | Committed-source native CPU and scalar WASM builds executed. A fresh packaged consumer loaded the native PhysX CUDA addon and ran on an NVIDIA MX450, driver 617.14, compute capability 7.5; TChem CPU surface, CUDA buffers, and CUDA-event timing gates passed. |
+| Chrome WebGPU on one Intel Gen12LP integrated adapter | Selected browser feature and rendered-frame gates passed; no broad Intel or browser qualification is implied. |
+| Bare-metal Linux, Linux browser WebGPU, macOS, other Node ABIs, and other GPU/driver combinations | Unqualified. The WSL2 results do not qualify bare-metal Linux. |
 
-The API inventory and [`docs/limitations.md`](packages/physx-web/docs/limitations.md) distinguish verified routes from exposed, experimental, raw, unsupported, and deferred routes. A symbol being present does not imply that its backend or hardware has been qualified.
+The targeted SIMD/threaded trajectory fixture is not a general performance guarantee. Native addons included in this package are Linux x64 artifacts whose runtime qualification is limited to the WSL2 configuration above. Applications should use capability discovery and explicitly request only routes available in their environment.
 
-## Documentation and examples
+## Release status
 
-Start with [`docs/README.md`](packages/physx-web/docs/README.md), [`docs/installation.md`](packages/physx-web/docs/installation.md), [`docs/quickstart.md`](packages/physx-web/docs/quickstart.md), [`docs/api-reference.md`](packages/physx-web/docs/api-reference.md), and [`docs/backend-matrix.md`](packages/physx-web/docs/backend-matrix.md). Runnable package examples are under [`examples/`](packages/physx-web/examples/).
+- M31.A and M31.C passed within their documented qualification scope.
+- M31.B HYPERSTREAM and M32 remain **PARTIAL**. In particular, no streaming frame-stall threshold is guaranteed.
+- The full legacy regression was not run.
+- M33 is deferred to V1.1.
+
+See [`packages/physx-web/docs/backend-matrix.md`](packages/physx-web/docs/backend-matrix.md), [`packages/physx-web/docs/limitations.md`](packages/physx-web/docs/limitations.md), and [`packages/physx-web/RELEASE_NOTES_v0.1.0.md`](packages/physx-web/RELEASE_NOTES_v0.1.0.md). License and component provenance is documented in [`packages/physx-web/THIRD_PARTY_NOTICES.md`](packages/physx-web/THIRD_PARTY_NOTICES.md). The upstream PhysX source is distributed under the included NVIDIA BSD-3-Clause license.
 
 ## Development
 
@@ -78,17 +92,17 @@ npm ci
 npm run typecheck
 npm run build
 npm run verify
-node scripts/verify-node-wasm.mjs
 ```
 
-The package build emits ESM JavaScript and TypeScript declarations, copies the required WASM and decoder assets, and verifies export targets. Release checks also create a fresh tarball and install it into a clean consumer.
+For source-checkout work with large upstream files, install Git LFS before cloning:
 
-## Roadmap
+```sh
+git lfs install
+git clone https://github.com/Arihant-Bharanidharan/PhysX-Web_port.git
+```
 
-V0.1 focuses on a coherent package boundary and a small set of tested paths. Follow-on work is expected to complete more SIMPLE shapes/queries/joints, platform-specific WASM and native qualification, GPU telemetry, device-resident chemistry, surface kinetics, and numerical controls. M31.B frame pacing remains open. M33 is deferred to V1.1. Unqualified features remain explicitly unsupported or experimental until independently verified.
+The package-specific instructions are in [`packages/physx-web/docs/installation.md`](packages/physx-web/docs/installation.md) and [`packages/physx-web/docs/native-guide.md`](packages/physx-web/docs/native-guide.md). Contributions should follow [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Acknowledgements
 
-PhysX-Web builds on NVIDIA PhysX and community/upstream projects including Three.js, Cantera, TChem, Tines, Draco, Basis Universal, Meshoptimizer, and the WebGPU graphics and chemistry ecosystem. See [`LICENSE.md`](packages/physx-web/LICENSE.md), [`THIRD_PARTY_NOTICES.md`](packages/physx-web/THIRD_PARTY_NOTICES.md), and the per-component notices for license and provenance details.
-
-The upstream PhysX source retains NVIDIA's BSD-3-Clause license in [LICENSE.md](LICENSE.md); package-level third-party notices are in [packages/physx-web/THIRD_PARTY_NOTICES.md](packages/physx-web/THIRD_PARTY_NOTICES.md).
+PhysX-Web builds on NVIDIA PhysX and upstream projects including Three.js, Cantera, TChem, Tines, Draco, Basis Universal, Meshoptimizer, and the WebGPU ecosystem. See the included third-party notices and licenses for the components redistributed by V0.1.0.
